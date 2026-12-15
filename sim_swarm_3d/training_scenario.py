@@ -172,8 +172,10 @@ class TrainingScenario:
         if self.assault_headstart <= 0.0 or not mq.path:
             return
         path = list(mq.path)
-        k = int(len(path) * self.assault_headstart)
-        k = min(k, len(path) - 1)
+        # Never place attackers closer than 4 cells to the core, otherwise
+        # the drones cannot react before an immediate breach.
+        k = min(int(len(path) * self.assault_headstart),
+                max(0, len(path) - 4))
         if k <= 0:
             return
         r, c = path[k]
