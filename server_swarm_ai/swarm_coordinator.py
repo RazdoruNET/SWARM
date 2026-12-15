@@ -20,6 +20,7 @@ from protocol import (
     ControlPacket,
     MissionTargetPacket,
     TelemetryPacket,
+    compute_auth_tag,
     SWARM_TOF_NONE,
     SWARM_TOF_DOWN,
     SWARM_TOF_FRONT,
@@ -178,12 +179,30 @@ class SwarmCoordinator:
             d = DroneState(drone_id=drone_id)
             self.drones[drone_id] = d
             log.info("New drone %d registered from %s", drone_id, ip or "?")
-        if ip and d.ip != ip:
+        if ip and not d.ip:
             d.ip = ip
         return d
 
-    def on_telemetry(self, pkt: TelemetryPacket, ip: str, now: float) -> DroneState:
-        d = self._ensure_drone(pkt.drone_id, ip)
+    def _resolve_drone(self, drone_id: int, ip: str,
+                       now: float) -> Optional[DroneState]:
+        """Bind each drone_id to its source IP; reject spoofed sources."""
+        d = self.drones.get(drone_id)
+        if d is not None and d.ip and ip and d.ip != ip:
+            if (now - d.last_packet_time) <= self.cfg.drone_offline_timeout_s:
+                log.warning(
+                    "Dropping packet for drone %d from %s: pinned to %s",
+                    drone_id, ip, d.ip)
+                return None
+            log.info("Reassigning drone %d source IP %s -> %s after timeout",
+                     drone_id, d.ip, ip)
+            d.ip = ip
+        return self._ensure_drone(drone_id, ip)
+
+    def on_telemetry(self, pkt: TelemetryPacket, ip: str,
+                     now: float) -> Optional[DroneState]:
+        d = self._resolve_drone(pkt.drone_id, ip, now)
+        if d is None:
+            return None
         d.telemetry = pkt
         d.last_packet_time = now
         d.last_telemetry_time = now
@@ -198,15 +217,21 @@ class SwarmCoordinator:
         d.link_age_ms = pkt.link_age_ms
         return d
 
-    def on_cam_status(self, pkt: CamStatusPacket, ip: str, now: float) -> DroneState:
-        d = self._ensure_drone(pkt.drone_id, ip)
+    def on_cam_status(self, pkt: CamStatusPacket, ip: str,
+                      now: float) -> Optional[DroneState]:
+        d = self._resolve_drone(pkt.drone_id, ip, now)
+        if d is None:
+            return None
         d.cam_status = pkt
         d.last_packet_time = now
         d.last_cam_status_time = now
         return d
 
-    def register_video(self, drone_id: int, ip: str, now: float) -> DroneState:
-        d = self._ensure_drone(drone_id, ip)
+    def register_video(self, drone_id: int, ip: str,
+                       now: float) -> Optional[DroneState]:
+        d = self._resolve_drone(drone_id, ip, now)
+        if d is None:
+            return None
         d.last_packet_time = now
         d.last_video_time = now
         d._frame_times.append(now)
@@ -433,7 +458,9 @@ class SwarmCoordinator:
         if self.send_datagram is None or not d.ip:
             return False
         try:
-            self.send_datagram(d.ip, packet.pack())
+            raw = packet.pack()
+            raw += compute_auth_tag(self.cfg.auth_key, raw)
+            self.send_datagram(d.ip, raw)
             return True
         except Exception as exc:
             log.debug("send to %s failed: %s", d.ip, exc)

@@ -16,6 +16,7 @@ except ImportError:
     import config as _config_module
 
 from protocol import (
+    DEFAULT_AUTH_KEY,
     MISSION_FLAG_TARGET_FOUND,
     SwarmBeaconPacket,
     SwarmMissionPacket,
@@ -163,6 +164,11 @@ class SwarmServerApp:
                 pkt = SwarmMissionPacket.unpack(data)
                 if not pkt.valid():
                     return
+                d = self.coordinator.get_drone(pkt.drone_id)
+                if d is not None and d.ip and d.ip != addr[0]:
+                    log.warning("Dropping swarm mission from %s for drone %d "
+                                "(pinned to %s)", addr[0], pkt.drone_id, d.ip)
+                    return
                 if pkt.mode_flags & MISSION_FLAG_TARGET_FOUND:
                     self.coordinator.mark_target_found_from_swarm(
                         pkt.drone_id, pkt.target_dist_mm, pkt.confidence, now)
@@ -172,6 +178,8 @@ class SwarmServerApp:
                     # Beacon has no IP; only refresh a known drone entry.
                     d = self.coordinator.get_drone(pkt.drone_id)
                     if d is not None:
+                        if d.ip and d.ip != addr[0]:
+                            return
                         d.last_packet_time = now
         except ValueError:
             return
@@ -256,6 +264,9 @@ class SwarmServerApp:
                 pass
 
         await self.network.start()
+        if self.cfg.auth_key == DEFAULT_AUTH_KEY:
+            log.warning("SWARM_AUTH_KEY is using the insecure default value; "
+                        "set a unique shared key on server and drones")
         log.info("SWARM server started: vision=%s classic=%s hud=%s",
                  self.vision.mode, self.cfg.classic_mode,
                  "on" if (self.cfg.hud_enabled and not self.hud.headless) else "off")

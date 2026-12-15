@@ -18,6 +18,9 @@ ENV/
 .coverage
 htmlcov/
 
+# Local firmware secrets (copy swarm_secrets.example.h)
+firmware_cam_swarm/include/swarm_secrets.h
+
 # Logs & simulator artifacts
 *.log
 sim_swarm_3d/artifacts/

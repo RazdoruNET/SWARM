@@ -29,6 +29,10 @@ extern "C" {
 #define SWARM_UDP_PORT_TELEM          5601u
 #define SWARM_UDP_PORT_CTRL           5602u
 
+/* HMAC-SHA256 authentication tag (truncated) appended to authenticated
+ * server->drone and ESP-NOW frames. */
+#define SWARM_AUTH_TAG_LEN            16u
+
 #define SWARM_VIDEO_CHUNK_MAX         1400u
 #define SWARM_TOF_COUNT               5u
 #define SWARM_TOF_NONE                0xFFFFu

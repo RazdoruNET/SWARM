@@ -2,6 +2,8 @@
 
 #include <string.h>
 
+#include "swarm_auth.h"
+
 namespace {
 const uint8_t kBroadcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 constexpr uint32_t kNeighborFreshMs = 2000u;
@@ -40,6 +42,9 @@ bool SwarmEspNow::begin(uint8_t channel, uint8_t drone_id) {
     memcpy(peer.peer_addr, kBroadcastMac, 6);
     peer.channel = channel_;
     peer.ifidx = WIFI_IF_STA;
+    /* ESP-NOW link encryption is unicast-only, so broadcast frames are
+     * authenticated at the application layer with HMAC-SHA256 (sendSigned /
+     * handleRecv) instead of relying on the open broadcast link. */
     peer.encrypt = false;
     err = esp_now_add_peer(&peer);
     if (err != ESP_OK && err != ESP_ERR_ESPNOW_EXIST) {
@@ -68,11 +73,16 @@ void SwarmEspNow::setLocalState(const SwarmLocalState &state) {
     portEXIT_CRITICAL(&mux_);
 }
 
-bool SwarmEspNow::sendRaw(const void *data, size_t len) {
-    if (!begun_ || data == nullptr) {
+bool SwarmEspNow::sendSigned(const void *data, size_t len) {
+    if (!begun_ || data == nullptr || len + SWARM_AUTH_TAG_LEN > 250u) {
         return false;
     }
-    return esp_now_send(kBroadcastMac, (const uint8_t *)data, len) == ESP_OK;
+    uint8_t frame[250];
+    memcpy(frame, data, len);
+    if (!swarm_auth_tag(frame, len, frame + len)) {
+        return false;
+    }
+    return esp_now_send(kBroadcastMac, frame, len + SWARM_AUTH_TAG_LEN) == ESP_OK;
 }
 
 bool SwarmEspNow::sendBeacon() {
@@ -104,7 +114,7 @@ bool SwarmEspNow::sendBeacon() {
     pkt.relay_id = drone_id_;
     pkt.crc16 = swarm_crc16_prefix(&pkt, offsetof(SwarmBeaconPacket, crc16));
 
-    const bool ok = sendRaw(&pkt, sizeof(pkt));
+    const bool ok = sendSigned(&pkt, sizeof(pkt));
     if (ok) {
         ++tx_beacons_;
     }
@@ -140,7 +150,7 @@ bool SwarmEspNow::sendMission() {
     pkt.confidence = s.confidence;
     pkt.rssi_dbm = s.rssi_dbm;
     pkt.crc16 = swarm_crc16_prefix(&pkt, offsetof(SwarmMissionPacket, crc16));
-    return sendRaw(&pkt, sizeof(pkt));
+    return sendSigned(&pkt, sizeof(pkt));
 }
 
 bool SwarmEspNow::historySeenOrAdd(uint8_t origin_id, uint16_t msg_id) {
@@ -188,7 +198,7 @@ bool SwarmEspNow::originateRelay(uint8_t kind, uint8_t origin_id, uint16_t msg_i
     memcpy(pkt.payload, payload, len);
     pkt.crc16 = swarm_relay_crc16(&pkt);
 
-    const bool ok = sendRaw(&pkt, sizeof(pkt));
+    const bool ok = sendSigned(&pkt, sizeof(pkt));
     if (ok) {
         ++relay_originated_;
     }
@@ -335,7 +345,7 @@ void SwarmEspNow::handleRelay(const SwarmRelayPacket *pkt) {
         fwd.hops = (uint8_t)(pkt->hops + 1);
         fwd.relay_id = drone_id_;
         fwd.crc16 = swarm_relay_crc16(&fwd);
-        if (sendRaw(&fwd, sizeof(fwd))) {
+        if (sendSigned(&fwd, sizeof(fwd))) {
             ++relay_forwarded_;
         }
     }
@@ -347,24 +357,35 @@ void SwarmEspNow::handleRecv(const uint8_t *mac, const uint8_t *data, int data_l
     }
     uint32_t magic = 0;
     memcpy(&magic, data, sizeof(magic));
+    const int tag_len = (int)SWARM_AUTH_TAG_LEN;
 
-    if (magic == SWARM_MAGIC_BEACON && data_len == (int)sizeof(SwarmBeaconPacket)) {
+    if (magic == SWARM_MAGIC_BEACON &&
+        data_len == (int)sizeof(SwarmBeaconPacket) + tag_len) {
         SwarmBeaconPacket pkt;
         memcpy(&pkt, data, sizeof(pkt));
+        if (!swarm_auth_verify(data, sizeof(pkt), data + sizeof(pkt))) {
+            return;
+        }
         if (swarm_validate_beacon(&pkt)) {
             handleBeacon(mac, &pkt);
         }
     } else if (magic == SWARM_MAGIC_SWARM_MISSION &&
-               data_len == (int)sizeof(SwarmMissionPacket)) {
+               data_len == (int)sizeof(SwarmMissionPacket) + tag_len) {
         SwarmMissionPacket pkt;
         memcpy(&pkt, data, sizeof(pkt));
+        if (!swarm_auth_verify(data, sizeof(pkt), data + sizeof(pkt))) {
+            return;
+        }
         if (swarm_validate_swarm_mission(&pkt)) {
             handleMission(mac, &pkt);
         }
     } else if (magic == SWARM_MAGIC_RELAY &&
-               data_len == (int)sizeof(SwarmRelayPacket)) {
+               data_len == (int)sizeof(SwarmRelayPacket) + tag_len) {
         SwarmRelayPacket pkt;
         memcpy(&pkt, data, sizeof(pkt));
+        if (!swarm_auth_verify(data, sizeof(pkt), data + sizeof(pkt))) {
+            return;
+        }
         if (swarm_validate_relay(&pkt)) {
             handleRelay(&pkt);
         }

@@ -14,6 +14,7 @@
 
 #include "cam_config.h"
 #include "protocol.h"
+#include "swarm_auth.h"
 #include "uart_link.h"
 #include "cam_streamer.h"
 #include "edge_cv.h"
@@ -73,6 +74,10 @@ static QueueHandle_t g_relay_ctrl_queue = nullptr;
 
 static volatile uint8_t g_drone_id = 1;
 static volatile uint16_t g_altitude_layer_mm = 350;
+
+/* Replay protection for authenticated ControlPackets. */
+static bool g_have_ctrl_seq = false;
+static uint16_t g_last_ctrl_seq = 0;
 
 /* UDP socket to server; bound to 5602 so server replies (Control/CamConfig/
  * MissionTarget) arrive on the same socket. */
@@ -217,10 +222,21 @@ static int udpRecvAny(uint8_t *buf, size_t max_len) {
     if (!g_udp_ready || g_udp_sock < 0) {
         return -1;
     }
-    struct sockaddr_in from;
-    socklen_t from_len = sizeof(from);
-    return recvfrom(g_udp_sock, buf, max_len, 0,
-                    (struct sockaddr *)&from, &from_len);
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        struct sockaddr_in from;
+        socklen_t from_len = sizeof(from);
+        const int n = recvfrom(g_udp_sock, buf, max_len, 0,
+                               (struct sockaddr *)&from, &from_len);
+        if (n < 0) {
+            return n;
+        }
+        if (from.sin_family == AF_INET &&
+            from.sin_addr.s_addr == g_server_addr.sin_addr.s_addr) {
+            return n;
+        }
+        /* Drop packets from any host other than the configured server. */
+    }
+    return 0;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -245,11 +261,15 @@ static void onUartFrame(void *user, uint8_t type,
 static void onRelayPacket(void *user, const SwarmRelayPacket *pkt) {
     (void)user;
     if (pkt == nullptr || pkt->kind != SWARM_RELAY_KIND_CONTROL ||
-        pkt->payload_len != sizeof(ControlPacket)) {
+        pkt->payload_len != sizeof(ControlPacket) + SWARM_AUTH_TAG_LEN) {
         return;
     }
     ControlPacket ctrl;
     memcpy(&ctrl, pkt->payload, sizeof(ctrl));
+    if (!swarm_auth_verify((const uint8_t *)&ctrl, sizeof(ctrl),
+                           pkt->payload + sizeof(ctrl))) {
+        return;
+    }
     if (!swarm_validate_control(&ctrl)) {
         return;
     }
@@ -500,16 +520,38 @@ static void videoTxTaskLoop(void *arg) {
 /*  Network / swarm task (Core 0)                                             */
 /* -------------------------------------------------------------------------- */
 
-static void handleServerControl(const ControlPacket &ctrl, uint32_t rx_ms,
+static bool controlSeqIsNew(uint16_t seq) {
+    if (!g_have_ctrl_seq) {
+        g_have_ctrl_seq = true;
+        g_last_ctrl_seq = seq;
+        return true;
+    }
+    if ((int16_t)(uint16_t)(seq - g_last_ctrl_seq) > 0) {
+        g_last_ctrl_seq = seq;
+        return true;
+    }
+    return false;
+}
+
+static void handleServerControl(const ControlPacket &ctrl,
+                                const uint8_t *auth_tag, uint32_t rx_ms,
                                 bool via_relay) {
+    if (!controlSeqIsNew(ctrl.seq)) {
+        return; /* duplicate or replayed control packet */
+    }
     g_last_server_control_ms = rx_ms;
     uart.sendControl(ctrl);
 
-    if (!via_relay && ctrl.drone_id == SWARM_DRONE_ID_BROADCAST) {
+    if (!via_relay && auth_tag != nullptr &&
+        ctrl.drone_id == SWARM_DRONE_ID_BROADCAST) {
         /* Broadcast server control is also distributed over ESP-NOW for drones
-         * without a direct Wi-Fi path to the server. */
+         * without a direct Wi-Fi path to the server. Carry the auth tag so
+         * receiving drones can verify the original server signature. */
+        uint8_t payload[sizeof(ControlPacket) + SWARM_AUTH_TAG_LEN];
+        memcpy(payload, &ctrl, sizeof(ControlPacket));
+        memcpy(payload + sizeof(ControlPacket), auth_tag, SWARM_AUTH_TAG_LEN);
         swarm.originateRelay(SWARM_RELAY_KIND_CONTROL, SWARM_DRONE_ID_BROADCAST,
-                             ctrl.seq, &ctrl, (uint16_t)sizeof(ctrl),
+                             ctrl.seq, payload, (uint16_t)sizeof(payload),
                              SWARM_RELAY_DEFAULT_TTL);
     }
 }
@@ -523,35 +565,60 @@ static void handleServerDatagram(const uint8_t *buf, int len) {
         memcpy(&magic, buf, sizeof(magic));
     }
 
-    if (len == (int)sizeof(ControlPacket)) {
+    if (len == (int)(sizeof(ControlPacket) + SWARM_AUTH_TAG_LEN)) {
         ControlPacket ctrl;
         memcpy(&ctrl, buf, sizeof(ctrl));
-        if (swarm_validate_control(&ctrl)) {
-            handleServerControl(ctrl, millis(), false);
+        const uint8_t *tag = buf + sizeof(ctrl);
+        if (!swarm_auth_verify(buf, sizeof(ctrl), tag)) {
+            return;
         }
-    } else if (len == (int)sizeof(CamConfigPacket) &&
+        if (!swarm_validate_control(&ctrl)) {
+            return;
+        }
+        if (ctrl.drone_id != SWARM_DRONE_ID_BROADCAST &&
+            ctrl.drone_id != (uint8_t)g_drone_id) {
+            return;
+        }
+        handleServerControl(ctrl, tag, millis(), false);
+    } else if (len == (int)(sizeof(CamConfigPacket) + SWARM_AUTH_TAG_LEN) &&
                magic == SWARM_MAGIC_CAM_CFG) {
         CamConfigPacket cfg;
         memcpy(&cfg, buf, sizeof(cfg));
-        if (swarm_validate_cam_config(&cfg)) {
-            taskENTER_CRITICAL(&g_cfg_mux);
-            g_cam_cfg = cfg;
-            taskEXIT_CRITICAL(&g_cfg_mux);
-            ++g_config_version;
-            uart.sendCamConfig(cfg);
+        if (!swarm_auth_verify(buf, sizeof(cfg), buf + sizeof(cfg))) {
+            return;
         }
-    } else if (len == (int)sizeof(MissionTargetPacket) &&
+        if (!swarm_validate_cam_config(&cfg)) {
+            return;
+        }
+        if (cfg.drone_id != SWARM_DRONE_ID_BROADCAST &&
+            cfg.drone_id != (uint8_t)g_drone_id) {
+            return;
+        }
+        taskENTER_CRITICAL(&g_cfg_mux);
+        g_cam_cfg = cfg;
+        taskEXIT_CRITICAL(&g_cfg_mux);
+        ++g_config_version;
+        uart.sendCamConfig(cfg);
+    } else if (len == (int)(sizeof(MissionTargetPacket) + SWARM_AUTH_TAG_LEN) &&
                magic == SWARM_MAGIC_MISSION_TARGET) {
         MissionTargetPacket target;
         memcpy(&target, buf, sizeof(target));
-        if (swarm_validate_mission_target(&target)) {
-            taskENTER_CRITICAL(&g_target_mux);
-            g_mission_target = target;
-            g_have_target = true;
-            taskEXIT_CRITICAL(&g_target_mux);
-            ++g_target_version;
-            uart.sendMissionTarget(target);
+        if (!swarm_auth_verify(buf, sizeof(target), buf + sizeof(target))) {
+            return;
         }
+        if (!swarm_validate_mission_target(&target)) {
+            return;
+        }
+        if (target.drone_id != SWARM_DRONE_ID_BROADCAST &&
+            target.drone_id != (uint8_t)g_drone_id) {
+            return;
+        }
+        taskENTER_CRITICAL(&g_target_mux);
+        g_mission_target = target;
+        g_have_target = true;
+        taskEXIT_CRITICAL(&g_target_mux);
+        ++g_target_version;
+        uart.sendMissionTarget(target);
     }
 }
 
@@ -670,7 +737,7 @@ static void netTaskLoop(void *arg) {
         ControlMsg relay_msg;
         while (g_relay_ctrl_queue != nullptr &&
                xQueueReceive(g_relay_ctrl_queue, &relay_msg, 0) == pdTRUE) {
-            handleServerControl(relay_msg.pkt, relay_msg.rx_ms, true);
+            handleServerControl(relay_msg.pkt, nullptr, relay_msg.rx_ms, true);
         }
 
         /* ---- UART frames from flight controller ---- */
@@ -825,15 +892,22 @@ static void netTaskLoop(void *arg) {
 
 static bool wifiInit() {
     WiFi.persistent(false);
+#if CAM_ENABLE_SOFTAP
     WiFi.mode(WIFI_AP_STA);
+#else
+    WiFi.mode(WIFI_STA);
+#endif
     WiFi.setSleep(false);
     esp_wifi_set_ps(WIFI_PS_NONE);
 
-    const bool ap_ok = WiFi.softAP(CAM_AP_SSID, CAM_AP_PASS,
-                                   (int)CAM_WIFI_CHANNEL, 0, 4);
+    bool ap_ok = true;
+#if CAM_ENABLE_SOFTAP
+    ap_ok = WiFi.softAP(CAM_AP_SSID, CAM_AP_PASS,
+                        (int)CAM_WIFI_CHANNEL, 0, 4);
     if (!ap_ok) {
         Serial.println("[WIFI] softAP failed");
     }
+#endif
 
     WiFi.begin(CAM_STA_SSID, CAM_STA_PASS, (int32_t)CAM_WIFI_CHANNEL);
     const uint32_t t0 = millis();

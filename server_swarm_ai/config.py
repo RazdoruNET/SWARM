@@ -17,6 +17,7 @@ if str(_SHARED_DIR) not in sys.path:
 
 from protocol import (
     CamConfigPacket,
+    DEFAULT_AUTH_KEY,
     MissionTargetPacket,
     SWARM_DRONE_ID_BROADCAST,
     SWARM_UDP_PORT_CTRL,
@@ -46,14 +47,31 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+def _env_bytes(name: str, default: bytes) -> bytes:
+    value = os.environ.get(name)
+    return value.encode() if value else default
+
+
+def _env_list(name: str) -> tuple:
+    raw = os.environ.get(name, "")
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
 @dataclass
 class Config:
     # ------------------------------------------------------------------ network
-    host: str = os.environ.get("SWARM_HOST", "0.0.0.0")
+    # Secure default: listen on loopback only. Set SWARM_HOST=0.0.0.0 (or the
+    # specific LAN interface address) for real hardware deployments.
+    host: str = os.environ.get("SWARM_HOST", "127.0.0.1")
     video_port: int = _env_int("SWARM_VIDEO_PORT", SWARM_UDP_PORT_VIDEO)       # 5600
     telemetry_port: int = _env_int("SWARM_TELEM_PORT", SWARM_UDP_PORT_TELEM)  # 5601
     control_port: int = _env_int("SWARM_CTRL_PORT", SWARM_UDP_PORT_CTRL)      # 5602
     socket_rcvbuf: int = _env_int("SWARM_RCVBUF", 4 * 1024 * 1024)
+    # Optional comma-separated allowlist of drone source IPs. When set, UDP
+    # telemetry/video from any other address is dropped.
+    allowed_drone_ips: tuple = _env_list("SWARM_ALLOWED_DRONE_IPS")
+    # Shared HMAC-SHA256 key appended to all server->drone control packets.
+    auth_key: bytes = _env_bytes("SWARM_AUTH_KEY", DEFAULT_AUTH_KEY)
 
     # ------------------------------------------------------------ frame assembler
     frame_timeout_s: float = _env_float("SWARM_FRAME_TIMEOUT", 0.25)

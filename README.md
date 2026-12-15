@@ -174,6 +174,8 @@ M4 (RL, CW)  = T + roll + pitch - yaw
 
 Порты UDP задаются в одном месте (общий заголовок `swarm_protocol.h`): `5600/5601/5602`. Сервер слушает 5600/5601 и шлёт на 5602. IP бортов назначаются DHCP с резервированием по MAC; IP сервера фиксирован `192.168.0.216`.
 
+**Безопасность канала управления.** Все пакеты сервер → борт (`ControlPacket`, `CamConfigPacket`, `MissionTargetPacket`) дополняются 16-байтовым тегом HMAC-SHA256; тот же ключ (`SWARM_AUTH_KEY` на сервере, `CAM_AUTH_KEY` в прошивке) подписывает кадры ESP-NOW (beacon/mission/relay). CAM принимает UDP-команды только с IP сервера (`CAM_SERVER_IP`), проверяет `drone_id` и монотонный `seq` (защита от повтора). Wi-Fi-учётные данные, IP сервера и ключ хранятся в git-ignored `firmware_cam_swarm/include/swarm_secrets.h` (шаблон — `swarm_secrets.example.h`). Сервер по умолчанию слушает только `127.0.0.1`; для реального стенда задайте `SWARM_HOST=0.0.0.0` (или адрес интерфейса), `SWARM_AUTH_KEY` и, при необходимости, `SWARM_ALLOWED_DRONE_IPS`. SoftAP на CAM по умолчанию выключен (`CAM_ENABLE_SOFTAP=0`).
+
 ### 3.3 Бинарный протокол UDP и UART
 
 Общие правила: little-endian, packed-структуры, `magic` + `version` + `crc16` (CRC16-CCITT, полином `0x1021`, init `0xFFFF`, без финального XOR) в каждом пакете. При несовпадении CRC/версии пакет отбрасывается и учитывается в счётчике ошибок; на UART парсер скользит по байтам до следующего `0xAA 0x55`.

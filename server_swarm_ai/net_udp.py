@@ -71,6 +71,7 @@ class NetworkEngine:
         self.on_cam_status = on_cam_status
         self.on_relay = on_relay
         self.on_swarm_packet = on_swarm_packet
+        self._allowed_ips = set(cfg.allowed_drone_ips)
 
         self.video_transport: Optional[asyncio.DatagramTransport] = None
         self.telemetry_transport: Optional[asyncio.DatagramTransport] = None
@@ -126,12 +127,24 @@ class NetworkEngine:
         self.telemetry_transport = None
         self.send_transport = None
 
+    def _source_allowed(self, addr: Tuple[str, int]) -> bool:
+        if not self._allowed_ips:
+            return True
+        if addr[0] in self._allowed_ips:
+            return True
+        log.warning("Dropping UDP packet from unlisted source %s", addr[0])
+        return False
+
     def _handle_video(self, data: bytes, addr: Tuple[str, int]) -> None:
+        if not self._source_allowed(addr):
+            return
         self.packets_received_video += 1
         self.bytes_received_video += len(data)
         self.on_video(data, addr)
 
     def _handle_telemetry(self, data: bytes, addr: Tuple[str, int]) -> None:
+        if not self._source_allowed(addr):
+            return
         self.packets_received_telemetry += 1
         self.bytes_received_telemetry += len(data)
         if len(data) < 4:

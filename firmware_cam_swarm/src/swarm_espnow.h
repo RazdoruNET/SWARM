@@ -100,7 +100,7 @@ private:
     void recordRssi(const uint8_t *mac, int8_t rssi);
     int8_t lookupRssi(const uint8_t *mac) const;
     bool historySeenOrAdd(uint8_t origin_id, uint16_t msg_id);
-    bool sendRaw(const void *data, size_t len);
+    bool sendSigned(const void *data, size_t len);
 
     static SwarmEspNow *s_instance;
 

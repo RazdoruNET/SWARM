@@ -6,6 +6,8 @@ with shared/protocol.h and README.md.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import struct
 from dataclasses import dataclass
 from typing import Iterable, List, Optional, Tuple
@@ -25,6 +27,13 @@ SWARM_MAGIC_SWARM_MISSION = 0x53574D53
 SWARM_UDP_PORT_VIDEO = 5600
 SWARM_UDP_PORT_TELEM = 5601
 SWARM_UDP_PORT_CTRL = 5602
+
+# HMAC-SHA256 authentication tag (truncated) appended to authenticated
+# server->drone and ESP-NOW frames.
+SWARM_AUTH_TAG_LEN = 16
+# Placeholder default shared key. Override with SWARM_AUTH_KEY on the server
+# and CAM_AUTH_KEY in firmware secrets; never deploy with this value.
+DEFAULT_AUTH_KEY = b"CHANGE_ME_SWARM_SHARED_KEY"
 
 SWARM_VIDEO_CHUNK_MAX = 1400
 SWARM_TOF_COUNT = 5
@@ -732,3 +741,19 @@ class UartFrameParser:
             return self._type, bytes(self._buf)
         self.errors += 1
         return None
+
+
+# ---------------------------------------------------------------------------
+# Message authentication (HMAC-SHA256, truncated to SWARM_AUTH_TAG_LEN)
+# ---------------------------------------------------------------------------
+
+def compute_auth_tag(key: bytes, packet: bytes) -> bytes:
+    """Return the truncated HMAC-SHA256 tag for ``packet``."""
+    return hmac.new(key, packet, hashlib.sha256).digest()[:SWARM_AUTH_TAG_LEN]
+
+
+def verify_auth_tag(key: bytes, packet: bytes, tag: bytes) -> bool:
+    """Constant-time verification of an authentication tag."""
+    if len(tag) != SWARM_AUTH_TAG_LEN:
+        return False
+    return hmac.compare_digest(compute_auth_tag(key, packet), tag)

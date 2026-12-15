@@ -6,9 +6,11 @@ Topology
   commands (``ControlPacket``, ``CamConfigPacket``, ``MissionTargetPacket``)
   back to ``<source_ip>:5602``.  Because all simulated drones share
   ``127.0.0.1`` (macOS does not route 127.0.0.0/8 aliases by default), a
-  small router socket binds ``0.0.0.0:5602`` and forwards each datagram to
-  the per-drone socket selected by ``drone_id`` (byte 5 in every server
-  packet).  Broadcast ``0xFF`` packets are replicated to all drones.
+  small router socket binds ``127.0.0.1:5602`` (``bind_ip``) and forwards each
+  datagram to the per-drone socket selected by ``drone_id`` (byte 5 in every
+  server packet).  Broadcast ``0xFF`` packets are replicated to all drones.
+  Server packets carry a 16-byte HMAC-SHA256 tag verified here with
+  ``SWARM_AUTH_KEY`` (matching the firmware authentication).
 * Every virtual drone owns an independent UDP client bound to a unique
   local port (``local_base_port + drone_id - 1``).  That socket is used
   both to receive its forwarded commands and to transmit fragmented JPEG
@@ -20,6 +22,7 @@ No server code changes are required.
 from __future__ import annotations
 
 import logging
+import os
 import select
 import socket
 import struct
@@ -38,7 +41,9 @@ from protocol import (
     CamConfigPacket,
     CamStatusPacket,
     ControlPacket,
+    DEFAULT_AUTH_KEY,
     MissionTargetPacket,
+    SWARM_AUTH_TAG_LEN,
     SWARM_DRONE_ID_BROADCAST,
     SWARM_MAGIC_BEACON,
     SWARM_MAGIC_CAM_CFG,
@@ -55,32 +60,44 @@ from protocol import (
     TelemetryPacket,
     VIDEO_FLAG_KEYFRAME,
     VideoChunkHeader,
+    verify_auth_tag,
 )
 
 log = logging.getLogger("sim_net")
 
+_AUTH_KEY = os.environ.get("SWARM_AUTH_KEY", DEFAULT_AUTH_KEY.decode()).encode()
+
 _SERVER_PACKET_LENGTHS = {
-    SWARM_MAGIC_CTRL: 24,
-    SWARM_MAGIC_CAM_CFG: 20,
-    SWARM_MAGIC_MISSION_TARGET: 32,
-    SWARM_MAGIC_SWARM_MISSION: 32,
-    SWARM_MAGIC_BEACON: 32,
+    SWARM_MAGIC_CTRL: 24 + SWARM_AUTH_TAG_LEN,
+    SWARM_MAGIC_CAM_CFG: 20 + SWARM_AUTH_TAG_LEN,
+    SWARM_MAGIC_MISSION_TARGET: 32 + SWARM_AUTH_TAG_LEN,
+    SWARM_MAGIC_SWARM_MISSION: 32 + SWARM_AUTH_TAG_LEN,
+    SWARM_MAGIC_BEACON: 32 + SWARM_AUTH_TAG_LEN,
 }
 
 
 def _parse_server_packet(data: bytes):
     """Decode a datagram received from server_swarm_ai; returns (kind, pkt)."""
-    if len(data) < 20:
+    if len(data) < 20 + SWARM_AUTH_TAG_LEN:
         return None
     magic = struct.unpack_from("<I", data, 0)[0]
-    if magic == SWARM_MAGIC_CTRL and len(data) == 24:
-        pkt = ControlPacket.unpack(data)
+    if magic == SWARM_MAGIC_CTRL and len(data) == 24 + SWARM_AUTH_TAG_LEN:
+        body, tag = data[:24], data[24:]
+        if not verify_auth_tag(_AUTH_KEY, body, tag):
+            return None
+        pkt = ControlPacket.unpack(body)
         return ("control", pkt) if pkt.valid() else None
-    if magic == SWARM_MAGIC_CAM_CFG and len(data) == 20:
-        pkt = CamConfigPacket.unpack(data)
+    if magic == SWARM_MAGIC_CAM_CFG and len(data) == 20 + SWARM_AUTH_TAG_LEN:
+        body, tag = data[:20], data[20:]
+        if not verify_auth_tag(_AUTH_KEY, body, tag):
+            return None
+        pkt = CamConfigPacket.unpack(body)
         return ("cam_config", pkt) if pkt.valid() else None
-    if magic == SWARM_MAGIC_MISSION_TARGET and len(data) == 32:
-        pkt = MissionTargetPacket.unpack(data)
+    if magic == SWARM_MAGIC_MISSION_TARGET and len(data) == 32 + SWARM_AUTH_TAG_LEN:
+        body, tag = data[:32], data[32:]
+        if not verify_auth_tag(_AUTH_KEY, body, tag):
+            return None
+        pkt = MissionTargetPacket.unpack(body)
         return ("mission_target", pkt) if pkt.valid() else None
     return None
 
@@ -278,7 +295,7 @@ class SwarmNetBridge:
             self.router_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2 * 1024 * 1024)
         except OSError:
             pass
-        self.router_sock.bind(("0.0.0.0", control_port))
+        self.router_sock.bind((self.bind_ip, control_port))
         self.router_sock.setblocking(False)
 
         self._router_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM,

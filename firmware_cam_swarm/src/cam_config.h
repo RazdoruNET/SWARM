@@ -1,24 +1,45 @@
 #pragma once
 
-/* Hardware, network and timing configuration for ESP32-CAM swarm bridge. */
+/* Hardware, network and timing configuration for ESP32-CAM swarm bridge.
+ *
+ * Wi-Fi credentials and the control-auth key are secret and are NOT stored in
+ * source. Copy include/swarm_secrets.example.h to include/swarm_secrets.h and
+ * fill in the real values (that file is git-ignored), or pass the macros via
+ * build flags/environment.
+ */
+#if __has_include("swarm_secrets.h")
+#include "swarm_secrets.h"
+#endif
 
 #ifndef CAM_WIFI_CHANNEL
 #define CAM_WIFI_CHANNEL            6
 #endif
+
+/* SoftAP is disabled by default. Enable only for controlled provisioning. */
+#ifndef CAM_ENABLE_SOFTAP
+#define CAM_ENABLE_SOFTAP           0
+#endif
+
 #ifndef CAM_STA_SSID
-#define CAM_STA_SSID                "SWARM_AP"
+#error "CAM_STA_SSID is not configured (see include/swarm_secrets.example.h)"
 #endif
 #ifndef CAM_STA_PASS
-#define CAM_STA_PASS                "swarm1234"
-#endif
-#ifndef CAM_AP_SSID
-#define CAM_AP_SSID                 "SWARM_CAM"
-#endif
-#ifndef CAM_AP_PASS
-#define CAM_AP_PASS                 "swarmcam"
+#error "CAM_STA_PASS is not configured (see include/swarm_secrets.example.h)"
 #endif
 #ifndef CAM_SERVER_IP
-#define CAM_SERVER_IP               "192.168.0.216"
+#error "CAM_SERVER_IP is not configured (see include/swarm_secrets.example.h)"
+#endif
+#ifndef CAM_AUTH_KEY
+#error "CAM_AUTH_KEY is not configured (must match server SWARM_AUTH_KEY)"
+#endif
+
+#if CAM_ENABLE_SOFTAP
+#ifndef CAM_AP_SSID
+#error "CAM_AP_SSID is required when CAM_ENABLE_SOFTAP=1"
+#endif
+#ifndef CAM_AP_PASS
+#error "CAM_AP_PASS is required when CAM_ENABLE_SOFTAP=1"
+#endif
 #endif
 
 /* ESP32-CAM AI-Thinker pins. SD card is not used, GPIO14/15 are free. */
