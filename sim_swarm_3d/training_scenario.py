@@ -77,6 +77,7 @@ class TrainingScenario:
         self.surrender_distance = float(surrender_distance)
         self.assault = bool(assault)
         self.assault_headstart = float(max(0.0, min(0.8, assault_headstart)))
+        self.mothership_online = True
         self.patrol_paused = False
         self.armed_hits = 0
         self.intercepted = 0
@@ -606,6 +607,26 @@ class TrainingScenario:
             st["replan_at"] = -1e9
         return mq
 
+    def _auto_surrender_near(self, drone, sim_now: float) -> bool:
+        if self.surrender_distance <= 0.0:
+            return False
+        happened = False
+        for mq in self.mannequins:
+            if (mq.can_surrender and self.is_threat(mq) and
+                    math.hypot(mq.x - drone.position[0],
+                               mq.y - drone.position[1]) <= self.surrender_distance):
+                if self.surrender_mannequin(mq, sim_now, reason="close approach"):
+                    happened = True
+        return happened
+
+    def update_surrender(self, sim_now: float, drones) -> None:
+        """Proximity-triggered white-flag surrender for all drones (used when
+        the central mothership guidance is offline and SwarmMind takes over)."""
+        for drone in drones:
+            if self._auto_surrender_near(drone, sim_now):
+                for st in self._guidance.values():
+                    st["replan_at"] = -1e9
+
     def teleport_next_random(self, avoid_xy: Optional[Tuple[float, float]] = None) -> Mannequin:
         mq = self.mannequins[self._selected % len(self.mannequins)]
         self._selected = (self._selected + 1) % len(self.mannequins)
@@ -684,13 +705,8 @@ class TrainingScenario:
 
         # Automatically triggered white-flag mannequin: drops its weapon when
         # the drone gets close enough to engage it.
-        if self.surrender_distance > 0.0:
-            for mq in self.mannequins:
-                if (mq.can_surrender and self.is_threat(mq) and
-                        math.hypot(mq.x - drone.position[0],
-                                   mq.y - drone.position[1]) <= self.surrender_distance):
-                    self.surrender_mannequin(mq, sim_now, reason="close approach")
-                    state["replan_at"] = -1e9
+        if self._auto_surrender_near(drone, sim_now):
+            state["replan_at"] = -1e9
 
         drone_cell = self.maze.point_to_cell(drone.position[0], drone.position[1])
         max_r, max_c = self.maze.rows - 1, self.maze.cols - 1
@@ -816,6 +832,10 @@ class TrainingScenario:
                 continue
             if sim_now < mq.cooldown_until:
                 continue
+            dist_h = math.hypot(drone.position[0] - mq.x, drone.position[1] - mq.y)
+            # Cheap distance pre-filter before querying contact points.
+            if dist_h > 1.0:
+                continue
             hit = False
             try:
                 contacts = p.getContactPoints(
@@ -826,7 +846,6 @@ class TrainingScenario:
             except Exception:
                 pass
             if not hit:
-                dist_h = math.hypot(drone.position[0] - mq.x, drone.position[1] - mq.y)
                 if dist_h < 0.28 and 0.05 < drone.position[2] < 1.9:
                     hit = True
             if not hit:
@@ -893,5 +912,6 @@ class TrainingScenario:
             text += (f"assault=ON intercepted={self.intercepted} "
                      f"breached={self.breaches} waves={self.assault_waves} "
                      f"threat_progress={progress * 100.0:.0f}% ")
+        text += f"mothership={'ON' if self.mothership_online else 'OFFLINE'} "
         text += f"patrol={'PAUSED' if self.patrol_paused else 'ON'}"
         return text

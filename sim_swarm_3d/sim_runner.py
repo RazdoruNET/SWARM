@@ -20,6 +20,8 @@ and random seed every run).
 
 Hotkeys (PyBullet window):
     B - toggle simulated server link loss (ControlPacket blackhole)
+    H - DEAD HAND: toggle mothership offline/online (autonomous swarm combat
+        via ESP-NOW consensus; also emulates full link loss in --server mode)
     T - move the target (normal mode) / scatter mannequins (training mode)
     R - respawn the swarm at the launch room (also restarts assault waves)
     C - cycle the observed drone (unit) in any camera mode
@@ -74,6 +76,7 @@ if str(_SHARED) not in sys.path:
 from maze_builder import Maze, MazeBuilder
 from sim_net_bridge import SwarmNetBridge
 from training_scenario import TrainingScenario
+from swarm_intellect import SwarmConfig, SwarmMind
 from swarm_radio import SwarmRadio
 from virtual_drone import (
     TargetDetection,
@@ -167,6 +170,18 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--assault-headstart", type=float, default=0.35,
                     help="fraction of the route attackers already advanced at "
                          "start / after R (0 = start from the perimeter)")
+    ap.add_argument("--dead-hand", action="store_true",
+                    help="start with the mothership offline: the swarm fights "
+                         "autonomously on ESP-NOW consensus (dead-hand mode)")
+    ap.add_argument("--dead-hand-at", type=float, default=None,
+                    help="trigger the mothership-offline dead-hand mode after N "
+                         "seconds of combat")
+    ap.add_argument("--swarm-model", default=None,
+                    help="swarm-intellect config (.npz, trained by "
+                         "train_combat.py); default: models/swarm_mind.npz if "
+                         "present, 'off' disables")
+    ap.add_argument("--swarm-sensor-range", type=float, default=None,
+                    help="override onboard threat-detection range (m)")
     ap.add_argument("--mannequins", type=int, default=None,
                     help="number of mannequins (default 3, or 5 for --assault)")
     ap.add_argument("--armed-ratio", type=float, default=None,
@@ -361,7 +376,7 @@ def run_simulation(args: argparse.Namespace) -> int:
                 "tof_front", "tof_left", "tof_right", "tof_rear", "tof_down",
                 "target_onboard_s", "target_server_s", "armed_hits",
                 "white_flag_found", "white_flags_recognized", "surrendered",
-                "intercepted", "breaches",
+                "intercepted", "breaches", "mothership_online", "swarm_leader",
             ])
         except OSError as exc:
             log.warning("Cannot open CSV log %s: %s", args.csv_log, exc)
@@ -428,6 +443,32 @@ def run_simulation(args: argparse.Namespace) -> int:
             d.mission.flags = 0
         print(f"[training] {training.status_text()}")
 
+    # ---------------------------------------- swarm intellect / dead-hand mode
+    swarm_cfg_path = args.swarm_model
+    if swarm_cfg_path is None:
+        default_swarm = _HERE / "models" / "swarm_mind.npz"
+        swarm_cfg_path = str(default_swarm) if default_swarm.exists() else None
+    elif str(swarm_cfg_path).lower() in ("off", "none", "0"):
+        swarm_cfg_path = None
+    swarm_cfg = SwarmConfig.load(swarm_cfg_path)
+    if args.swarm_sensor_range is not None:
+        swarm_cfg.sensor_range_m = float(args.swarm_sensor_range)
+    swarm_mind: Optional[SwarmMind] = None
+    mothership_online = True
+    if training is not None:
+        swarm_mind = SwarmMind(
+            maze, training, drone_ids, launch_xy=maze.start_center,
+            config=swarm_cfg)
+        if args.dead_hand:
+            mothership_online = False
+            training.mothership_online = False
+            for d in drones.values():
+                d.force_dead_hand(time.monotonic())
+            print("[DEAD-HAND] mothership offline from start: swarm fights "
+                  "autonomously (ESP-NOW consensus, sector patrol, white flag)")
+        elif swarm_cfg_path:
+            print(f"[swarm] coordination config loaded: {swarm_cfg_path}")
+
     # ------------------------------------------------ learned models (optional)
     vision_path = args.vision_model
     if vision_path is None:
@@ -486,6 +527,10 @@ def run_simulation(args: argparse.Namespace) -> int:
     next_console = start_wall + 1.0
     next_record = start_wall
     last_rec_wall = start_wall
+    dead_hand_at = (float(args.dead_hand_at)
+                    if (args.dead_hand_at is not None and args.dead_hand_at >= 0.0)
+                    else None)
+    dead_hand_done = dead_hand_at is None
     selected_id = drone_ids[0]
     camera_mode = str(args.camera_mode)
     CAMERA_MODES = ("top", "third", "fpv")
@@ -507,6 +552,29 @@ def run_simulation(args: argparse.Namespace) -> int:
             d.server_tracking_config_seen = False
             d.server_tracking_time = 0.0
 
+    def set_mothership(online: bool, now: float) -> None:
+        """Switch the combat sortie between central guidance and dead-hand."""
+        nonlocal mothership_online
+        if training is None:
+            return
+        if online == mothership_online:
+            return
+        mothership_online = online
+        training.mothership_online = online
+        training._guidance.clear()
+        if swarm_mind is not None:
+            swarm_mind.reset()
+        if online:
+            for d in drones.values():
+                d.clear_dead_hand(now)
+            print("[DEAD-HAND] mothership link restored -> central guidance resumed",
+                  flush=True)
+        else:
+            for d in drones.values():
+                d.force_dead_hand(now)
+            print("[DEAD-HAND] mothership link lost -> autonomous swarm combat "
+                  "(ESP-NOW consensus, no central guidance)", flush=True)
+
     def respawn_swarm(now: float) -> None:
         positions = maze.spawn_positions(args.drones)
         for i, did in enumerate(drone_ids):
@@ -514,6 +582,11 @@ def run_simulation(args: argparse.Namespace) -> int:
             speed_ema[did] = 0.0
             frame_times[did].clear()
         reset_target_metrics()
+        if training is not None and swarm_mind is not None:
+            swarm_mind.reset()
+            if not mothership_online:
+                for d in drones.values():
+                    d.force_dead_hand(now)
 
     def handle_key(key: int, now: float) -> None:
         nonlocal selected_id, running, camera_mode
@@ -539,6 +612,15 @@ def run_simulation(args: argparse.Namespace) -> int:
             training.patrol_paused = not training.patrol_paused
             print(f"[KEY P] Mannequin patrol "
                   f"{'PAUSED' if training.patrol_paused else 'RESUMED'}")
+        elif key in (ord('h'), ord('H')):
+            if training is not None:
+                set_mothership(not mothership_online, now)
+            else:
+                bridge.set_control_blackhole(True)
+                for d in drones.values():
+                    d.force_dead_hand(now)
+                print("[KEY H] Mothership loss emulated: ControlPacket blackholed, "
+                      "dead-hand latched on all drones")
         elif key in (ord('w'), ord('W')) and training is not None:
             mq = training.surrender_nearest_armed(
                 drones[selected_id].position, now)
@@ -628,10 +710,20 @@ def run_simulation(args: argparse.Namespace) -> int:
                             pass
                     sim_steps += 1
                     sim_now = start_wall + sim_steps * PHYSICS_DT
+                    if (training is not None and dead_hand_at is not None and
+                            not dead_hand_done and
+                            sim_now >= start_wall + dead_hand_at):
+                        dead_hand_done = True
+                        set_mothership(False, sim_now)
                     if training is not None:
                         training.update_motion(sim_now, PHYSICS_DT)
-                        for did, drone in drones.items():
-                            training.guide_drone(drone, sim_now)
+                        if mothership_online:
+                            for did, drone in drones.items():
+                                training.guide_drone(drone, sim_now)
+                        else:
+                            training.update_surrender(sim_now, drones.values())
+                            if swarm_mind is not None:
+                                swarm_mind.update(sim_now, PHYSICS_DT, drones, radio)
                     for did, drone in drones.items():
                         drone.step_control(sim_now, PHYSICS_DT, radio, target_pos)
                     p.stepSimulation(physicsClientId=client)
@@ -665,6 +757,10 @@ def run_simulation(args: argparse.Namespace) -> int:
             # 3. Metrics / detection tracking from the latest physics state.
             if training is not None:
                 metrics["training_text"] = training.status_text()
+                if swarm_mind is not None and not mothership_online:
+                    metrics["swarm_text"] = swarm_mind.status_text()
+                else:
+                    metrics["swarm_text"] = ""
             for did, drone in drones.items():
                 drone._read_pose()
                 if drone.state in (SWARM_STATE_ARMED, SWARM_STATE_AUTONOMOUS_SWARM):
@@ -857,6 +953,11 @@ def run_simulation(args: argparse.Namespace) -> int:
                                 1 for m in training.mannequins if m.surrendered),
                             "" if training is None else training.intercepted,
                             "" if training is None else training.breaches,
+                            ("" if training is None else
+                             (1 if mothership_online else 0)),
+                            ("" if (training is None or mothership_online or
+                                    swarm_mind is None)
+                             else swarm_mind.leader_id),
                         ])
                     try:
                         csv_file.flush()
@@ -944,6 +1045,8 @@ def build_overlay(args, maze: Maze, drones: Dict[int, VirtualDrone], selected_id
     ]
     if metrics.get("training_text"):
         lines.append(str(metrics["training_text"]))
+    if metrics.get("swarm_text"):
+        lines.append(str(metrics["swarm_text"]))
     return "\n".join(lines)
 
 
@@ -974,6 +1077,8 @@ def print_console_stats(args, maze: Maze, drones: Dict[int, VirtualDrone],
           f"max_hops={rs['relay_max_hops']}")
     if metrics.get("training_text"):
         print(f"  {metrics['training_text']}")
+    if metrics.get("swarm_text"):
+        print(f"  {metrics['swarm_text']}")
     if final:
         for did in sorted(drones):
             d = drones[did]

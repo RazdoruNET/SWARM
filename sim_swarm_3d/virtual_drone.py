@@ -37,6 +37,7 @@ if str(_SHARED) not in sys.path:
 
 from protocol import (
     BEACON_FLAG_AUTONOMOUS,
+    BEACON_FLAG_DEAD_HAND,
     BEACON_FLAG_EMERGENCY_LAND,
     BEACON_FLAG_RELAY_CHAIN,
     BEACON_FLAG_SERVER_LINK_OK,
@@ -52,6 +53,8 @@ from protocol import (
     CamStatusPacket,
     ControlPacket,
     MissionTargetPacket,
+    SWARM_ROLE_AUTONOMOUS_PATROL,
+    SWARM_ROLE_AUTONOMOUS_RTB,
     SWARM_ROLE_AUTONOMOUS_SEARCH,
     SWARM_ROLE_AUTONOMOUS_TRACK,
     SWARM_ROLE_SEARCH,
@@ -103,6 +106,9 @@ FLOOR_GUARD_THROTTLE = 450.0
 
 SERVER_LOSS_AUTONOMY_MS = 200.0
 FULL_LOSS_EMERGENCY_MS = 2000.0
+# "Dead hand": mothership link considered lost for the sortie; the swarm
+# keeps fighting autonomously on onboard/ESP-NOW intelligence.
+DEAD_HAND_MS = 1000.0
 ARM_PACKETS_REQUIRED = 10
 BATTERY_CRITICAL_MV = 6000
 BATTERY_FULL_MV = 8400          # 2S LiPo
@@ -636,6 +642,9 @@ class VirtualDrone:
         self.training_assess = False
         self.policy_weights = None       # learned linear defense policy (3 x 10)
         self.white_flag = WhiteFlagDetection()
+        self.dead_hand = False
+        self.dead_hand_since = 0.0
+        self.autonomous_role = SWARM_ROLE_AUTONOMOUS_SEARCH
 
         # Metrics.
         self.wall_touches = 0
@@ -847,6 +856,9 @@ class VirtualDrone:
         flags = 0
         if self.state == SWARM_STATE_AUTONOMOUS_SWARM:
             flags |= BEACON_FLAG_AUTONOMOUS
+        if self.dead_hand:
+            flags |= BEACON_FLAG_DEAD_HAND
+            status = self.autonomous_role
         if target_found:
             flags |= BEACON_FLAG_TARGET_FOUND
         if self.state in (SWARM_STATE_EMERGENCY_LAND, SWARM_STATE_FS_DESCEND):
@@ -876,6 +888,7 @@ class VirtualDrone:
             "target_found": bool(target_found),
             "server_link_ok": bool(server_link_ok),
             "relay_chain": bool(self.relay_chain_active),
+            "dead_hand": bool(self.dead_hand),
             "telemetry_bytes": self.last_telemetry_bytes,
             "cam_status_bytes": self.last_cam_status_bytes,
         }
@@ -1380,6 +1393,10 @@ class VirtualDrone:
         server_age_ms = (now - self.last_server_time) * 1000.0 if self.have_server else 1e9
         self._server_age_s = server_age_ms / 1000.0
         server_fresh = server_age_ms <= SERVER_LOSS_AUTONOMY_MS
+        if (not self.dead_hand and self.have_server and
+                server_age_ms > DEAD_HAND_MS):
+            # Mothership lost during the sortie: latch the dead-hand mode.
+            self.force_dead_hand(now, triggers_mothership=False)
         swarm_age_ms = (now - self.last_swarm_rx_time) * 1000.0 if self.last_swarm_rx_time > 0 else 1e9
         swarm_fresh = swarm_age_ms <= SERVER_LOSS_AUTONOMY_MS
         full_loss = (server_age_ms > FULL_LOSS_EMERGENCY_MS and
@@ -1759,6 +1776,9 @@ class VirtualDrone:
         self.detection = TargetDetection()
         self.target_found_flag = False
         self.local_guidance = False
+        self.dead_hand = False
+        self.dead_hand_since = 0.0
+        self.autonomous_role = SWARM_ROLE_AUTONOMOUS_SEARCH
         self.wall_touches = 0
         self._touching_wall = False
         self.touching_wall = False
@@ -1772,6 +1792,29 @@ class VirtualDrone:
             self.state = SWARM_STATE_AUTONOMOUS_SWARM
             self.nav.reset()
             self.state_enter_time = now
+
+    def force_dead_hand(self, now: float, triggers_mothership: bool = True) -> None:
+        """Latch the 'dead hand' mode: mothership offline, swarm fights on.
+
+        The flag is broadcast in ESP-NOW beacons (BEACON_FLAG_DEAD_HAND) and
+        latched until ``reset()``/``clear_dead_hand()`` so the swarm keeps
+        operating autonomously for the rest of the combat sortie.
+        """
+        if not self.dead_hand:
+            self.dead_hand = True
+            self.dead_hand_since = now
+        if triggers_mothership and self.state not in (
+                SWARM_STATE_AUTONOMOUS_SWARM, SWARM_STATE_EMERGENCY_LAND,
+                SWARM_STATE_FS_DESCEND, SWARM_STATE_FS_DISARM):
+            self.state = SWARM_STATE_AUTONOMOUS_SWARM
+            self.nav.reset()
+            self.state_enter_time = now
+        self.local_guidance = True
+
+    def clear_dead_hand(self, now: float) -> None:
+        self.dead_hand = False
+        self.dead_hand_since = 0.0
+        self.autonomous_role = SWARM_ROLE_AUTONOMOUS_SEARCH
 
     def force_autonomous(self, now: float) -> None:
         """Used by --standalone (no ground station) to start exploration."""

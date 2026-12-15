@@ -85,6 +85,8 @@ extern "C" {
 #define SWARM_ROLE_AUTONOMOUS_SEARCH  4u
 #define SWARM_ROLE_AUTONOMOUS_TRACK   5u
 #define SWARM_ROLE_EMERGENCY_LAND     6u
+#define SWARM_ROLE_AUTONOMOUS_PATROL  7u
+#define SWARM_ROLE_AUTONOMOUS_RTB     8u
 
 /* SwarmBeaconPacket autonomous flags */
 #define BEACON_FLAG_AUTONOMOUS        0x01u
@@ -92,6 +94,7 @@ extern "C" {
 #define BEACON_FLAG_EMERGENCY_LAND    0x04u
 #define BEACON_FLAG_SERVER_LINK_OK    0x08u
 #define BEACON_FLAG_RELAY_CHAIN       0x10u
+#define BEACON_FLAG_DEAD_HAND         0x20u
 
 /* SwarmMissionPacket flags and mode_flags layout */
 #define MISSION_FLAG_TARGET_FOUND     0x10u

@@ -131,6 +131,11 @@ class SwarmRadio:
         rssi = self.estimate_rssi(dist, add_noise=False)
         return rssi > -92.0, rssi
 
+    def link_ok(self, a: Tuple[float, float, float],
+                b: Tuple[float, float, float]) -> bool:
+        """Public ESP-NOW reachability check between two world positions."""
+        return self._link_ok(a, b)[0]
+
     # --------------------------------------------------------------- update
     def update(self, now: float, drones: Dict[int, object],
                target_pos: Optional[Tuple[float, float, float]] = None) -> None:

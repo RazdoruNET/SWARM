@@ -45,6 +45,46 @@ every run, so every launch produces a different layout:
 You can force a reproducible layout with `--maze apartment:1234` (any scene
 name followed by `:seed`) or `--maze-seed 1234`.
 
+## Dead hand: autonomous swarm without the mothership
+
+The combat sortie has a "dead hand" failsafe for the case when the mothership
+(ground station / central planner / server link) goes offline while the
+mission is already running.  In dead-hand mode the swarm keeps fighting with
+no central guidance, using only onboard sensors and ESP-NOW:
+
+* every drone latches `dead_hand` (`VirtualDrone.force_dead_hand`), broadcasts
+  `BEACON_FLAG_DEAD_HAND` and switches role to autonomous;
+* `swarm_intellect.SwarmMind` runs distributed combat coordination:
+  - ESP-NOW state messages (reachability = RSSI/range model of `SwarmRadio`)
+    with locally detected threat contacts, current claim, leader vote and
+    battery; contacts are flooded hop-by-hop through the mesh;
+  - deterministic distributed target auction: each drone bids its BFS path
+    length (urgency bonus for attackers close to the core, claim hysteresis),
+    conflicts resolved by `(bid, drone_id)`;
+  - leader election (lowest id among connected armed drones) for reporting
+    and conflict resolution;
+  - sector combat air patrol when no threats are known (each drone sweeps its
+    own maze sector with the onboard 5x ToF navigator);
+  - battery-aware RTB to the launch pad (`rtb_battery_mv`);
+  - white-flag protocol: a surrendered attacker is inspected from standoff
+    distance with the onboard MLP detector, then released from the claims.
+
+Trigger / demo:
+* hotkey `H` in the PyBullet window toggles mothership offline/online;
+* `python sim_runner.py --dead-hand` starts directly in dead-hand mode;
+* `python sim_runner.py --dead-hand-at 6` runs guided assault for 6 s, then
+  cuts the mothership and lets the swarm finish the fight on its own;
+* in `--server` mode, `H` blackholes `ControlPacket`s and latches dead hand;
+  losing the server for > 1 s during a sortie (`DEAD_HAND_MS`) also triggers
+  the dead-hand latch automatically.
+
+Combat training for the swarm-intellect parameters:
+`python train_combat.py --generations 3 --population 5 --episode-seconds 10`
+guides the swarm for `--switch-seconds`, then triggers dead hand and scores
+`15*intercepted - 25*breaches - 0.3*wall_touches + 20*white_flags_recognized`;
+the best configuration is saved to `models/swarm_mind.npz`
+(`models/combat_training_history.csv`).
+
 ## Screenshots gallery
 
 `capture_screenshots.py` runs the assault scenario in every procedural scene and
