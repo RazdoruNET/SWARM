@@ -137,7 +137,7 @@ class Maze:
         self.floor_ids: Set[int] = set()
         self.scene_type: str = "labyrinth"
         self.ceiling_collision_id: Optional[int] = None
-        self.ceiling_visual_id: Optional[int] = None
+        self.ceiling_rgba: Tuple[float, float, float, float] = (0.12, 0.13, 0.16, 1.0)
         self.ceiling_z: float = wall_height + 0.05
         self.target_id: Optional[int] = None
         self.target_z = DEFAULT_TARGET_Z
@@ -207,13 +207,18 @@ class Maze:
         return body_id in self.wall_ids or body_id in self.obstacle_ids
 
     def set_ceiling_visible(self, visible: bool) -> None:
-        """Hide/show only the visual ceiling (collision ceiling stays solid)."""
-        if self.ceiling_visual_id is None:
+        """Make the ceiling transparent for the top-down observer camera.
+
+        The ceiling body keeps its collision at all times; only its visual
+        alpha is toggled (alpha 0 hides it in both TinyRenderer and OpenGL).
+        """
+        if self.ceiling_collision_id is None:
             return
-        z = self.ceiling_z if visible else -100.0
+        rgba = list(self.ceiling_rgba)
+        rgba[3] = 1.0 if visible else 0.0
         try:
-            p.resetBasePositionAndOrientation(
-                self.ceiling_visual_id, (0.0, 0.0, z), (0.0, 0.0, 0.0, 1.0),
+            p.changeVisualShape(
+                self.ceiling_collision_id, -1, rgbaColor=rgba,
                 physicsClientId=self.client)
         except Exception:
             pass
@@ -813,6 +818,24 @@ class MazeBuilder:
             maze.floor_ids.add(body)
         return body
 
+    def _add_collision_box(self, pos: Sequence[float],
+                           half_extents: Sequence[float],
+                           kind: str, maze: Maze) -> int:
+        cs = p.createCollisionShape(
+            p.GEOM_BOX, halfExtents=list(half_extents),
+            physicsClientId=self.client)
+        body = p.createMultiBody(
+            baseMass=0.0, baseCollisionShapeIndex=cs,
+            baseVisualShapeIndex=-1, basePosition=list(pos),
+            physicsClientId=self.client)
+        if kind == "obstacle":
+            maze.obstacle_ids.add(body)
+        elif kind == "wall":
+            maze.wall_ids.add(body)
+        elif kind == "floor":
+            maze.floor_ids.add(body)
+        return body
+
     def _add_cylinder(self, pos: Sequence[float], radius: float, height: float,
                       rgba: Sequence[float], maze: Maze) -> int:
         cs = p.createCollisionShape(
@@ -846,19 +869,16 @@ class MazeBuilder:
             floor_rgba, "floor", maze,
         )
         if ceiling_rgba is not None:
-            # Collision ceiling is always solid; its visual twin can be
-            # hidden for the top-down observer camera.
+            # One ceiling body: solid collision, visual alpha toggled by
+            # Maze.set_ceiling_visible() for the top-down observer camera.
+            maze.ceiling_rgba = (float(ceiling_rgba[0]), float(ceiling_rgba[1]),
+                                 float(ceiling_rgba[2]), 1.0)
             maze.ceiling_collision_id = self._add_box(
                 (0.0, 0.0, wh + 0.05),
                 (maze.width * 0.5 + 1.0, maze.height * 0.5 + 1.0, 0.05),
                 ceiling_rgba, "wall", maze,
             )
             maze.ceiling_z = wh + 0.05
-            maze.ceiling_visual_id = self._add_visual_box(
-                (0.0, 0.0, wh + 0.05),
-                (maze.width * 0.5 + 1.0, maze.height * 0.5 + 1.0, 0.05),
-                ceiling_rgba,
-            )
 
         if not maze.open_east or not maze.open_north:
             return
