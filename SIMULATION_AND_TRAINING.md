@@ -2,7 +2,8 @@
 
 > **Статус документа:** Simulation, Training & Sim-to-Real Specification v1.0  
 > **Область применения:** роевая симуляция PyBullet (`sim_swarm_3d/`), калибровка и обучение систем зрения (`server_swarm_ai/`, `firmware_cam_swarm/`), стендовые испытания роя и регламент переноса параметров на реальный борт.  
-> **Смежные документы:** [README.md](./README.md) — архитектура и протоколы; [HARDWARE_AND_SCHEMATICS.md](./HARDWARE_AND_SCHEMATICS.md) — силовая часть, питание 4S, распиновка; [sim_swarm_3d/README.md](./sim_swarm_3d/README.md) — запуск симулятора.
+> **Смежные документы:** [README.md](./README.md) — архитектура и протоколы; [HARDWARE_AND_SCHEMATICS.md](./HARDWARE_AND_SCHEMATICS.md) — силовая часть, питание 4S, распиновка; [sim_swarm_3d/README.md](./sim_swarm_3d/README.md) — запуск симулятора.  
+> **Лицензия:** [LICENSE](./LICENSE) — только самооборона и личное некоммерческое использование; коммерческое и военное применение запрещены.
 
 ---
 
