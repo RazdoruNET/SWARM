@@ -1,0 +1,527 @@
+"""SWARM 3D PyBullet SITL runner.
+
+Usage:
+    python sim_runner.py --drones 3 --maze labyrinth_1
+
+Run ``server_swarm_ai/main.py`` in another terminal first; virtual drones
+register themselves over UDP 5600/5601 and receive commands on 5602.
+
+Hotkeys (PyBullet window):
+    B - toggle simulated server link loss (ControlPacket blackhole)
+    T - move the target to a random room / corridor cell
+    R - respawn the swarm at the launch room
+    C - cycle the observer camera between drones
+    Q / ESC - quit
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import math
+import random
+import sys
+import time
+from collections import deque
+from pathlib import Path
+from typing import Deque, Dict, List, Optional
+
+import numpy as np
+
+try:
+    import cv2
+except ImportError:  # pragma: no cover
+    cv2 = None
+
+import pybullet as p
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+_SHARED = _HERE.parent / "shared"
+if str(_SHARED) not in sys.path:
+    sys.path.insert(0, str(_SHARED))
+
+from maze_builder import Maze, MazeBuilder
+from sim_net_bridge import SwarmNetBridge
+from swarm_radio import SwarmRadio
+from virtual_drone import TargetDetection, VirtualDrone, _clamp
+
+from protocol import (
+    SWARM_STATE_ARMED,
+    SWARM_STATE_AUTONOMOUS_SWARM,
+    SWARM_STATE_DISARMED,
+    SWARM_STATE_EMERGENCY_LAND,
+    SWARM_STATE_ERROR,
+    SWARM_STATE_FS_DESCEND,
+    SWARM_STATE_FS_DISARM,
+    SWARM_TOF_COUNT,
+    SWARM_TOF_DOWN,
+    SWARM_TOF_FRONT,
+    SWARM_TOF_LEFT,
+    SWARM_TOF_NONE,
+    SWARM_TOF_REAR,
+    SWARM_TOF_RIGHT,
+    SWARM_UDP_PORT_CTRL,
+    SWARM_UDP_PORT_TELEM,
+    SWARM_UDP_PORT_VIDEO,
+    VIDEO_FLAG_KEYFRAME,
+)
+
+PHYSICS_DT = 1.0 / 100.0
+
+STATE_NAMES = {
+    SWARM_STATE_DISARMED: "DISARMED",
+    SWARM_STATE_ARMED: "SERVER_GUIDED",
+    SWARM_STATE_FS_DESCEND: "FS_DESCEND",
+    SWARM_STATE_FS_DISARM: "FS_DISARM",
+    SWARM_STATE_ERROR: "ERROR",
+    SWARM_STATE_AUTONOMOUS_SWARM: "AUTONOMOUS",
+    SWARM_STATE_EMERGENCY_LAND: "EMERG_LAND",
+}
+
+
+def parse_args(argv=None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="SWARM 3D PyBullet SITL simulator")
+    ap.add_argument("--drones", type=int, default=1, help="number of drones (1..5)")
+    ap.add_argument("--maze", default="labyrinth_1",
+                    help="labyrinth_1, labyrinth_2, labyrinth_3, testing_arena or seed:N")
+    ap.add_argument("--maze-seed", type=int, default=None)
+    ap.add_argument("--server-ip", default="127.0.0.1")
+    ap.add_argument("--video-port", type=int, default=SWARM_UDP_PORT_VIDEO)
+    ap.add_argument("--telemetry-port", type=int, default=SWARM_UDP_PORT_TELEM)
+    ap.add_argument("--control-port", type=int, default=SWARM_UDP_PORT_CTRL)
+    ap.add_argument("--local-base-port", type=int, default=5610)
+    ap.add_argument("--headless", action="store_true",
+                    help="PyBullet DIRECT mode without a window (no hotkeys)")
+    ap.add_argument("--duration", type=float, default=0.0,
+                    help="stop after N seconds (0 = run until closed)")
+    ap.add_argument("--standalone", action="store_true",
+                    help="no server: immediately enter AUTONOMOUS_SWARM mode")
+    ap.add_argument("--strict-failsafe", action="store_true",
+                    help="enable firmware 2 s full-link-loss emergency landing")
+    ap.add_argument("--espnow-range", type=float, default=8.0,
+                    help="simulated ESP-NOW range in metres")
+    ap.add_argument("--camera-distance", type=float, default=3.2)
+    ap.add_argument("--log-level", default="INFO")
+    return ap.parse_args(argv)
+
+
+def _short_tof(drone: VirtualDrone) -> str:
+    def one(x: int) -> str:
+        return "--" if x == SWARM_TOF_NONE else str(int(x))
+    t = drone.tof_mm
+    return (f"F{one(t[SWARM_TOF_FRONT])} L{one(t[SWARM_TOF_LEFT])} "
+            f"R{one(t[SWARM_TOF_RIGHT])} B{one(t[SWARM_TOF_REAR])} "
+            f"D{one(t[SWARM_TOF_DOWN])}")
+
+
+def run_simulation(args: argparse.Namespace) -> int:
+    args.drones = int(max(1, min(5, args.drones)))
+    logging.basicConfig(
+        level=getattr(logging, str(args.log_level).upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    log = logging.getLogger("sim_runner")
+
+    # ------------------------------------------------------------ connect
+    headless = args.headless
+    if headless:
+        client = p.connect(p.DIRECT)
+    else:
+        try:
+            client = p.connect(p.GUI)
+        except Exception:
+            client = p.connect(p.DIRECT)
+        if client < 0:
+            log.warning("PyBullet GUI unavailable, falling back to DIRECT mode")
+            client = p.connect(p.DIRECT)
+            headless = True
+    if client < 0:
+        print("Failed to initialise PyBullet", file=sys.stderr)
+        return 2
+
+    try:
+        p.setGravity(0.0, 0.0, -9.81, physicsClientId=client)
+        p.setTimeStep(PHYSICS_DT, physicsClientId=client)
+        p.setPhysicsEngineParameter(
+            fixedTimeStep=PHYSICS_DT, numSolverIterations=50, numSubSteps=1,
+            physicsClientId=client)
+        if not headless:
+            for flag_name, value in (
+                ("COV_ENABLE_GUI", 0),
+                ("COV_ENABLE_KEYBOARD_SHORTCUTS", 0),
+                ("COV_ENABLE_RENDERING", 1),
+            ):
+                flag = getattr(p, flag_name, None)
+                if flag is not None:
+                    try:
+                        p.configureDebugVisualizer(flag, value, physicsClientId=client)
+                    except Exception:
+                        pass
+    except Exception as exc:
+        log.warning("PyBullet configuration warning: %s", exc)
+
+    # --------------------------------------------------------------- maze
+    maze: Maze = MazeBuilder(client).build(args.maze, seed=args.maze_seed)
+    for body_id in (maze.wall_ids | maze.obstacle_ids):
+        try:
+            p.changeDynamics(body_id, -1, restitution=0.45,
+                             lateralFriction=0.55, physicsClientId=client)
+        except Exception:
+            pass
+    for body_id in maze.floor_ids:
+        try:
+            p.changeDynamics(body_id, -1, restitution=0.15,
+                             lateralFriction=0.7, physicsClientId=client)
+        except Exception:
+            pass
+
+    # ----------------------------------------------------------- networking
+    drone_ids = list(range(1, args.drones + 1))
+    drones: Dict[int, VirtualDrone] = {}
+    try:
+        bridge = SwarmNetBridge(
+            drone_ids, server_ip=args.server_ip,
+            video_port=args.video_port, telem_port=args.telemetry_port,
+            control_port=args.control_port,
+            local_base_port=args.local_base_port)
+    except OSError as exc:
+        print(f"Cannot bind control port {args.control_port} "
+              f"(another simulator/server running?): {exc}", file=sys.stderr)
+        p.disconnect(physicsClientId=client)
+        return 3
+    bridge.start()
+
+    spawn_positions = maze.spawn_positions(args.drones)
+    for i, did in enumerate(drone_ids):
+        drones[did] = VirtualDrone(
+            did, client, spawn_positions[i],
+            strict_failsafe=args.strict_failsafe,
+            random_seed=did * 7919 + maze.seed,
+        )
+
+    def _send_to_server(gateway_id: int, data: bytes, is_relay: bool) -> bool:
+        client_net = bridge.clients.get(gateway_id)
+        if client_net is None:
+            return False
+        return client_net.send_raw_telemetry(data, relay=is_relay)
+
+    radio = SwarmRadio(range_m=args.espnow_range, send_to_server=_send_to_server)
+
+    start_wall = time.monotonic()
+    if args.standalone:
+        for d in drones.values():
+            d.force_autonomous(start_wall)
+
+    target_pos = maze.target_position()
+    rng = random.Random()
+    frame_times: Dict[int, Deque[float]] = {did: deque(maxlen=512) for did in drone_ids}
+    speed_ema: Dict[int, float] = {did: 0.0 for did in drone_ids}
+    next_telemetry = {did: start_wall + i * 0.002 for i, did in enumerate(drone_ids)}
+    next_video = {did: start_wall + i * 0.013 for i, did in enumerate(drone_ids)}
+    next_cam_status = {did: start_wall + 0.4 + i * 0.05 for i, did in enumerate(drone_ids)}
+    next_debug = start_wall
+    next_overlay = start_wall
+    next_console = start_wall + 1.0
+    selected_id = drone_ids[0]
+    running = True
+
+    metrics = {
+        "onboard_detect_time": None,
+        "server_detect_time": None,
+        "onboard_detect_drone": None,
+        "t0": start_wall,
+    }
+
+    def reset_target_metrics() -> None:
+        metrics["onboard_detect_time"] = None
+        metrics["server_detect_time"] = None
+        metrics["onboard_detect_drone"] = None
+        for d in drones.values():
+            d.detection = TargetDetection()
+            d.server_tracking_config_seen = False
+            d.server_tracking_time = 0.0
+
+    def respawn_swarm(now: float) -> None:
+        positions = maze.spawn_positions(args.drones)
+        for i, did in enumerate(drone_ids):
+            drones[did].reset(positions[i], now)
+            speed_ema[did] = 0.0
+            frame_times[did].clear()
+        reset_target_metrics()
+
+    def handle_key(key: int, now: float) -> None:
+        nonlocal selected_id, running
+        if key in (ord('b'), ord('B')):
+            bridge.set_control_blackhole(not bridge.blackhole_control)
+            print(f"[KEY B] Server ControlPacket link: "
+                  f"{'LOST (blackhole ON)' if bridge.blackhole_control else 'ONLINE'}")
+        elif key in (ord('t'), ord('T')):
+            pos = maze.move_target_random(rng)
+            reset_target_metrics()
+            print(f"[KEY T] Target moved to ({pos[0]:+.2f}, {pos[1]:+.2f}, {pos[2]:.2f})")
+        elif key in (ord('r'), ord('R')):
+            respawn_swarm(now)
+            print("[KEY R] Swarm respawned at launch room")
+        elif key in (ord('c'), ord('C')):
+            idx = drone_ids.index(selected_id)
+            selected_id = drone_ids[(idx + 1) % len(drone_ids)]
+            print(f"[KEY C] Observer camera -> drone {selected_id}")
+        elif key in (ord('q'), ord('Q'), 27):
+            running = False
+
+    ray_line_ids: Dict[int, List[int]] = {
+        did: [-1] * SWARM_TOF_COUNT for did in drone_ids}
+    overlay_id = -1
+    gui = not headless
+
+    # ------------------------------------------------------------ main loop
+    try:
+        while running:
+            loop_start = time.monotonic()
+            now = loop_start
+
+            # 1. Drain server -> drone packets.
+            for did, drone in drones.items():
+                for kind, pkt, recv_time in bridge.client(did).poll():
+                    drone.handle_packet(kind, pkt, recv_time, now)
+
+            # 2. FC / firmware update (raycasts, control, forces).
+            for did, drone in drones.items():
+                drone.step_control(now, PHYSICS_DT, radio, target_pos)
+
+            # 3. Integrate rigid bodies.
+            p.stepSimulation(physicsClientId=client)
+
+            # 4. ESP-NOW medium: beacons, mission sharing, multi-hop relay.
+            radio.update(now, drones, target_pos)
+
+            # 5. Contacts / metrics / detection tracking.
+            for did, drone in drones.items():
+                drone.update_contacts(maze, now)
+                if drone.state in (SWARM_STATE_ARMED, SWARM_STATE_AUTONOMOUS_SWARM):
+                    if not drone.touching_wall:
+                        hv = math.hypot(drone.velocity[0], drone.velocity[1])
+                        speed_ema[did] = speed_ema[did] * 0.98 + hv * 0.02
+                det = drone.detection
+                if det.found:
+                    if metrics["onboard_detect_time"] is None:
+                        metrics["onboard_detect_time"] = det.timestamp
+                        metrics["onboard_detect_drone"] = did
+                if drone.server_tracking_time > 0.0 and metrics["server_detect_time"] is None:
+                    metrics["server_detect_time"] = drone.server_tracking_time
+
+            # 6. Telemetry at 50 Hz.
+            for did, drone in drones.items():
+                if now >= next_telemetry[did]:
+                    next_telemetry[did] = now + 0.02
+                    pkt, raw = drone.make_telemetry(now)
+                    bridge.client(did).send_telemetry(pkt)
+
+            # 7. Video frames according to CamConfig (or autonomous QVGA).
+            for did, drone in drones.items():
+                if now < next_video[did]:
+                    continue
+                fps, quality, frame_size, width, height, cvq = drone.effective_cam_config()
+                next_video[did] = now + 1.0 / max(1, fps)
+                if cv2 is None:
+                    continue
+                frame = drone.render_fpv(width, height)
+                if frame is None:
+                    continue
+                drone.process_camera_frame(frame, now)
+                try:
+                    ok, buf = cv2.imencode(
+                        ".jpg", frame,
+                        [int(cv2.IMWRITE_JPEG_QUALITY), int(cvq)])
+                except Exception:
+                    ok, buf = False, None
+                if not ok or buf is None:
+                    continue
+                jpeg = buf.tobytes()
+                flags = VIDEO_FLAG_KEYFRAME if (drone.frames_sent % 30 == 0) else 0
+                bridge.client(did).send_video_frame(jpeg, drone.frames_sent, flags)
+                drone.frames_sent += 1
+                ft = frame_times[did]
+                ft.append(now)
+                while ft and (now - ft[0]) > 2.0:
+                    ft.popleft()
+                if len(ft) >= 2 and (ft[-1] - ft[0]) > 1e-6:
+                    drone.actual_fps = (len(ft) - 1) / (ft[-1] - ft[0])
+                else:
+                    drone.actual_fps = 0.0
+
+            # 8. CamStatus at 1 Hz.
+            for did, drone in drones.items():
+                if now >= next_cam_status[did]:
+                    next_cam_status[did] = now + 1.0
+                    fps_actual = int(round(getattr(drone, "actual_fps", 0.0)))
+                    pkt, raw = drone.make_cam_status(now, fps_actual)
+                    bridge.client(did).send_cam_status(pkt)
+
+            # 9. Keyboard hotkeys.
+            if gui:
+                try:
+                    events = p.getKeyboardEvents(physicsClientId=client)
+                    for key, state in events.items():
+                        if state & p.KEY_WAS_TRIGGERED:
+                            handle_key(key, now)
+                except Exception:
+                    pass
+
+            # 10. Debug ray visualisation (red = bumper < 450 mm).
+            if gui and now >= next_debug:
+                next_debug = now + 0.066
+                for did, drone in drones.items():
+                    ids = ray_line_ids[did]
+                    for i in range(min(SWARM_TOF_COUNT, len(drone.ray_visuals))):
+                        start, end, bumper = drone.ray_visuals[i]
+                        color = [1.0, 0.1, 0.1] if bumper else [0.1, 1.0, 0.1]
+                        try:
+                            ids[i] = p.addUserDebugLine(
+                                start, end, color, lineWidth=2.0, lifeTime=0.0,
+                                replaceItemUniqueId=ids[i], physicsClientId=client)
+                        except Exception:
+                            pass
+
+            # 11. Observer camera + overlay.
+            if gui:
+                sel = drones[selected_id]
+                try:
+                    p.resetDebugVisualizerCamera(
+                        args.camera_distance, 45.0, -35.0, sel.position,
+                        physicsClientId=client)
+                except Exception:
+                    pass
+                if now >= next_overlay:
+                    next_overlay = now + 0.2
+                    text = build_overlay(
+                        args, maze, drones, selected_id, bridge, radio,
+                        speed_ema, metrics, now, start_wall)
+                    pos = (sel.position[0], sel.position[1], sel.position[2] + 1.0)
+                    try:
+                        overlay_id = p.addUserDebugText(
+                            text, pos, textColorRGB=[1.0, 1.0, 1.0],
+                            textSize=0.65, lifeTime=0.0,
+                            replaceItemUniqueId=overlay_id, physicsClientId=client)
+                    except Exception:
+                        pass
+
+            # 12. Console statistics at 1 Hz.
+            if now >= next_console:
+                next_console = now + 1.0
+                print_console_stats(args, maze, drones, bridge, radio,
+                                    speed_ema, metrics, now, start_wall)
+
+            if args.duration > 0.0 and (now - start_wall) >= args.duration:
+                running = False
+
+            elapsed = time.monotonic() - loop_start
+            sleep_s = PHYSICS_DT - elapsed
+            if sleep_s > 0.0:
+                time.sleep(sleep_s)
+
+    except KeyboardInterrupt:
+        print("\nInterrupted by user")
+    finally:
+        bridge.stop()
+        try:
+            p.disconnect(physicsClientId=client)
+        except Exception:
+            pass
+
+    elapsed = time.monotonic() - start_wall
+    print("\n=== SWARM SITL final summary ===")
+    print_console_stats(args, maze, drones, bridge, radio, speed_ema, metrics,
+                        time.monotonic(), start_wall, final=True)
+    print(f"Simulation wall time: {elapsed:.1f} s")
+    return 0
+
+
+def _detect_text(metrics: dict) -> str:
+    onboard = metrics.get("onboard_detect_time")
+    server = metrics.get("server_detect_time")
+    t0 = metrics.get("t0", 0.0)
+    if onboard is None and server is None:
+        return "TARGET: searching"
+    parts = []
+    if onboard is not None:
+        parts.append(f"onboard {onboard - t0:.1f}s (d{metrics.get('onboard_detect_drone')})")
+    if server is not None:
+        parts.append(f"server {server - t0:.1f}s")
+    return "TARGET: FOUND " + ", ".join(parts)
+
+
+def _ping_value(bridge: SwarmNetBridge, drones: Dict[int, VirtualDrone],
+                now: float) -> str:
+    vals = []
+    for did, d in drones.items():
+        if d.have_server and (now - d.last_control_rx_time) < 0.5:
+            vals.append(d.last_control_latency_ms)
+    if not vals:
+        return "--"
+    return f"{sum(vals) / len(vals):.1f} ms"
+
+
+def build_overlay(args, maze: Maze, drones: Dict[int, VirtualDrone], selected_id: int,
+                  bridge: SwarmNetBridge, radio: SwarmRadio,
+                  speed_ema: Dict[int, float], metrics: dict,
+                  now: float, start_wall: float) -> str:
+    sel = drones[selected_id]
+    link = "LINK-LOST(B)" if bridge.blackhole_control else "ONLINE"
+    state = STATE_NAMES.get(sel.state, str(sel.state))
+    lines = [
+        f"SWARM SITL | {maze.name} | drones={len(drones)} | {link}",
+        _detect_text(metrics),
+        f"cam=drone{selected_id} [{state}] det={'YES' if sel.detection.found else 'no'} "
+        f"wall={sel.wall_touches} v={speed_ema[selected_id]:.2f}m/s",
+        f"ping={_ping_value(bridge, drones, now)}  fps={getattr(sel, 'actual_fps', 0.0):.1f}  "
+        f"batt={sel.battery_mv / 1000.0:.2f}V",
+        f"tof {_short_tof(sel)}",
+        f"ESPNOW tx={radio.stats['tx_beacons']} relay={radio.stats['relay_originated']} "
+        f"hops={radio.stats['relay_max_hops']}",
+    ]
+    return "\n".join(lines)
+
+
+def print_console_stats(args, maze: Maze, drones: Dict[int, VirtualDrone],
+                        bridge: SwarmNetBridge, radio: SwarmRadio,
+                        speed_ema: Dict[int, float], metrics: dict,
+                        now: float, start_wall: float, final: bool = False) -> None:
+    mode = "BLACKHOLE" if bridge.blackhole_control else "ONLINE"
+    rel = now - start_wall
+    print(f"\n[t={rel:6.1f}s] maze={maze.name} mode={mode} "
+          f"target={_detect_text(metrics)}")
+    for did in sorted(drones):
+        d = drones[did]
+        ping = (f"{d.last_control_latency_ms:.1f}ms"
+                if d.have_server and (now - d.last_control_rx_time) < 0.5 else "--")
+        print(f"  d{did} {STATE_NAMES.get(d.state, d.state):<13} "
+              f"wall={d.wall_touches:<3} speed={speed_ema[did]:.2f}m/s "
+              f"ping={ping:<8} fps={getattr(d, 'actual_fps', 0.0):4.1f} "
+              f"batt={d.battery_mv}mV det={'Y' if d.detection.found else '-'} "
+              f"tof[{_short_tof(d)}]")
+    rs = radio.stats
+    bs = bridge.stats
+    print(f"  net: ctrl_rx={bs['control_rx']} blackholed={bs['control_blackholed']} "
+          f"cam_cfg={bs['cam_config_rx']} mission={bs['mission_target_rx']} | "
+          f"espnow tx={rs['tx_beacons']} rx={rs['rx_beacons']} "
+          f"relay orig={rs['relay_originated']} fwd={rs['relay_forwarded']} "
+          f"max_hops={rs['relay_max_hops']}")
+    if final:
+        for did in sorted(drones):
+            d = drones[did]
+            print(f"  d{did} wall_touches={d.wall_touches} "
+                  f"avg_corridor_speed={speed_ema[did]:.2f} m/s "
+                  f"state={STATE_NAMES.get(d.state, d.state)} "
+                  f"battery={d.battery_mv} mV")
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    return run_simulation(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,1428 @@
+"""Digital twin of a 3.5" cinewhoop micro-UAV for the PyBullet simulator.
+
+Implements:
+* rigid-body flight in PyBullet (420 g, ducted frame, aerodynamic drag,
+  motor spin-up inertia, elastic wall bounces, battery discharge);
+* 5x VL53L1X rangefinders via ``pybullet.rayTestBatch`` with Gaussian noise;
+* OV2640 FPV rendering through ``pybullet.getCameraImage``;
+* full emulation of ``firmware_fc`` (PID rate/angle mixer, virtual bumper,
+  arming sequence, 200 ms server-loss timeout, autonomous swarm fallback,
+  failsafe / emergency landing) and ``firmware_cam_swarm`` (JPEG camera
+  policy, onboard HSV target detector, local guidance);
+* ESP-NOW neighbour avoidance, shared target vectors and multi-hop relay are
+  driven by :class:`swarm_radio.SwarmRadio`.
+"""
+
+from __future__ import annotations
+
+import math
+import random
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+try:
+    import cv2
+except ImportError:  # pragma: no cover
+    cv2 = None
+
+import pybullet as p
+
+_SHARED = Path(__file__).resolve().parent.parent / "shared"
+if str(_SHARED) not in sys.path:
+    sys.path.insert(0, str(_SHARED))
+
+from protocol import (
+    BEACON_FLAG_AUTONOMOUS,
+    BEACON_FLAG_EMERGENCY_LAND,
+    BEACON_FLAG_RELAY_CHAIN,
+    BEACON_FLAG_SERVER_LINK_OK,
+    BEACON_FLAG_TARGET_FOUND,
+    CAM_FRAME_SIZE_QVGA,
+    CAM_FRAME_SIZE_VGA,
+    CTRL_FLAG_ANGLE_MODE,
+    CTRL_FLAG_ARM,
+    CTRL_FLAG_ALT_HOLD,
+    CTRL_FLAG_ESTOP,
+    CTRL_FLAG_LOCAL_GUIDE,
+    CamConfigPacket,
+    CamStatusPacket,
+    ControlPacket,
+    MissionTargetPacket,
+    SWARM_ROLE_AUTONOMOUS_SEARCH,
+    SWARM_ROLE_AUTONOMOUS_TRACK,
+    SWARM_ROLE_SEARCH,
+    SWARM_ROLE_TRACK,
+    SWARM_STATE_ARMED,
+    SWARM_STATE_AUTONOMOUS_SWARM,
+    SWARM_STATE_DISARMED,
+    SWARM_STATE_EMERGENCY_LAND,
+    SWARM_STATE_ERROR,
+    SWARM_STATE_FS_DESCEND,
+    SWARM_STATE_FS_DISARM,
+    SWARM_STATE_SERVER_GUIDED,
+    SWARM_TARGET_NONE,
+    SWARM_TOF_COUNT,
+    SWARM_TOF_DOWN,
+    SWARM_TOF_FRONT,
+    SWARM_TOF_LEFT,
+    SWARM_TOF_NONE,
+    SWARM_TOF_REAR,
+    SWARM_TOF_RIGHT,
+    TARGET_CFG_FLAG_ENABLED,
+    TARGET_TYPE_HSV_COLOR,
+    TELEM_FLAG_AUTONOMOUS,
+    TELEM_FLAG_EMERGENCY,
+    TELEM_FLAG_FAILSAFE,
+    TELEM_FLAG_FLOW_OK,
+    TELEM_FLAG_IMU_OK,
+    TELEM_FLAG_LINK_OK,
+    TELEM_FLAG_TARGET_FOUND,
+    TELEM_FLAG_TOF_OK,
+    TelemetryPacket,
+    VIDEO_FLAG_KEYFRAME,
+)
+
+# ---------------------------------------------------------------- constants
+MOTOR_COUNT = 4
+MOTOR_IDLE = 50
+MOTOR_MAX = 1000
+MAX_ANGLE_SETPOINT_DEG = 45.0
+MAX_RATE_SETPOINT_DPS = 250.0
+
+BUMPER_D0_MM = 450.0
+BUMPER_D_MIN_MM = 30.0
+BUMPER_MAX_DEG = 15.0
+BUMPER_K_DEG_MM = 3375.0
+BUMPER_EMERGENCY_MM = 150.0
+BUMPER_FLOOR_GUARD_MM = 100.0
+FLOOR_GUARD_THROTTLE = 450.0
+
+SERVER_LOSS_AUTONOMY_MS = 200.0
+FULL_LOSS_EMERGENCY_MS = 2000.0
+ARM_PACKETS_REQUIRED = 10
+BATTERY_CRITICAL_MV = 6000
+BATTERY_FULL_MV = 8400          # 2S LiPo
+BATTERY_CAPACITY_MAH = 850.0
+
+TOF_MAX_RANGE_M = 4.0
+TOF_NOISE_SIGMA_MM = 6.0
+TOF_UPDATE_PERIOD_S = 0.02      # VL53L1X timing budget 20 ms
+CAMERA_TILT_DEG = 15.0
+CAMERA_VFOV_DEG = 52.0
+
+# Autonomous navigation (mirrors firmware_fc/src/autonomous_nav.h)
+NAV_FRONT_SLOW_MM = 700.0
+NAV_FRONT_TURN_MM = 450.0
+NAV_SIDE_WALL_MM = 450.0
+NAV_CENTER_GAIN_DEG_MM = 0.02
+NAV_CENTER_MAX_ROLL_DEG = 12.0
+NAV_FORWARD_TILT_DEG = 8.0
+NAV_TURN_RATE_DPS = 60.0
+NAV_TURN_ANGLE_DEG = 75.0
+NAV_TURN_180_DEG = 180.0
+NAV_TURN_TIMEOUT_MS = 1400.0
+NAV_TURN_180_TIMEOUT_MS = 3200.0
+NAV_HOVER_THROTTLE = 500.0
+NAV_ALT_KP = 0.5
+NAV_THROTTLE_MIN = 280.0
+NAV_THROTTLE_MAX = 820.0
+NAV_DEFAULT_ALTITUDE_MM = 400.0
+
+
+# --------------------------------------------------------------- math utils
+def _clamp(v: float, lo: float, hi: float) -> float:
+    if v < lo:
+        return lo
+    if v > hi:
+        return hi
+    return v
+
+
+def _wrap_deg(a: float) -> float:
+    a = math.fmod(a + 180.0, 360.0)
+    if a < 0.0:
+        a += 360.0
+    return a - 180.0
+
+
+def qrot(q: Sequence[float], v: Sequence[float]) -> Tuple[float, float, float]:
+    """Rotate vector v by quaternion q (x, y, z, w)."""
+    x, y, z, w = q
+    vx, vy, vz = v
+    tx = 2.0 * (y * vz - z * vy)
+    ty = 2.0 * (z * vx - x * vz)
+    tz = 2.0 * (x * vy - y * vx)
+    return (
+        vx + w * tx + (y * tz - z * ty),
+        vy + w * ty + (z * tx - x * tz),
+        vz + w * tz + (x * ty - y * tx),
+    )
+
+
+def qconj(q: Sequence[float]) -> Tuple[float, float, float, float]:
+    return (-q[0], -q[1], -q[2], q[3])
+
+
+def _default_mission_target() -> MissionTargetPacket:
+    return MissionTargetPacket(
+        drone_id=0,
+        target_type=TARGET_TYPE_HSV_COLOR,
+        flags=TARGET_CFG_FLAG_ENABLED,
+        h_min=0, h_max=15, s_min=120, s_max=255, v_min=80, v_max=255,
+        min_area_px=80, max_area_px=30720,
+        target_width_mm=100, target_height_mm=100, min_confidence=35,
+    )
+
+
+# ------------------------------------------------------------------ filters
+class PidController:
+    """PID with conditional integration, matching firmware pid_mixer.cpp."""
+
+    def __init__(self, kp: float, ki: float, kd: float,
+                 integral_limit: float, output_limit: float) -> None:
+        self.kp = kp
+        self.ki = ki
+        self.kd = kd
+        self.integral_limit = abs(integral_limit)
+        self.output_limit = abs(output_limit)
+        self.integral = 0.0
+        self.prev_measurement = 0.0
+        self.has_prev = False
+
+    def reset(self) -> None:
+        self.integral = 0.0
+        self.prev_measurement = 0.0
+        self.has_prev = False
+
+    def update(self, setpoint: float, measurement: float, dt: float) -> float:
+        if dt <= 0.0:
+            return 0.0
+        error = setpoint - measurement
+        derivative = (measurement - self.prev_measurement) / dt if self.has_prev else 0.0
+        candidate = self.integral + error * dt
+        candidate = _clamp(candidate, -self.integral_limit, self.integral_limit)
+        output = self.kp * error + self.ki * candidate - self.kd * derivative
+        sat_high = output >= self.output_limit and error > 0.0
+        sat_low = output <= -self.output_limit and error < 0.0
+        if not sat_high and not sat_low:
+            self.integral = candidate
+        output = self.kp * error + self.ki * self.integral - self.kd * derivative
+        output = _clamp(output, -self.output_limit, self.output_limit)
+        self.prev_measurement = measurement
+        self.has_prev = True
+        return output
+
+
+class PidMixer:
+    """Firmware-compatible angle->rate cascade and X-quad mixer."""
+
+    def __init__(self) -> None:
+        self.angle_roll = PidController(6.0, 0.0, 0.0, 0.0, MAX_RATE_SETPOINT_DPS)
+        self.angle_pitch = PidController(6.0, 0.0, 0.0, 0.0, MAX_RATE_SETPOINT_DPS)
+        self.rate_roll = PidController(1.4, 0.04, 0.006, 100.0, 400.0)
+        self.rate_pitch = PidController(1.4, 0.04, 0.006, 100.0, 400.0)
+        self.rate_yaw = PidController(2.0, 0.05, 0.0, 100.0, 400.0)
+
+    def reset(self) -> None:
+        for pid in (self.angle_roll, self.angle_pitch, self.rate_roll,
+                    self.rate_pitch, self.rate_yaw):
+            pid.reset()
+
+    def update(self, dt: float, motors_active: bool, angle_mode: bool,
+               throttle_cmd: float, roll_cmd: float, pitch_cmd: float,
+               yaw_cmd: float, roll_deg: float, pitch_deg: float,
+               roll_rate_dps: float, pitch_rate_dps: float,
+               yaw_rate_dps: float) -> List[int]:
+        if not motors_active:
+            self.reset()
+            return [0, 0, 0, 0]
+
+        if angle_mode:
+            roll_sp = _clamp(roll_cmd, -MAX_ANGLE_SETPOINT_DEG, MAX_ANGLE_SETPOINT_DEG)
+            pitch_sp = _clamp(pitch_cmd, -MAX_ANGLE_SETPOINT_DEG, MAX_ANGLE_SETPOINT_DEG)
+            roll_rate_sp = self.angle_roll.update(roll_sp, roll_deg, dt)
+            pitch_rate_sp = self.angle_pitch.update(pitch_sp, pitch_deg, dt)
+        else:
+            self.angle_roll.reset()
+            self.angle_pitch.reset()
+            roll_rate_sp = _clamp(roll_cmd, -MAX_RATE_SETPOINT_DPS, MAX_RATE_SETPOINT_DPS)
+            pitch_rate_sp = _clamp(pitch_cmd, -MAX_RATE_SETPOINT_DPS, MAX_RATE_SETPOINT_DPS)
+
+        roll_out = self.rate_roll.update(roll_rate_sp, roll_rate_dps, dt)
+        pitch_out = self.rate_pitch.update(pitch_rate_sp, pitch_rate_dps, dt)
+        yaw_out = self.rate_yaw.update(
+            _clamp(yaw_cmd, -MAX_RATE_SETPOINT_DPS, MAX_RATE_SETPOINT_DPS),
+            yaw_rate_dps, dt)
+
+        t = _clamp(throttle_cmd, MOTOR_IDLE, MOTOR_MAX)
+        # M1 FR CW, M2 FL CCW, M3 RR CCW, M4 RL CW
+        m1 = t - roll_out - pitch_out - yaw_out
+        m2 = t + roll_out - pitch_out + yaw_out
+        m3 = t - roll_out + pitch_out + yaw_out
+        m4 = t + roll_out + pitch_out - yaw_out
+        out: List[int] = []
+        for raw in (m1, m2, m3, m4):
+            v = _clamp(raw, 0.0, float(MOTOR_MAX))
+            if v < MOTOR_IDLE:
+                v = MOTOR_IDLE
+            out.append(int(v + 0.5))
+        return out
+
+
+@dataclass
+class TargetDetection:
+    found: bool = False
+    err_x: float = 0.0
+    err_y: float = 0.0
+    area_px: int = 0
+    confidence: float = 0.0
+    dist_mm: int = 0
+    bbox: Tuple[int, int, int, int] = (0, 0, 0, 0)
+    frame_width: int = 0
+    frame_height: int = 0
+    timestamp: float = 0.0
+
+
+@dataclass
+class CamConfigState:
+    target_fps: int = 7
+    jpeg_quality: int = 18
+    frame_size: int = CAM_FRAME_SIZE_VGA
+    drop_ratio: int = 0
+    seq: int = 0
+    timestamp_ms: int = 0
+    last_rx: float = 0.0
+    received: bool = False
+
+
+@dataclass
+class NavOutput:
+    roll_deg: float = 0.0
+    pitch_deg: float = 0.0
+    yaw_rate_dps: float = 0.0
+    throttle: float = NAV_HOVER_THROTTLE
+    active: bool = False
+    state_name: str = "STOP"
+
+
+class LocalNavigator:
+    """Autonomous maze exploration using only the five ToF sensors."""
+
+    def __init__(self) -> None:
+        self.rng = random.Random(2024)
+        self.state = 1  # 0 STOP, 1 FORWARD, 2 TURN_LEFT, 3 TURN_RIGHT
+        self.turn_start_yaw = 0.0
+        self.turn_start_ms = 0.0
+        self.turn_angle_deg = NAV_TURN_ANGLE_DEG
+        self.last_throttle = NAV_HOVER_THROTTLE
+
+    def reset(self) -> None:
+        self.state = 1
+        self.turn_start_yaw = 0.0
+        self.turn_start_ms = 0.0
+        self.turn_angle_deg = NAV_TURN_ANGLE_DEG
+
+    def _state_name(self) -> str:
+        return {0: "STOP", 1: "FORWARD", 2: "TURN_LEFT", 3: "TURN_RIGHT"}.get(self.state, "?")
+
+    def update(self, dt: float, now_ms: float, tof_mm: Sequence[int],
+               tof_fresh: bool, yaw_cw_deg: float,
+               altitude_layer_mm: int = 0) -> NavOutput:
+        out = NavOutput()
+        if not tof_fresh:
+            out.active = False
+            out.throttle = self.last_throttle
+            out.state_name = self._state_name()
+            return out
+
+        # Altitude hold on the downward rangefinder.
+        down = tof_mm[SWARM_TOF_DOWN]
+        if down != SWARM_TOF_NONE:
+            target = float(altitude_layer_mm) if altitude_layer_mm > 0 else float(NAV_DEFAULT_ALTITUDE_MM)
+            err = target - float(down)
+            desired = _clamp(NAV_HOVER_THROTTLE + NAV_ALT_KP * err,
+                             NAV_THROTTLE_MIN, NAV_THROTTLE_MAX)
+            alpha = _clamp(dt * 5.0, 0.0, 1.0)
+            self.last_throttle += (desired - self.last_throttle) * alpha
+        out.throttle = _clamp(self.last_throttle, NAV_THROTTLE_MIN, NAV_THROTTLE_MAX)
+        out.active = True
+        out.state_name = self._state_name()
+
+        front = tof_mm[SWARM_TOF_FRONT]
+        left = tof_mm[SWARM_TOF_LEFT]
+        right = tof_mm[SWARM_TOF_RIGHT]
+
+        if self.state == 1:  # FORWARD
+            # Corridor centering roll.
+            roll = 0.0
+            if left != SWARM_TOF_NONE and right != SWARM_TOF_NONE:
+                roll = NAV_CENTER_GAIN_DEG_MM * (float(right) - float(left))
+            elif left != SWARM_TOF_NONE and float(left) < NAV_SIDE_WALL_MM:
+                roll = NAV_CENTER_GAIN_DEG_MM * (NAV_SIDE_WALL_MM - float(left))
+            elif right != SWARM_TOF_NONE and float(right) < NAV_SIDE_WALL_MM:
+                roll = -NAV_CENTER_GAIN_DEG_MM * (NAV_SIDE_WALL_MM - float(right))
+            out.roll_deg = _clamp(roll, -NAV_CENTER_MAX_ROLL_DEG, NAV_CENTER_MAX_ROLL_DEG)
+            out.yaw_rate_dps = 0.0
+
+            if front == SWARM_TOF_NONE or float(front) < NAV_FRONT_TURN_MM:
+                if left != SWARM_TOF_NONE and right != SWARM_TOF_NONE:
+                    if abs(float(left) - float(right)) < 60.0:
+                        turn_left = bool(self.rng.getrandbits(1))
+                    else:
+                        turn_left = float(left) >= float(right)
+                elif left != SWARM_TOF_NONE:
+                    turn_left = float(left) >= float(right) if right != SWARM_TOF_NONE else False
+                elif right != SWARM_TOF_NONE:
+                    turn_left = True
+                else:
+                    turn_left = bool(self.rng.getrandbits(1))
+                dead_end = (left != SWARM_TOF_NONE and right != SWARM_TOF_NONE and
+                            float(left) < 500.0 and float(right) < 500.0)
+                self.turn_angle_deg = NAV_TURN_180_DEG if dead_end else NAV_TURN_ANGLE_DEG
+                self.state = 2 if turn_left else 3
+                self.turn_start_yaw = yaw_cw_deg
+                self.turn_start_ms = now_ms
+                out.roll_deg = 0.0
+                out.pitch_deg = 0.0
+                out.yaw_rate_dps = -NAV_TURN_RATE_DPS if turn_left else NAV_TURN_RATE_DPS
+                out.state_name = self._state_name()
+                return out
+
+            scale = 1.0
+            if float(front) < NAV_FRONT_SLOW_MM:
+                scale = (float(front) - NAV_FRONT_TURN_MM) / (NAV_FRONT_SLOW_MM - NAV_FRONT_TURN_MM)
+                scale = _clamp(scale, 0.0, 1.0)
+            out.pitch_deg = -NAV_FORWARD_TILT_DEG * scale
+            out.state_name = "FORWARD"
+            return out
+
+        # Turning in place until target angle or timeout.
+        left_turn = (self.state == 2)
+        out.roll_deg = 0.0
+        out.pitch_deg = 0.0
+        out.yaw_rate_dps = -NAV_TURN_RATE_DPS if left_turn else NAV_TURN_RATE_DPS
+        delta = _wrap_deg(yaw_cw_deg - self.turn_start_yaw)
+        if left_turn:
+            angle_done = delta <= -self.turn_angle_deg
+        else:
+            angle_done = delta >= self.turn_angle_deg
+        timeout_limit = NAV_TURN_180_TIMEOUT_MS if self.turn_angle_deg >= 150.0 else NAV_TURN_TIMEOUT_MS
+        if angle_done or (now_ms - self.turn_start_ms) > timeout_limit:
+            self.state = 1
+            out.yaw_rate_dps = 0.0
+        out.state_name = self._state_name()
+        return out
+
+
+class VirtualDrone:
+    def __init__(self, drone_id: int, client: int, start_pos: Sequence[float],
+                 *,
+                 mass: float = 0.42,
+                 strict_failsafe: bool = False,
+                 random_seed: Optional[int] = None) -> None:
+        self.drone_id = drone_id
+        self.client = client
+        self.mass = float(mass)
+        self.hover_total_thrust = self.mass * 9.81
+        self.strict_failsafe = strict_failsafe
+        self.rng = random.Random(random_seed if random_seed is not None else drone_id * 977)
+
+        # Geometry: X-quad with ducted props at +/-0.06 m.
+        self.motor_offset = 0.060
+        self.duct_radius = 0.045
+        self.duct_height = 0.036
+        self.arm_length = 0.060
+        self.yaw_arm = 0.022
+        self.drag_quad = 0.06
+
+        self.start_pos = (float(start_pos[0]), float(start_pos[1]), float(start_pos[2]))
+        self.body_id = self._create_body()
+        self.home_pos = self.start_pos
+
+        # Flight state (firmware_fc emulation).
+        self.state = SWARM_STATE_DISARMED
+        self.server_ctrl = ControlPacket()
+        self.have_server = False
+        self.last_server_time = 0.0
+        self.last_control_server_ts_ms = 0
+        self.last_control_latency_ms = 0.0
+        self.arm_count = 0
+        self.await_arm_release = False
+        self.active_throttle = float(MOTOR_IDLE)
+        self.emerg_throttle = float(MOTOR_IDLE)
+        self.emerg_start = 0.0
+        self.state_enter_time = 0.0
+        self.target_found_flag = False
+        self.local_guidance = False
+        self.last_swarm_rx_time = 0.0
+        self.altitude_layer_mm = 350 + (drone_id % 3) * 150
+        self.relay_chain_active = False
+
+        self.mixer = PidMixer()
+        self.nav = LocalNavigator()
+        self.motors_actual = [0.0, 0.0, 0.0, 0.0]
+        self.last_accel_g = (0.0, 0.0, 1.0)
+
+        # Sensors and mission.
+        self.tof_mm: Tuple[int, int, int, int, int] = (SWARM_TOF_NONE,) * SWARM_TOF_COUNT
+        self.last_tof_time = -1e9
+        self.ray_visuals: List[Tuple[Tuple[float, float, float], Tuple[float, float, float], bool]] = []
+        self.detection = TargetDetection()
+        self.mission = _default_mission_target()
+        self.mission_last_rx = 0.0
+        self.cam_cfg = CamConfigState()
+        self.server_tracking_config_seen = False
+        self.server_tracking_time = 0.0
+        self.standalone = False
+
+        # Network payload caches for relayed packets.
+        self.last_telemetry_bytes = b""
+        self.last_cam_status_bytes = b""
+
+        # Metrics.
+        self.wall_touches = 0
+        self._touching_wall = False
+        self._last_wall_touch_time = -1e9
+        self.touching_wall = False
+        self.frames_sent = 0
+        self.last_control_rx_time = 0.0
+
+        # Pose cache filled by _read_pose().
+        self.position = (0.0, 0.0, 0.0)
+        self.orientation = (0.0, 0.0, 0.0, 1.0)
+        self.velocity = (0.0, 0.0, 0.0)
+        self.angular_velocity = (0.0, 0.0, 0.0)
+        self.roll_deg = 0.0
+        self.pitch_deg = 0.0
+        self.yaw_cw_deg = 0.0
+        self.forward = (1.0, 0.0, 0.0)
+        self.left = (0.0, 1.0, 0.0)
+        self.up = (0.0, 0.0, 1.0)
+        self.roll_rate_dps = 0.0
+        self.pitch_rate_dps = 0.0
+        self.yaw_rate_dps = 0.0
+        self.body_velocity = (0.0, 0.0, 0.0)
+
+        # Battery (2S LiPo).
+        self.battery_full_mv = BATTERY_FULL_MV
+        self.battery_capacity_mah = BATTERY_CAPACITY_MAH
+        self.battery_used_mah = 0.0
+        self.battery_mv = BATTERY_FULL_MV
+
+        self.telemetry_seq = 0
+        self.cam_status_seq = 0
+
+        self._read_pose()
+        self.update_tof(0.0)
+
+    # ------------------------------------------------------------- body shape
+    def _create_body(self) -> int:
+        off = self.motor_offset
+        positions = [
+            (0.0, 0.0, 0.0),          # central frame box
+            (off, -off, 0.0),         # M1 FR duct
+            (off, off, 0.0),          # M2 FL duct
+            (-off, -off, 0.0),        # M3 RR duct
+            (-off, off, 0.0),         # M4 RL duct
+        ]
+        orientations = [(0.0, 0.0, 0.0, 1.0)] * 5
+        try:
+            col = p.createCollisionShapeArray(
+                shapeTypes=[p.GEOM_BOX, p.GEOM_CYLINDER, p.GEOM_CYLINDER,
+                            p.GEOM_CYLINDER, p.GEOM_CYLINDER],
+                radii=[0.0, self.duct_radius, self.duct_radius,
+                       self.duct_radius, self.duct_radius],
+                lengths=[0.0, self.duct_height, self.duct_height,
+                         self.duct_height, self.duct_height],
+                halfExtents=[(0.045, 0.045, 0.018), (0, 0, 0), (0, 0, 0),
+                             (0, 0, 0), (0, 0, 0)],
+                collisionFramePositions=positions,
+                collisionFrameOrientations=orientations,
+                physicsClientId=self.client,
+            )
+            vis = p.createVisualShapeArray(
+                shapeTypes=[p.GEOM_BOX, p.GEOM_CYLINDER, p.GEOM_CYLINDER,
+                            p.GEOM_CYLINDER, p.GEOM_CYLINDER],
+                radii=[0.0, self.duct_radius, self.duct_radius,
+                       self.duct_radius, self.duct_radius],
+                lengths=[0.0, self.duct_height, self.duct_height,
+                         self.duct_height, self.duct_height],
+                halfExtents=[(0.045, 0.045, 0.018), (0, 0, 0), (0, 0, 0),
+                             (0, 0, 0), (0, 0, 0)],
+                rgbaColors=[
+                    (0.15, 0.15, 0.18, 1.0),
+                    (0.85, 0.25, 0.10, 1.0),
+                    (0.85, 0.25, 0.10, 1.0),
+                    (0.10, 0.55, 0.90, 1.0),
+                    (0.10, 0.55, 0.90, 1.0),
+                ],
+                visualFramePositions=positions,
+                visualFrameOrientations=orientations,
+                physicsClientId=self.client,
+            )
+            body = p.createMultiBody(
+                baseMass=self.mass,
+                baseCollisionShapeIndex=col,
+                baseVisualShapeIndex=vis,
+                basePosition=list(self.start_pos),
+                physicsClientId=self.client,
+            )
+        except Exception:
+            # Fallback: single protective disc + box (still duct-like bounce).
+            col = p.createCollisionShape(
+                p.GEOM_CYLINDER, radius=0.125, height=0.05,
+                physicsClientId=self.client)
+            vis = p.createVisualShape(
+                p.GEOM_CYLINDER, radius=0.125, height=0.05,
+                rgbaColor=(0.2, 0.6, 0.9, 1.0), physicsClientId=self.client)
+            body = p.createMultiBody(
+                baseMass=self.mass, baseCollisionShapeIndex=col,
+                baseVisualShapeIndex=vis, basePosition=list(self.start_pos),
+                physicsClientId=self.client,
+            )
+
+        try:
+            p.changeDynamics(
+                body, -1, restitution=0.45, lateralFriction=0.55,
+                linearDamping=0.16, angularDamping=0.35,
+                localInertiaDiagonal=[0.0018, 0.0018, 0.0032],
+                physicsClientId=self.client,
+            )
+        except Exception:
+            p.changeDynamics(
+                body, -1, restitution=0.45, lateralFriction=0.55,
+                linearDamping=0.16, angularDamping=0.35,
+                physicsClientId=self.client,
+            )
+        return body
+
+    # --------------------------------------------------------------- pose
+    def _read_pose(self) -> None:
+        pos, orn = p.getBasePositionAndOrientation(self.body_id, physicsClientId=self.client)
+        lin, ang = p.getBaseVelocity(self.body_id, physicsClientId=self.client)
+        self.position = tuple(pos)
+        self.orientation = tuple(orn)
+        self.velocity = tuple(lin)
+        self.angular_velocity = tuple(ang)
+        euler = p.getEulerFromQuaternion(orn)
+        self.roll_deg = math.degrees(euler[0])
+        self.pitch_deg = -math.degrees(euler[1])     # nose-up positive
+        self.yaw_cw_deg = _wrap_deg(-math.degrees(euler[2]))  # clockwise positive
+        self.forward = qrot(orn, (1.0, 0.0, 0.0))
+        self.left = qrot(orn, (0.0, 1.0, 0.0))
+        self.up = qrot(orn, (0.0, 0.0, 1.0))
+        body_ang = qrot(qconj(orn), ang)
+        self.roll_rate_dps = math.degrees(body_ang[0])
+        self.pitch_rate_dps = -math.degrees(body_ang[1])
+        self.yaw_rate_dps = -math.degrees(body_ang[2])
+        self.body_velocity = qrot(qconj(orn), lin)
+
+    # ------------------------------------------------------------ networking
+    def handle_packet(self, kind: str, pkt, recv_time: float,
+                      now: float) -> None:
+        if kind == "control":
+            if pkt.drone_id not in (self.drone_id, 0xFF):
+                return
+            self.server_ctrl = pkt
+            self.last_control_rx_time = recv_time
+            self.last_server_time = recv_time
+            self.last_control_server_ts_ms = pkt.timestamp_ms
+            # One-way delivery latency (server and sim share the host clock).
+            local_ms = int(recv_time * 1000.0) & 0xFFFFFFFF
+            latency = (local_ms - pkt.timestamp_ms) & 0xFFFFFFFF
+            self.last_control_latency_ms = float(latency) if latency < 2000 else 0.0
+            if self.have_server is False:
+                self.have_server = True
+            if self.await_arm_release:
+                if (pkt.flags & CTRL_FLAG_ARM) == 0:
+                    self.await_arm_release = False
+                self.arm_count = 0
+            elif ((pkt.flags & CTRL_FLAG_ARM) != 0 and
+                  (pkt.flags & CTRL_FLAG_ESTOP) == 0 and pkt.throttle < 50):
+                if self.arm_count < 255:
+                    self.arm_count += 1
+            else:
+                self.arm_count = 0
+        elif kind == "cam_config":
+            if pkt.drone_id not in (self.drone_id, 0xFF):
+                return
+            self.cam_cfg = CamConfigState(
+                target_fps=int(_clamp(pkt.target_fps, 1, 30)),
+                jpeg_quality=int(_clamp(pkt.jpeg_quality, 1, 63)),
+                frame_size=pkt.frame_size,
+                drop_ratio=pkt.drop_ratio,
+                seq=pkt.seq,
+                timestamp_ms=pkt.timestamp_ms,
+                last_rx=recv_time,
+                received=True,
+            )
+            # Server switches the primary tracker to 28 FPS / quality 12.
+            if pkt.target_fps >= 20:
+                self.server_tracking_config_seen = True
+                if self.server_tracking_time == 0.0:
+                    self.server_tracking_time = now
+        elif kind == "mission_target":
+            if pkt.drone_id not in (self.drone_id, 0xFF):
+                return
+            self.mission = pkt
+            self.mission_last_rx = recv_time
+
+    def note_swarm_rx(self, now: float) -> None:
+        self.last_swarm_rx_time = now
+
+    def snapshot(self) -> Dict[str, object]:
+        self._read_pose()
+        now = self.last_control_rx_time
+        local_det = self.detection.found and (self.detection.timestamp >= now)
+        target_found = self.target_found_flag or self.detection.found
+        status = SWARM_ROLE_SEARCH
+        if self.state == SWARM_STATE_AUTONOMOUS_SWARM:
+            status = SWARM_ROLE_AUTONOMOUS_TRACK if self.local_guidance else SWARM_ROLE_AUTONOMOUS_SEARCH
+        elif target_found:
+            status = SWARM_ROLE_TRACK
+        flags = 0
+        if self.state == SWARM_STATE_AUTONOMOUS_SWARM:
+            flags |= BEACON_FLAG_AUTONOMOUS
+        if target_found:
+            flags |= BEACON_FLAG_TARGET_FOUND
+        if self.state in (SWARM_STATE_EMERGENCY_LAND, SWARM_STATE_FS_DESCEND):
+            flags |= BEACON_FLAG_EMERGENCY_LAND
+        server_link_ok = self.have_server and (self._server_age_s_now() <= 0.25)
+        if server_link_ok:
+            flags |= BEACON_FLAG_SERVER_LINK_OK
+        if self.relay_chain_active:
+            flags |= BEACON_FLAG_RELAY_CHAIN
+
+        down = self.tof_mm[SWARM_TOF_DOWN]
+        altitude_mm = int(down) if down != SWARM_TOF_NONE else int(self.position[2] * 1000.0)
+        det = self.detection
+        dist_target = int(det.dist_mm) if det.found and det.dist_mm > 0 else SWARM_TARGET_NONE
+        return {
+            "drone_id": self.drone_id,
+            "position": self.position,
+            "velocity": self.velocity,
+            "yaw_cw_deg": self.yaw_cw_deg,
+            "altitude_mm": altitude_mm,
+            "battery_mv": self.battery_mv,
+            "status": status,
+            "beacon_flags": flags,
+            "dist_to_target_mm": dist_target,
+            "altitude_layer_mm": self.altitude_layer_mm,
+            "confidence": int(max(0.0, min(1.0, det.confidence)) * 100.0) if det.found else 0,
+            "target_found": bool(target_found),
+            "server_link_ok": bool(server_link_ok),
+            "relay_chain": bool(self.relay_chain_active),
+            "telemetry_bytes": self.last_telemetry_bytes,
+            "cam_status_bytes": self.last_cam_status_bytes,
+        }
+
+    def _server_age_s_now(self) -> float:
+        # Set by step_control(); snapshot fallback uses a coarse value.
+        return getattr(self, "_server_age_s", 1e9)
+
+    # ----------------------------------------------------------------- ToF
+    def update_tof(self, now: float) -> None:
+        self._read_pose()
+        pos = self.position
+        fwd, left, up = self.forward, self.left, self.up
+
+        def add(p0, v0, k):
+            return (p0[0] + v0[0] * k, p0[1] + v0[1] * k, p0[2] + v0[2] * k)
+
+        origins = [
+            pos,                      # DOWN (ray starts at frame centre)
+            add(pos, fwd, 0.140),     # FRONT
+            add(pos, left, 0.140),    # LEFT
+            add(pos, left, -0.140),   # RIGHT
+            add(pos, fwd, -0.140),    # REAR
+        ]
+        dirs = [
+            (-up[0], -up[1], -up[2]),
+            fwd, left, (-left[0], -left[1], -left[2]),
+            (-fwd[0], -fwd[1], -fwd[2]),
+        ]
+        ends = [add(origins[i], dirs[i], TOF_MAX_RANGE_M) for i in range(5)]
+
+        try:
+            results = p.rayTestBatch(
+                origins, ends, numThreads=0, physicsClientId=self.client)
+        except Exception:
+            results = []
+
+        dist_values: List[int] = []
+        visuals: List[Tuple[Tuple[float, float, float], Tuple[float, float, float], bool]] = []
+        for i in range(5):
+            if i >= len(results):
+                dist_values.append(SWARM_TOF_NONE)
+                visuals.append((origins[i], ends[i], False))
+                continue
+            obj, _link, frac, hit_pos, _normal = results[i]
+            if obj < 0 or frac >= 0.9999:
+                dist_values.append(SWARM_TOF_NONE)
+                visuals.append((origins[i], ends[i], False))
+                continue
+            dist_mm = frac * TOF_MAX_RANGE_M * 1000.0
+            if dist_mm > 4000.0:
+                dist_values.append(SWARM_TOF_NONE)
+                visuals.append((origins[i], ends[i], False))
+                continue
+            noisy = dist_mm + self.rng.gauss(0.0, TOF_NOISE_SIGMA_MM)
+            noisy = _clamp(noisy, 20.0, 4000.0)
+            mm = int(round(noisy))
+            dist_values.append(mm)
+            bumper = mm < BUMPER_D0_MM
+            visuals.append((origins[i], tuple(hit_pos), bumper))
+
+        self.tof_mm = tuple(dist_values)  # type: ignore
+        self.ray_visuals = visuals
+        self.last_tof_time = now
+
+    def _compute_bumper(self) -> Tuple[float, float, bool, bool]:
+        """Return roll_cdeg, pitch_cdeg, emergency, floor_guard."""
+        roll_cdeg = 0.0
+        pitch_cdeg = 0.0
+        emergency = False
+        floor_guard = False
+
+        def add(mm: int, sign: float) -> float:
+            nonlocal emergency
+            if mm == SWARM_TOF_NONE:
+                return 0.0
+            if mm < BUMPER_EMERGENCY_MM:
+                emergency = True
+            d = max(float(mm), BUMPER_D_MIN_MM)
+            if d >= BUMPER_D0_MM:
+                return 0.0
+            mag = BUMPER_K_DEG_MM * (1.0 / d - 1.0 / BUMPER_D0_MM)
+            mag = min(mag, BUMPER_MAX_DEG)
+            return sign * mag * 100.0
+
+        pitch_cdeg += add(self.tof_mm[SWARM_TOF_FRONT], +1.0)
+        pitch_cdeg += add(self.tof_mm[SWARM_TOF_REAR], -1.0)
+        roll_cdeg += add(self.tof_mm[SWARM_TOF_LEFT], +1.0)
+        roll_cdeg += add(self.tof_mm[SWARM_TOF_RIGHT], -1.0)
+        down = self.tof_mm[SWARM_TOF_DOWN]
+        if down != SWARM_TOF_NONE and down < BUMPER_FLOOR_GUARD_MM:
+            floor_guard = True
+        return roll_cdeg, pitch_cdeg, emergency, floor_guard
+
+    # ------------------------------------------------------------- camera / CV
+    def render_fpv(self, width: int, height: int):
+        if cv2 is None:
+            return None
+        self._read_pose()
+        pos = self.position
+        fwd, up = self.forward, self.up
+        cam_pos = (
+            pos[0] + fwd[0] * 0.085 + up[0] * 0.015,
+            pos[1] + fwd[1] * 0.085 + up[1] * 0.015,
+            pos[2] + fwd[2] * 0.085 + up[2] * 0.015,
+        )
+        # FPV camera is tilted 15 degrees up relative to the body frame.
+        cos_t = math.cos(math.radians(CAMERA_TILT_DEG))
+        sin_t = math.sin(math.radians(CAMERA_TILT_DEG))
+        cam_dir = qrot(self.orientation, (cos_t, 0.0, sin_t))
+        target = (cam_pos[0] + cam_dir[0], cam_pos[1] + cam_dir[1], cam_pos[2] + cam_dir[2])
+        view = p.computeViewMatrix(cam_pos, target, up)
+        proj = p.computeProjectionMatrixFOV(
+            CAMERA_VFOV_DEG, float(width) / float(height), 0.03, 45.0)
+        try:
+            img = p.getCameraImage(
+                width=width, height=height, viewMatrix=view,
+                projectionMatrix=proj, shadow=0,
+                lightDirection=(-0.4, -0.3, -1.0), lightColor=(1.0, 1.0, 1.0),
+                lightDistance=20.0, renderer=p.ER_TINY_RENDERER,
+                flags=p.ER_NO_SEGMENTATION_MASK, physicsClientId=self.client,
+            )
+        except Exception:
+            return None
+        rgb = img[2]
+        arr = np.asarray(rgb)
+        if arr.ndim == 1:
+            arr = arr.reshape(height, width, -1)
+        arr = arr[:, :, :3]
+        if arr.dtype != np.uint8:
+            if arr.dtype.kind == 'f' and float(arr.max(initial=0.0)) <= 1.0001:
+                arr = np.clip(arr * 255.0, 0, 255).astype(np.uint8)
+            else:
+                arr = np.clip(arr, 0, 255).astype(np.uint8)
+        return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+
+    def detect_target_hsv(self, frame_bgr, now: float) -> TargetDetection:
+        """Onboard edge HSV detector (esp32-cam / edge_cv.cpp emulation)."""
+        det = TargetDetection(frame_width=frame_bgr.shape[1],
+                              frame_height=frame_bgr.shape[0],
+                              timestamp=now)
+        if cv2 is None or frame_bgr is None:
+            self.detection = det
+            return det
+        if (self.mission.flags & TARGET_CFG_FLAG_ENABLED) == 0:
+            self.detection = det
+            return det
+
+        h, w = frame_bgr.shape[:2]
+        half_w, half_h = max(8, w // 2), max(8, h // 2)
+        small = cv2.resize(frame_bgr, (half_w, half_h), interpolation=cv2.INTER_NEAREST)
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        m = self.mission
+        if m.target_type == TARGET_TYPE_HSV_COLOR:
+            if m.h_min <= m.h_max:
+                mask = cv2.inRange(
+                    hsv,
+                    np.array([m.h_min, m.s_min, m.v_min], dtype=np.uint8),
+                    np.array([m.h_max, m.s_max, m.v_max], dtype=np.uint8),
+                )
+            else:
+                lo = cv2.inRange(
+                    hsv,
+                    np.array([m.h_min, m.s_min, m.v_min], dtype=np.uint8),
+                    np.array([179, m.s_max, m.v_max], dtype=np.uint8),
+                )
+                hi = cv2.inRange(
+                    hsv,
+                    np.array([0, m.s_min, m.v_min], dtype=np.uint8),
+                    np.array([m.h_max, m.s_max, m.v_max], dtype=np.uint8),
+                )
+                mask = cv2.bitwise_or(lo, hi)
+        else:
+            mask = cv2.inRange(
+                hsv,
+                np.array([0, 0, m.v_min], dtype=np.uint8),
+                np.array([179, 255, m.v_max], dtype=np.uint8),
+            )
+        kernel = np.ones((3, 3), dtype=np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        scale_x = float(w) / float(half_w)
+        scale_y = float(h) / float(half_h)
+        best = None
+        best_score = -1.0
+        for cnt in contours:
+            area = float(cv2.contourArea(cnt)) * scale_x * scale_y
+            if area < m.min_area_px or area > m.max_area_px:
+                continue
+            x, y, bw, bh = cv2.boundingRect(cnt)
+            if bw <= 1 or bh <= 1:
+                continue
+            fx, fy = int(round(x * scale_x)), int(round(y * scale_y))
+            fw, fh = max(1, int(round(bw * scale_x))), max(1, int(round(bh * scale_y)))
+            fill = area / float(max(1.0, fw * fh))
+            confidence = _clamp(0.35 + 0.65 * fill, 0.0, 1.0)
+            if confidence * 100.0 < m.min_confidence:
+                continue
+            score = area * confidence
+            if score <= best_score:
+                continue
+            best_score = score
+            best = (fx, fy, fw, fh, area, confidence)
+
+        if best is None:
+            self.detection = det
+            return det
+
+        bx, by, bw, bh, area, confidence = best
+        cx = bx + bw * 0.5
+        cy = by + bh * 0.5
+        focal = 500.0 if w >= 640 else 250.0
+        dist_mm = 0
+        if bw > 0 and m.target_width_mm > 0:
+            dist_mm = int(_clamp(focal * float(m.target_width_mm) / float(bw), 100.0, 10000.0))
+        det.found = True
+        det.err_x = _clamp((cx - w * 0.5) / max(1.0, w * 0.5), -1.0, 1.0)
+        det.err_y = _clamp((cy - h * 0.5) / max(1.0, h * 0.5), -1.0, 1.0)
+        det.area_px = int(area)
+        det.confidence = confidence
+        det.dist_mm = dist_mm
+        det.bbox = (bx, by, bw, bh)
+        det.timestamp = now
+        self.detection = det
+        return det
+
+    def process_camera_frame(self, frame_bgr, now: float) -> TargetDetection:
+        return self.detect_target_hsv(frame_bgr, now)
+
+    # -------------------------------------------------------------- camera cfg
+    def effective_cam_config(self) -> Tuple[int, int, int, int, int, int]:
+        """Return (fps, quality, frame_size, width, height, cv_quality)."""
+        if self.state == SWARM_STATE_AUTONOMOUS_SWARM or self.standalone:
+            fps, quality, frame_size = 15, 12, CAM_FRAME_SIZE_QVGA
+        elif self.cam_cfg.received:
+            fps = int(_clamp(self.cam_cfg.target_fps, 1, 30))
+            quality = int(_clamp(self.cam_cfg.jpeg_quality, 1, 63))
+            frame_size = self.cam_cfg.frame_size
+        else:
+            fps, quality, frame_size = 7, 18, CAM_FRAME_SIZE_VGA
+        if frame_size == CAM_FRAME_SIZE_QVGA:
+            width, height = 320, 240
+        else:
+            width, height = 640, 480
+            frame_size = CAM_FRAME_SIZE_VGA
+        # ESP32 jpeg_quality is inverted vs OpenCV (12..18 = good quality).
+        cv_quality = int(_clamp(100.0 - 1.5 * quality, 10.0, 95.0))
+        return fps, quality, frame_size, width, height, cv_quality
+
+    # -------------------------------------------------------- control / physics
+    def _apply_neighbor_avoidance(self, radio, now: float, angle_mode: bool,
+                                  roll_sp: float, pitch_sp: float,
+                                  roll_deg: float, pitch_deg: float) -> Tuple[float, float]:
+        if radio is None:
+            self.relay_chain_active = False
+            return roll_sp, pitch_sp
+        shared = radio.shared_target_for(self.drone_id, now, max_age=1.5)
+        self.relay_chain_active = shared is not None
+        self._shared_target = shared
+        neighbors = radio.neighbors_of(self.drone_id, now, max_age=1.0)
+        if not neighbors:
+            return roll_sp, pitch_sp
+        r_comp = 0.0
+        f_comp = 0.0
+        for nb in neighbors:
+            dx = self.position[0] - nb.position[0]
+            dy = self.position[1] - nb.position[1]
+            dz = self.position[2] - nb.position[2]
+            if abs(dz) > 0.45:
+                continue
+            dist_h = math.hypot(dx, dy)
+            if dist_h > 1.0:
+                continue
+            strength = (1.0 - dist_h / 1.0)
+            if strength <= 0.0:
+                continue
+            forward = self.forward
+            left = self.left
+            f = dx * forward[0] + dy * forward[1]
+            l = dx * left[0] + dy * left[1]
+            r = -l
+            f_norm = f / max(dist_h, 1e-3)
+            r_norm = r / max(dist_h, 1e-3)
+            f_comp += f_norm * strength
+            r_comp += r_norm * strength
+        if abs(f_comp) < 1e-4 and abs(r_comp) < 1e-4:
+            return roll_sp, pitch_sp
+        d_roll_deg = _clamp(r_comp * 18.0, -12.0, 12.0)
+        d_pitch_deg = _clamp(-f_comp * 18.0, -12.0, 12.0)
+        if angle_mode:
+            roll_sp += d_roll_deg
+            pitch_sp += d_pitch_deg
+        else:
+            roll_sp += d_roll_deg * 8.0
+            pitch_sp += d_pitch_deg * 8.0
+        return roll_sp, pitch_sp
+
+    def _autonomous_altitude_throttle(self, dt: float, target_mm: float) -> float:
+        down = self.tof_mm[SWARM_TOF_DOWN]
+        if down == SWARM_TOF_NONE:
+            return self.nav.last_throttle
+        desired = _clamp(NAV_HOVER_THROTTLE + NAV_ALT_KP * (target_mm - float(down)),
+                         NAV_THROTTLE_MIN, NAV_THROTTLE_MAX)
+        alpha = _clamp(dt * 5.0, 0.0, 1.0)
+        self.nav.last_throttle += (desired - self.nav.last_throttle) * alpha
+        return _clamp(self.nav.last_throttle, NAV_THROTTLE_MIN, NAV_THROTTLE_MAX)
+
+    def step_control(self, now: float, dt: float, radio=None,
+                     target_pos: Optional[Tuple[float, float, float]] = None) -> None:
+        self._read_pose()
+        if (now - self.last_tof_time) >= TOF_UPDATE_PERIOD_S:
+            self.update_tof(now)
+        self._read_pose()
+
+        # Link ages (firmware_fc/main.cpp logic).
+        server_age_ms = (now - self.last_server_time) * 1000.0 if self.have_server else 1e9
+        self._server_age_s = server_age_ms / 1000.0
+        server_fresh = server_age_ms <= SERVER_LOSS_AUTONOMY_MS
+        swarm_age_ms = (now - self.last_swarm_rx_time) * 1000.0 if self.last_swarm_rx_time > 0 else 1e9
+        swarm_fresh = swarm_age_ms <= SERVER_LOSS_AUTONOMY_MS
+        full_loss = (server_age_ms > FULL_LOSS_EMERGENCY_MS and
+                     swarm_age_ms > FULL_LOSS_EMERGENCY_MS)
+        estop_cmd = server_fresh and (self.server_ctrl.flags & CTRL_FLAG_ESTOP) != 0
+        battery_critical = (self.battery_mv > 0 and
+                            self.battery_mv < BATTERY_CRITICAL_MV)
+        tof_all_fresh = True  # simulator sensors are always present/valid
+
+        roll_cdeg, pitch_cdeg, _bumper_emergency, floor_guard = self._compute_bumper()
+        bumper_stale = False
+
+        motors_target = [0, 0, 0, 0]
+        motors_active = False
+        self.local_guidance = False
+        target_flag = False
+        prev_state = self.state
+
+        def add_bumper(angle_mode: bool, roll_sp: float, pitch_sp: float) -> Tuple[float, float]:
+            if bumper_stale:
+                return roll_sp, pitch_sp
+            if angle_mode:
+                return roll_sp + roll_cdeg / 100.0, pitch_sp + pitch_cdeg / 100.0
+            return roll_sp + (roll_cdeg / 100.0) * 2.0, pitch_sp + (pitch_cdeg / 100.0) * 2.0
+
+        # ---------------------------------------------------------- FC FSM
+        if self.state == SWARM_STATE_DISARMED:
+            motors_active = False
+            if (tof_all_fresh and self.arm_count >= ARM_PACKETS_REQUIRED and
+                    self.have_server and server_fresh and not estop_cmd and
+                    not battery_critical):
+                self.state = SWARM_STATE_ARMED
+                self.mixer.reset()
+                self.state_enter_time = now
+
+        elif self.state == SWARM_STATE_ARMED:
+            if estop_cmd:
+                self.state = SWARM_STATE_FS_DISARM
+                self.arm_count = 0
+                self.await_arm_release = True
+                self.state_enter_time = now
+                motors_active = False
+            elif battery_critical:
+                self.state = SWARM_STATE_EMERGENCY_LAND
+                self.emerg_start = now
+                self.emerg_throttle = max(self.active_throttle, float(MOTOR_IDLE))
+                self.state_enter_time = now
+            elif server_age_ms > SERVER_LOSS_AUTONOMY_MS:
+                self.state = SWARM_STATE_AUTONOMOUS_SWARM
+                self.nav.reset()
+                self.state_enter_time = now
+            else:
+                motors_active = True
+                ctrl = self.server_ctrl
+                angle_mode = (ctrl.flags & CTRL_FLAG_ANGLE_MODE) != 0
+                if angle_mode:
+                    roll_sp = self.server_ctrl.roll / 100.0
+                    pitch_sp = self.server_ctrl.pitch / 100.0
+                else:
+                    roll_sp = self.server_ctrl.roll / 10.0
+                    pitch_sp = self.server_ctrl.pitch / 10.0
+                yaw_sp = self.server_ctrl.yaw_rate / 10.0
+                throttle_cmd = float(self.server_ctrl.throttle)
+                roll_sp, pitch_sp = add_bumper(angle_mode, roll_sp, pitch_sp)
+                if floor_guard and throttle_cmd < FLOOR_GUARD_THROTTLE:
+                    throttle_cmd = FLOOR_GUARD_THROTTLE
+                roll_sp, pitch_sp = self._apply_neighbor_avoidance(
+                    radio, now, angle_mode, roll_sp, pitch_sp,
+                    self.roll_deg, self.pitch_deg)
+                self.active_throttle = throttle_cmd
+                motors_target = self.mixer.update(
+                    dt, True, angle_mode, throttle_cmd, roll_sp, pitch_sp, yaw_sp,
+                    self.roll_deg, self.pitch_deg, self.roll_rate_dps,
+                    self.pitch_rate_dps, self.yaw_rate_dps)
+
+        elif self.state == SWARM_STATE_AUTONOMOUS_SWARM:
+            if estop_cmd:
+                self.state = SWARM_STATE_FS_DISARM
+                self.arm_count = 0
+                self.await_arm_release = True
+                self.state_enter_time = now
+                motors_active = False
+            elif battery_critical or (self.strict_failsafe and full_loss):
+                self.state = SWARM_STATE_EMERGENCY_LAND
+                self.emerg_start = now
+                self.emerg_throttle = max(self.active_throttle, float(MOTOR_IDLE))
+                self.state_enter_time = now
+            elif (server_fresh and (self.server_ctrl.flags & CTRL_FLAG_ARM) != 0 and
+                  not estop_cmd and self.arm_count >= ARM_PACKETS_REQUIRED):
+                self.state = SWARM_STATE_ARMED
+                self.mixer.reset()
+                self.state_enter_time = now
+            else:
+                motors_active = True
+                angle_mode = True
+                det = self.detection
+                det_fresh = det.found and (now - det.timestamp) <= 0.5
+                if det_fresh:
+                    self.local_guidance = True
+                    target_flag = True
+                    err_x, err_y = det.err_x, det.err_y
+                    roll_sp = _clamp(err_x * 22.0, -15.0, 15.0)
+                    pitch_sp = _clamp(-err_y * 22.0, -15.0, 15.0)
+                    if det.dist_mm > 0:
+                        approach = -(float(det.dist_mm) - 600.0) / 1000.0 * 10.0
+                        pitch_sp = _clamp(pitch_sp + _clamp(approach, -12.0, 12.0),
+                                          -18.0, 18.0)
+                    yaw_sp = _clamp(err_x * 70.0, -80.0, 80.0)
+                    alt_target = float(self.altitude_layer_mm)
+                    throttle_cmd = self._autonomous_altitude_throttle(dt, alt_target)
+                else:
+                    self.local_guidance = False
+                    now_ms = now * 1000.0
+                    nav_out = self.nav.update(
+                        dt, now_ms, self.tof_mm, tof_all_fresh,
+                        self.yaw_cw_deg, self.altitude_layer_mm)
+                    roll_sp = nav_out.roll_deg
+                    pitch_sp = nav_out.pitch_deg
+                    yaw_sp = nav_out.yaw_rate_dps
+                    throttle_cmd = nav_out.throttle
+                    # Steer toward a target location shared by a neighbour
+                    # over ESP-NOW when the robot itself cannot see it yet.
+                    shared = getattr(self, "_shared_target", None)
+                    if shared is not None and self.nav.state == 1 and \
+                            self.tof_mm[SWARM_TOF_FRONT] != SWARM_TOF_NONE and \
+                            self.tof_mm[SWARM_TOF_FRONT] > NAV_FRONT_SLOW_MM:
+                        dx = shared[0] - self.position[0]
+                        dy = shared[1] - self.position[1]
+                        desired_yaw = math.degrees(math.atan2(-dy, dx))
+                        diff = _wrap_deg(desired_yaw - self.yaw_cw_deg)
+                        if abs(diff) > 12.0:
+                            yaw_sp = _clamp(diff * 1.5, -55.0, 55.0)
+                roll_sp, pitch_sp = add_bumper(True, roll_sp, pitch_sp)
+                if floor_guard and throttle_cmd < FLOOR_GUARD_THROTTLE:
+                    throttle_cmd = FLOOR_GUARD_THROTTLE
+                roll_sp, pitch_sp = self._apply_neighbor_avoidance(
+                    radio, now, True, roll_sp, pitch_sp,
+                    self.roll_deg, self.pitch_deg)
+                self.active_throttle = throttle_cmd
+                motors_target = self.mixer.update(
+                    dt, True, True, throttle_cmd, roll_sp, pitch_sp, yaw_sp,
+                    self.roll_deg, self.pitch_deg, self.roll_rate_dps,
+                    self.pitch_rate_dps, self.yaw_rate_dps)
+
+        elif self.state in (SWARM_STATE_EMERGENCY_LAND, SWARM_STATE_FS_DESCEND):
+            motors_active = True
+            if self.emerg_throttle <= 0.0:
+                self.emerg_throttle = max(self.active_throttle, float(MOTOR_IDLE))
+            self.emerg_throttle = max(float(MOTOR_IDLE),
+                                      self.emerg_throttle - 180.0 * dt)
+            down = self.tof_mm[SWARM_TOF_DOWN]
+            landed = (down != SWARM_TOF_NONE and 0 < down < 80)
+            if landed or (now - self.emerg_start) > 3.5:
+                self.state = SWARM_STATE_FS_DISARM
+                self.arm_count = 0
+                self.await_arm_release = True
+                self.state_enter_time = now
+                motors_active = False
+            else:
+                self.active_throttle = self.emerg_throttle
+                motors_target = self.mixer.update(
+                    dt, True, True, self.emerg_throttle, 0.0, 0.0, 0.0,
+                    self.roll_deg, self.pitch_deg, self.roll_rate_dps,
+                    self.pitch_rate_dps, self.yaw_rate_dps)
+
+        elif self.state == SWARM_STATE_FS_DISARM:
+            motors_active = False
+            if (not self.await_arm_release and
+                    self.arm_count >= ARM_PACKETS_REQUIRED and
+                    self.have_server and server_fresh and not estop_cmd and
+                    not battery_critical):
+                self.state = SWARM_STATE_DISARMED
+                self.state_enter_time = now
+
+        elif self.state == SWARM_STATE_ERROR:
+            motors_active = False
+
+        if self.state != prev_state:
+            self.mixer.reset() if self.state in (
+                SWARM_STATE_ARMED, SWARM_STATE_DISARMED) else None
+
+        self.target_found_flag = target_flag
+        if self.detection.found and (now - self.detection.timestamp) <= 0.5:
+            self.target_found_flag = True
+
+        # ------------------------------------------------ motor spin-up lag
+        tau = 0.05 if motors_active else 0.08
+        alpha = 1.0 - math.exp(-dt / tau)
+        for i in range(MOTOR_COUNT):
+            target = float(motors_target[i]) if motors_active else 0.0
+            self.motors_actual[i] += (target - self.motors_actual[i]) * alpha
+        if not motors_active:
+            self.mixer.reset()
+
+        # ------------------------------------------------ rigid-body forces
+        thrusts = [self.hover_total_thrust * max(0.0, self.motors_actual[i]) / 2000.0
+                   for i in range(MOTOR_COUNT)]
+        total_thrust = sum(thrusts)
+        up = self.up
+        # Aerodynamic quadratic drag.
+        vx, vy, vz = self.velocity
+        speed = math.sqrt(vx * vx + vy * vy + vz * vz)
+        drag = (-self.drag_quad * speed * vx,
+                -self.drag_quad * speed * vy,
+                -self.drag_quad * speed * vz)
+        force_world = (
+            up[0] * total_thrust + drag[0],
+            up[1] * total_thrust + drag[1],
+            up[2] * total_thrust + drag[2] - self.mass * 9.81,
+        )
+        # In PyBullet gravity is already applied by the engine, so do NOT
+        # subtract mg here.
+        force_world = (
+            up[0] * total_thrust + drag[0],
+            up[1] * total_thrust + drag[1],
+            up[2] * total_thrust + drag[2],
+        )
+
+        # Torques from motor thrust differentials (body frame).
+        t1, t2, t3, t4 = thrusts
+        arm = self.arm_length
+        tau_roll = arm * (t2 + t4 - t1 - t3)
+        tau_pitch_noseup = arm * (t1 + t2 - t3 - t4)
+        tau_yaw_cw = self.yaw_arm * (t2 + t3 - t1 - t4)
+        torque_body = (tau_roll, -tau_pitch_noseup, -tau_yaw_cw)
+        torque_world = qrot(self.orientation, torque_body)
+
+        try:
+            p.applyExternalForce(
+                self.body_id, -1, force_world, self.position,
+                p.WORLD_FRAME, physicsClientId=self.client)
+            p.applyExternalTorque(
+                self.body_id, -1, torque_world,
+                p.WORLD_FRAME, physicsClientId=self.client)
+        except Exception:
+            pass
+
+        # Specific force for the simulated accelerometer (body frame, g).
+        g_vec = (0.0, 0.0, 9.81)
+        specific_world = (
+            force_world[0] / self.mass + g_vec[0],
+            force_world[1] / self.mass + g_vec[1],
+            force_world[2] / self.mass + g_vec[2],
+        )
+        acc_body = qrot(qconj(self.orientation), specific_world)
+        self.last_accel_g = (acc_body[0] / 9.81, acc_body[1] / 9.81, acc_body[2] / 9.81)
+
+        # ---------------------------------------------------- battery model
+        avg_motor = sum(self.motors_actual) / 4.0 if motors_active else 0.0
+        current_a = 0.35 + 14.0 * (avg_motor / 1000.0)
+        self.battery_used_mah += current_a * dt * 1000.0 / 3600.0
+        frac = _clamp(1.0 - self.battery_used_mah / max(1.0, self.battery_capacity_mah),
+                      0.0, 1.0)
+        pack_mv = 6600.0 + 1800.0 * frac - min(350.0, current_a * 30.0)
+        self.battery_mv = int(_clamp(pack_mv, 0.0, 9000.0))
+
+    # --------------------------------------------------------------- packets
+    def make_telemetry(self, now: float) -> Tuple[TelemetryPacket, bytes]:
+        self._read_pose()
+        server_fresh = (self.have_server and
+                        (now - self.last_server_time) * 1000.0 <= SERVER_LOSS_AUTONOMY_MS)
+        swarm_fresh = (self.last_swarm_rx_time > 0 and
+                       (now - self.last_swarm_rx_time) * 1000.0 <= SERVER_LOSS_AUTONOMY_MS)
+        flags = TELEM_FLAG_IMU_OK | TELEM_FLAG_TOF_OK | TELEM_FLAG_FLOW_OK
+        if server_fresh or swarm_fresh:
+            flags |= TELEM_FLAG_LINK_OK
+        if self.state == SWARM_STATE_AUTONOMOUS_SWARM:
+            flags |= TELEM_FLAG_AUTONOMOUS
+        if self.state in (SWARM_STATE_EMERGENCY_LAND, SWARM_STATE_FS_DESCEND,
+                          SWARM_STATE_FS_DISARM):
+            flags |= TELEM_FLAG_FAILSAFE
+        if self.state in (SWARM_STATE_EMERGENCY_LAND, SWARM_STATE_FS_DESCEND):
+            flags |= TELEM_FLAG_EMERGENCY
+        det_fresh = self.detection.found and (now - self.detection.timestamp) <= 0.5
+        if self.target_found_flag or det_fresh:
+            flags |= TELEM_FLAG_TARGET_FOUND
+
+        link_age_ms = 65535
+        if self.have_server:
+            link_age_ms = int(min(65535, max(0.0, (now - self.last_server_time) * 1000.0)))
+        down = self.tof_mm[SWARM_TOF_DOWN]
+        altitude_m = (float(down) / 1000.0) if down != SWARM_TOF_NONE else -1.0
+
+        seq = self.telemetry_seq & 0xFFFF
+        self.telemetry_seq = (self.telemetry_seq + 1) & 0xFFFF
+        pkt = TelemetryPacket(
+            drone_id=self.drone_id,
+            state=self.state,
+            flags=flags,
+            seq=seq,
+            link_age_ms=link_age_ms,
+            timestamp_us=int(now * 1_000_000.0) & 0xFFFFFFFF,
+            roll_deg=self.roll_deg,
+            pitch_deg=self.pitch_deg,
+            yaw_deg=self.yaw_cw_deg,
+            gyro_dps=(self.roll_rate_dps, self.pitch_rate_dps, self.yaw_rate_dps),
+            accel_g=self.last_accel_g,
+            altitude_m=altitude_m,
+            flow_vx_mps=self.body_velocity[0],
+            flow_vy_mps=self.body_velocity[1],
+            motor=(int(self.motors_actual[0]), int(self.motors_actual[1]),
+                   int(self.motors_actual[2]), int(self.motors_actual[3])),
+            dist_mm=tuple(int(x) for x in self.tof_mm),  # type: ignore
+            battery_mv=self.battery_mv,
+        )
+        raw = pkt.pack()
+        self.last_telemetry_bytes = raw
+        return pkt, raw
+
+    def make_cam_status(self, now: float, active_fps: int) -> Tuple[CamStatusPacket, bytes]:
+        fps, quality, frame_size, width, height, _cvq = self.effective_cam_config()
+        seq = self.cam_status_seq & 0xFFFF
+        self.cam_status_seq = (self.cam_status_seq + 1) & 0xFFFF
+        pkt = CamStatusPacket(
+            drone_id=self.drone_id,
+            cam_ok=1,
+            active_fps=int(_clamp(active_fps, 0, 60)),
+            jpeg_quality=int(_clamp(quality, 0, 63)),
+            frame_size=frame_size,
+            drop_ratio=0,
+            reserved=0,
+            seq=seq,
+            width=width,
+            height=height,
+            timestamp_ms=int(now * 1000.0) & 0xFFFFFFFF,
+        )
+        raw = pkt.pack()
+        self.last_cam_status_bytes = raw
+        return pkt, raw
+
+    # --------------------------------------------------------------- contacts
+    def update_contacts(self, maze, now: float) -> None:
+        touching = False
+        try:
+            contacts = p.getContactPoints(bodyA=self.body_id, physicsClientId=self.client)
+        except Exception:
+            contacts = []
+        for cp in contacts:
+            other = cp[2]
+            if other == self.body_id:
+                continue
+            if other in maze.wall_ids or other in maze.obstacle_ids:
+                if cp[9] > 0.0:
+                    touching = True
+                    break
+        self.touching_wall = touching
+        if touching:
+            if not self._touching_wall and (now - self._last_wall_touch_time) > 0.25:
+                self.wall_touches += 1
+                self._last_wall_touch_time = now
+        self._touching_wall = touching
+
+    # ---------------------------------------------------------------- reset
+    def reset(self, start_pos: Sequence[float], now: float) -> None:
+        pos = (float(start_pos[0]), float(start_pos[1]), float(start_pos[2]))
+        self.start_pos = pos
+        p.resetBasePositionAndOrientation(
+            self.body_id, pos, (0.0, 0.0, 0.0, 1.0), physicsClientId=self.client)
+        p.resetBaseVelocity(
+            self.body_id, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0),
+            physicsClientId=self.client)
+        self.state = SWARM_STATE_DISARMED
+        self.server_ctrl = ControlPacket()
+        self.arm_count = 0
+        self.await_arm_release = False
+        self.active_throttle = float(MOTOR_IDLE)
+        self.emerg_throttle = float(MOTOR_IDLE)
+        self.motors_actual = [0.0, 0.0, 0.0, 0.0]
+        self.mixer.reset()
+        self.nav.reset()
+        self.detection = TargetDetection()
+        self.target_found_flag = False
+        self.local_guidance = False
+        self.wall_touches = 0
+        self._touching_wall = False
+        self.touching_wall = False
+        self.battery_used_mah = 0.0
+        self.battery_mv = self.battery_full_mv
+        self.last_tof_time = -1e9
+        self.last_control_latency_ms = 0.0
+        self._read_pose()
+        self.update_tof(now)
+
+    def force_autonomous(self, now: float) -> None:
+        """Used by --standalone (no ground station) to start exploration."""
+        self.standalone = True
+        self.state = SWARM_STATE_AUTONOMOUS_SWARM
+        self.nav.reset()
+        self.state_enter_time = now
+        self.have_server = False
+        self.last_server_time = 0.0
