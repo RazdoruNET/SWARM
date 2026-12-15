@@ -9,15 +9,18 @@ register themselves over UDP 5600/5601 and receive commands on 5602.
 Hotkeys (PyBullet window):
     B - toggle simulated server link loss (ControlPacket blackhole)
     T - move the target (normal mode) / scatter mannequins (training mode)
-    R - respawn the swarm at the launch room
+    R - respawn the swarm at the launch room (also restarts assault waves)
     C - cycle the observer camera between drones
     M - training mode: move next mannequin to a random cell
     P - training mode: pause/resume mannequin patrol
     W - training mode: nearest armed mannequin drops weapon / raises white flag
     Q / ESC - quit
 
-Training scenario:
+Training scenarios (3 drones, standalone, no server):
+    # armed mannequins patrol the maze, swarm hunts them
     python sim_runner.py --training --mannequins 4 --armed-ratio 0.75
+    # building assault: mannequins advance on the building core, swarm defends
+    python sim_runner.py --assault --mannequins 5
 """
 
 from __future__ import annotations
@@ -91,7 +94,8 @@ STATE_NAMES = {
 
 def parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="SWARM 3D PyBullet SITL simulator")
-    ap.add_argument("--drones", type=int, default=1, help="number of drones (1..5)")
+    ap.add_argument("--drones", type=int, default=None,
+                    help="number of drones (1..5); default 1, or 3 for training")
     ap.add_argument("--maze", default="labyrinth_1",
                     help="labyrinth_1, labyrinth_2, labyrinth_3, testing_arena or seed:N")
     ap.add_argument("--maze-seed", type=int, default=None)
@@ -118,13 +122,17 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--csv-log", default=None,
                     help="write 1 Hz per-drone telemetry/metrics rows to CSV")
     ap.add_argument("--training", action="store_true",
-                    help="training scenario: one drone hunts moving armed mannequins")
-    ap.add_argument("--mannequins", type=int, default=3,
-                    help="number of patrolling mannequins in --training mode")
-    ap.add_argument("--armed-ratio", type=float, default=0.67,
-                    help="fraction of mannequins that are armed (rest are decoys)")
-    ap.add_argument("--mannequin-speed", type=float, default=0.55,
-                    help="mannequin patrol speed in m/s")
+                    help="training scenario: drone swarm hunts armed mannequins")
+    ap.add_argument("--assault", action="store_true",
+                    help="building-assault scenario (implies --training): "
+                         "mannequins advance on the building core and the "
+                         "swarm must stop the invasion")
+    ap.add_argument("--mannequins", type=int, default=None,
+                    help="number of mannequins (default 3, or 5 for --assault)")
+    ap.add_argument("--armed-ratio", type=float, default=None,
+                    help="fraction of armed mannequins (default 0.67, 1.0 assault)")
+    ap.add_argument("--mannequin-speed", type=float, default=None,
+                    help="mannequin movement speed in m/s (default 0.55, 0.7 assault)")
     ap.add_argument("--surrender-distance", type=float, default=2.0,
                     help="white-flag mannequin drops its weapon when the "
                          "drone is this close, 0 disables auto-surrender")
@@ -142,11 +150,26 @@ def _short_tof(drone: VirtualDrone) -> str:
 
 
 def run_simulation(args: argparse.Namespace) -> int:
+    if args.assault:
+        args.training = True
     if args.training:
-        if args.drones != 1:
-            print("[training] forcing --drones 1")
-        args.drones = 1
         args.standalone = True
+        if args.drones is None:
+            args.drones = 3
+        if args.mannequins is None:
+            args.mannequins = 5 if args.assault else 3
+        if args.armed_ratio is None:
+            args.armed_ratio = 1.0 if args.assault else 0.67
+        if args.mannequin_speed is None:
+            args.mannequin_speed = 0.7 if args.assault else 0.55
+    if args.drones is None:
+        args.drones = 1
+    if args.mannequins is None:
+        args.mannequins = 3
+    if args.armed_ratio is None:
+        args.armed_ratio = 0.67
+    if args.mannequin_speed is None:
+        args.mannequin_speed = 0.55
     args.drones = int(max(1, min(5, args.drones)))
     logging.basicConfig(
         level=getattr(logging, str(args.log_level).upper(), logging.INFO),
@@ -248,6 +271,7 @@ def run_simulation(args: argparse.Namespace) -> int:
                 "tof_front", "tof_left", "tof_right", "tof_rear", "tof_down",
                 "target_onboard_s", "target_server_s", "armed_hits",
                 "white_flag_found", "white_flags_recognized", "surrendered",
+                "intercepted", "breaches",
             ])
         except OSError as exc:
             log.warning("Cannot open CSV log %s: %s", args.csv_log, exc)
@@ -277,6 +301,7 @@ def run_simulation(args: argparse.Namespace) -> int:
             count=args.mannequins, armed_ratio=args.armed_ratio,
             mannequin_speed=args.mannequin_speed,
             surrender_distance=args.surrender_distance,
+            assault=args.assault,
         )
         # The training autopilot supplies the target; disable the HSV cube
         # detector and hide the normal target cube below the floor.
@@ -370,6 +395,8 @@ def run_simulation(args: argparse.Namespace) -> int:
             respawn_swarm(now)
             if training is not None:
                 training._guidance.clear()
+                if training.assault:
+                    training.reset_assault(now)
             print("[KEY R] Swarm respawned at launch room")
         elif key in (ord('c'), ord('C')):
             idx = drone_ids.index(selected_id)
@@ -595,6 +622,8 @@ def run_simulation(args: argparse.Namespace) -> int:
                             "" if training is None else training.white_flag_recognitions,
                             "" if training is None else sum(
                                 1 for m in training.mannequins if m.surrendered),
+                            "" if training is None else training.intercepted,
+                            "" if training is None else training.breaches,
                         ])
                     try:
                         csv_file.flush()

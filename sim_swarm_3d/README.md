@@ -46,13 +46,29 @@ Standalone demo without the server (drones arm autonomously, QVGA camera):
 python sim_runner.py --drones 3 --maze labyrinth_1 --standalone
 ```
 
-### Training scenario: drone vs armed mannequins + white flag
+### Training scenarios: drone swarm vs armed mannequins + white flag
 
-One autonomous drone flies through the labyrinth, avoids walls (ToF virtual
-bumper) and rams only **armed** mannequins.  Armed mannequins are solid
-(red torso + weapon); unarmed decoys are visual-only (collision mask 0) and
-cannot be hit.  All mannequins patrol the maze continuously along BFS paths
-between random cells.
+The training branches default to a **swarm of 3 drones** (override with
+`--drones N`, 1..5) running standalone without the server.  Drones fly through
+the labyrinth, avoid walls (ToF virtual bumper) and ram only **armed**
+mannequins.  Armed mannequins are solid (red torso + weapon); unarmed decoys
+are visual-only (collision mask 0) and cannot be hit.  Target assignment is
+coordinated over the shared guidance state so different drones intercept
+different attackers.
+
+Two behaviours are available:
+
+* `--training` (patrol/hunt): all mannequins patrol the maze continuously
+  along BFS paths between random cells;
+* `--assault` (building assault): mannequins emulate an assault on the
+  building core (the launch room, marked with a blue disc).  Attackers spawn
+  at the far perimeter cells and advance along BFS paths toward the core.
+  The swarm must stop the invasion: every ram is an `INTERCEPTED` attacker,
+  a mannequin that reaches the core is a `BREACH`.  Intercepted or breached
+  attackers are replaced by a new wave from the perimeter, so the defense
+  keeps running.  Defaults for `--assault`: `--drones 3 --mannequins 5
+  --armed-ratio 1.0 --mannequin-speed 0.7`.  Hotkey `R` restarts the waves and
+  resets the counters.
 
 One armed mannequin is the **white-flag** mannequin: when the drone closes
 within `--surrender-distance` (default 2.0 m) it drops its weapon onto the
@@ -66,14 +82,18 @@ nearest armed mannequin surrender manually.
 
 ```bash
 python sim_runner.py --training --maze labyrinth_1 --mannequins 4 --armed-ratio 0.75
+python sim_runner.py --assault --maze labyrinth_1 --mannequins 5
 ```
 
 Training hotkeys: `M` teleports the next mannequin to a random cell,
 `T` scatters all mannequins, `P` pauses/resumes patrol, `W` triggers weapon
-drop/white flag on the nearest armed mannequin.  The console and overlay show
-mode (`HUNT`/`ASSESS`/`SWARM_TASK`), threats, `surrendered`, `flag_recognized`
-and `hits`; the CSV log contains `armed_hits`, `white_flag_found`,
-`white_flags_recognized` and `surrendered` columns.
+drop/white flag on the nearest armed mannequin, `R` respawns the swarm and
+restarts the assault waves.  The console and overlay show mode
+(`HUNT`/`DEFEND`/`ASSESS`/`SWARM_TASK`), threats, `surrendered`,
+`flag_recognized`, `hits`; in assault mode also `intercepted`, `breached`,
+`waves` and the attackers' `threat_progress` toward the building core.  The
+CSV log contains `armed_hits`, `white_flag_found`, `white_flags_recognized`,
+`surrendered`, `intercepted` and `breaches` columns.
 
 Headless/CI validation (no PyBullet window, runs for 20 s):
 

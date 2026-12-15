@@ -1,10 +1,17 @@
-"""Training scenario: flying drone + patrolling armed mannequins.
+"""Training scenarios: drone swarm vs armed mannequins.
 
-The drone autonomously follows maze cell-centre waypoints to the nearest
-*armed* mannequin and rams it.  Mannequins patrol through the maze; unarmed
-mannequins are visual-only decoys and cannot be collided with (collision
-group mask is zero), so the drone physically impacts only armed mannequins
-(and the maze geometry).
+Two behaviours share the same mannequin bodies and white-flag logic:
+
+* patrol/hunt (``--training``): drones fly through the maze and ram armed
+  mannequins that patrol random BFS routes;
+* building assault (``assault=True`` / ``--assault``): mannequins emulate an
+  assault on the building core (the maze launch room).  Attackers spawn at
+  far perimeter cells and advance along BFS paths toward the objective; the
+  drone swarm (3 drones) must intercept them before they breach.  Breaches
+  and interceptions are counted and attackers keep coming in waves.
+
+Unarmed decoys are visual-only (collision group mask is zero), so drones
+physically impact only armed mannequins and maze geometry.
 """
 
 from __future__ import annotations
@@ -48,6 +55,8 @@ class Mannequin:
     recognized_time: float = 0.0
     weapon_body_id: int = -1
     flag_body_id: int = -1
+    entry_cell: Optional[Tuple[int, int]] = None
+    start_dist_m: float = 0.0
 
 
 class TrainingScenario:
@@ -56,18 +65,24 @@ class TrainingScenario:
     def __init__(self, client: int, maze, rng: Optional[random.Random] = None,
                  count: int = 3, armed_ratio: float = 0.67,
                  mannequin_speed: float = 0.55,
-                 surrender_distance: float = 2.0) -> None:
+                 surrender_distance: float = 2.0,
+                 assault: bool = False) -> None:
         self.client = client
         self.maze = maze
         self.rng = rng or random.Random(4242)
         self.mannequin_speed = float(mannequin_speed)
         self.surrender_distance = float(surrender_distance)
+        self.assault = bool(assault)
         self.patrol_paused = False
         self.armed_hits = 0
+        self.intercepted = 0
+        self.breaches = 0
+        self.assault_waves = 0
         self.white_flag_recognitions = 0
         self.white_flag_false_positives = 0
         self.swarm_task_active = False
         self.last_hit_time = -1e9
+        self.last_breach_time = -1e9
         self.last_hit_text = ""
         self.last_white_flag_text = ""
 
@@ -77,11 +92,22 @@ class TrainingScenario:
         self.rng.shuffle(armed_flags)
 
         start_cell = maze.point_to_cell(*maze.start_center)
+        self.objective_cell: Tuple[int, int] = start_cell
+        self.objective_xy: Tuple[float, float] = maze.start_center
+        self.objective_marker_id: int = -1
+        self.entry_cells: List[Tuple[int, int]] = []
+        self.assault_span: float = 1.0
+        if self.assault:
+            self._init_assault_geometry(count)
+
         used: set = set()
         self.mannequins: List[Mannequin] = []
         surrender_assigned = False
         for i in range(count):
-            cell = self._pick_cell(start_cell, used, min_dist_cells=2)
+            if self.assault and i < len(self.entry_cells):
+                cell = self.entry_cells[i]
+            else:
+                cell = self._pick_cell(start_cell, used, min_dist_cells=2)
             used.add(cell)
             cx, cy = maze.cell_center(*cell)
             body_id = self._create_mannequin_body(armed_flags[i], cx, cy)
@@ -98,15 +124,114 @@ class TrainingScenario:
                 y=cy,
                 speed=self.mannequin_speed,
                 can_surrender=can_surrender,
+                entry_cell=cell,
+                start_dist_m=self._dist_to_objective(cx, cy),
             )
             if armed_flags[i]:
                 mq.weapon_body_id = self._create_weapon_body(cx, cy, 0.0)
             mq.flag_body_id = self._create_flag_body()
             self._sync_accessories(mq)
+            if self.assault:
+                self._route_to_objective(mq)
             self.mannequins.append(mq)
 
+        if self.assault:
+            self._create_objective_marker()
         self._guidance: Dict[int, Dict[str, object]] = {}
         self._selected = 0
+
+    # ------------------------------------------------------------- assault
+    def _dist_to_objective(self, x: float, y: float) -> float:
+        return math.hypot(x - self.objective_xy[0], y - self.objective_xy[1])
+
+    def _init_assault_geometry(self, count: int) -> None:
+        cells = [(r, c) for r in range(self.maze.rows)
+                 for c in range(self.maze.cols)
+                 if (r, c) != self.objective_cell]
+        cells.sort(key=lambda rc: self._dist_to_objective(
+            *self.maze.cell_center(*rc)), reverse=True)
+        self.entry_cells = cells[:max(count + 2, 6)]
+        far = cells[0] if cells else self.objective_cell
+        self.assault_span = max(1.0, self._dist_to_objective(
+            *self.maze.cell_center(*far)))
+
+    def _route_to_objective(self, mq: Mannequin) -> None:
+        path = self.bfs_path((mq.row, mq.col), self.objective_cell)
+        mq.path = deque(path[1:]) if len(path) > 1 else deque()
+
+    def _create_objective_marker(self) -> None:
+        cx, cy = self.objective_xy
+        vis = p.createVisualShape(
+            p.GEOM_CYLINDER, radius=0.28, length=0.04,
+            rgbaColor=[0.10, 0.45, 0.95, 1.0], physicsClientId=self.client)
+        self.objective_marker_id = p.createMultiBody(
+            baseMass=0.0, baseCollisionShapeIndex=-1,
+            baseVisualShapeIndex=vis, basePosition=[cx, cy, 0.03],
+            physicsClientId=self.client)
+        try:
+            p.setCollisionFilterGroupMask(
+                self.objective_marker_id, -1, 0, 0, physicsClientId=self.client)
+        except Exception:
+            pass
+
+    def _assault_entry_cell(self, avoid_xy: Optional[Tuple[float, float]] = None
+                            ) -> Tuple[int, int]:
+        occupied = {(m.row, m.col) for m in self.mannequins}
+        candidates = [c for c in self.entry_cells if c not in occupied]
+        if not candidates:
+            candidates = self.entry_cells or [self.objective_cell]
+        if avoid_xy is not None:
+            def far(c: Tuple[int, int]) -> float:
+                cx, cy = self.maze.cell_center(*c)
+                return math.hypot(cx - avoid_xy[0], cy - avoid_xy[1])
+            candidates = sorted(candidates, key=far, reverse=True)[:3]
+        return self.rng.choice(candidates)
+
+    def _respawn_attacker(self, mq: Mannequin, sim_now: float,
+                          avoid_xy: Optional[Tuple[float, float]] = None,
+                          count_wave: bool = True) -> None:
+        cell = self._assault_entry_cell(avoid_xy=avoid_xy)
+        mq.surrendered = False
+        mq.recognized = False
+        mq.surrender_time = 0.0
+        mq.recognized_time = 0.0
+        mq.entry_cell = cell
+        self._place_mannequin(mq, cell)
+        self._route_to_objective(mq)
+        mq.start_dist_m = self._dist_to_objective(mq.x, mq.y)
+        if count_wave:
+            self.assault_waves += 1
+        for st in self._guidance.values():
+            st["replan_at"] = -1e9
+
+    def reset_assault(self, sim_now: float) -> None:
+        """Restart the assault wave from the perimeter (hotkey R)."""
+        used: set = set()
+        for mq in self.mannequins:
+            cell = next((c for c in self.entry_cells if c not in used),
+                        self.entry_cells[0] if self.entry_cells else mq.entry_cell)
+            if cell is None:
+                continue
+            used.add(cell)
+            mq.entry_cell = cell
+            mq.surrendered = False
+            mq.recognized = False
+            try:
+                p.setCollisionFilterGroupMask(
+                    mq.body_id, -1, 2, 4 if mq.armed else 0,
+                    physicsClientId=self.client)
+            except Exception:
+                pass
+            self._place_mannequin(mq, cell)
+            self._route_to_objective(mq)
+            mq.start_dist_m = self._dist_to_objective(mq.x, mq.y)
+        self.breaches = 0
+        self.intercepted = 0
+        self.armed_hits = 0
+        self.assault_waves = 0
+        self.swarm_task_active = False
+        for st in self._guidance.values():
+            st["replan_at"] = -1e9
 
     # ------------------------------------------------------------- geometry
     def _cell_neighbors(self, cell: Tuple[int, int]) -> List[Tuple[int, int]]:
@@ -316,6 +441,9 @@ class TrainingScenario:
     # ------------------------------------------------------------- movement
     def _choose_mannequin_destination(self, mq: Mannequin) -> None:
         cell = (mq.row, mq.col)
+        if self.assault:
+            self._route_to_objective(mq)
+            return
         for _ in range(12):
             dest = self._pick_cell(None, set(), 0)
             if dest == cell:
@@ -330,6 +458,8 @@ class TrainingScenario:
         if self.patrol_paused:
             return
         for mq in self.mannequins:
+            if mq.surrendered:
+                continue
             step = mq.speed * dt
             # Walk along the cached cell-centre path (max 3 cells per tick).
             for _ in range(3):
@@ -361,6 +491,13 @@ class TrainingScenario:
                 physicsClientId=self.client,
             )
             self._sync_accessories(mq)
+            if (self.assault and self.is_threat(mq) and
+                    (mq.row, mq.col) == self.objective_cell and not mq.path):
+                self.breaches += 1
+                self.last_breach_time = sim_now
+                print(f"[TRAINING] BREACH attacker #{mq.mannequin_id} reached "
+                      f"building core! breaches={self.breaches}", flush=True)
+                self._respawn_attacker(mq, sim_now, avoid_xy=self.objective_xy)
 
     def teleport_mannequin(self, mq: Mannequin, cell: Tuple[int, int]) -> None:
         self._place_mannequin(mq, cell)
@@ -519,6 +656,15 @@ class TrainingScenario:
 
         need_replan = sim_now >= float(state["replan_at"])
         if need_replan:
+            # Targets already assigned to other drones: spread the swarm so
+            # each attacker is intercepted by a different drone.
+            claimed: Dict[int, int] = {}
+            for other_did, other_state in self._guidance.items():
+                if other_did == did:
+                    continue
+                tid = other_state.get("target_id")
+                if tid is not None:
+                    claimed[int(tid)] = claimed.get(int(tid), 0) + 1
             # Prefer the current target (hysteresis) unless another one is
             # clearly closer.
             mq, path = None, []
@@ -534,6 +680,15 @@ class TrainingScenario:
                                     cand.y - drone.position[1]))
                 if cand.mannequin_id == current_tid:
                     score -= 300.0
+                if self.assault:
+                    # Attackers closest to the building core are most urgent.
+                    score += 18.0 * self._dist_to_objective(cand.x, cand.y)
+                owners = claimed.get(cand.mannequin_id, 0)
+                if owners > 0:
+                    score += 2200.0 * owners
+                if cand.mannequin_id == current_tid:
+                    # Keep our own claim; do not double-penalise ourselves.
+                    score -= 2200.0 * owners
                 if score < best_score:
                     best_score = score
                     mq = cand
@@ -544,6 +699,10 @@ class TrainingScenario:
                 drone.training_target = None
                 drone.training_assess = False
                 drone.training_chase = False
+                state["target_id"] = None
+                state["target_cell"] = None
+                state["waypoints"] = []
+                state["wp_index"] = 0
                 if not self.swarm_task_active:
                     self.swarm_task_active = True
                     print("[TRAINING] no armed threats remain -> SWARM_TASK "
@@ -617,20 +776,35 @@ class TrainingScenario:
             self.armed_hits += 1
             mq.hits += 1
             self.last_hit_time = sim_now
-            self.last_hit_text = f"HIT armed mannequin #{mq.mannequin_id} total={self.armed_hits}"
+            if self.assault:
+                self.intercepted += 1
+                self.last_hit_text = (
+                    f"INTERCEPTED attacker #{mq.mannequin_id} "
+                    f"d{drone.drone_id} total={self.intercepted} "
+                    f"breaches={self.breaches}")
+            else:
+                self.last_hit_text = (
+                    f"HIT armed mannequin #{mq.mannequin_id} total={self.armed_hits}")
             print(f"[TRAINING] {self.last_hit_text}", flush=True)
-            # Respawn the struck mannequin far from the drone so the next
-            # target is a new armed mannequin.
             mq.cooldown_until = sim_now + 0.6
-            cell = self._pick_cell(
-                None, set(), 0,
-                avoid_xy=(drone.position[0], drone.position[1]),
-                min_dist_m=3.5,
-            )
-            self.teleport_mannequin(mq, cell)
-            # Invalidate the guidance cache so the drone picks a new target.
-            for st in self._guidance.values():
-                st["replan_at"] = -1e9
+            if self.assault:
+                # The neutralised attacker is replaced by a new wave from the
+                # perimeter so the swarm keeps defending.
+                self._respawn_attacker(
+                    mq, sim_now,
+                    avoid_xy=(drone.position[0], drone.position[1]))
+            else:
+                # Respawn the struck mannequin far from the drone so the next
+                # target is a new armed mannequin.
+                cell = self._pick_cell(
+                    None, set(), 0,
+                    avoid_xy=(drone.position[0], drone.position[1]),
+                    min_dist_m=3.5,
+                )
+                self.teleport_mannequin(mq, cell)
+                # Invalidate the guidance cache so the drone picks a new target.
+                for st in self._guidance.values():
+                    st["replan_at"] = -1e9
 
     def status_text(self) -> str:
         threats = sum(1 for m in self.mannequins if self.is_threat(m))
@@ -640,11 +814,23 @@ class TrainingScenario:
             mode = "SWARM_TASK"
         elif any(m.surrendered and not m.recognized for m in self.mannequins):
             mode = "ASSESS"
+        elif self.assault:
+            mode = "DEFEND" if threats > 0 else "SECURE"
         elif threats > 0:
             mode = "HUNT"
         else:
             mode = "IDLE"
-        return (f"TRAINING mode={mode} mannequins={len(self.mannequins)} "
+        text = (f"TRAINING mode={mode} mannequins={len(self.mannequins)} "
                 f"threats={threats} surrendered={surrendered} "
-                f"flag_recognized={recognized} hits={self.armed_hits} "
-                f"patrol={'PAUSED' if self.patrol_paused else 'ON'}")
+                f"flag_recognized={recognized} hits={self.armed_hits} ")
+        if self.assault:
+            progress = 0.0
+            for m in self.mannequins:
+                if self.is_threat(m):
+                    d = self._dist_to_objective(m.x, m.y)
+                    progress = max(progress, 1.0 - d / self.assault_span)
+            text += (f"assault=ON intercepted={self.intercepted} "
+                     f"breached={self.breaches} waves={self.assault_waves} "
+                     f"threat_progress={progress * 100.0:.0f}% ")
+        text += f"patrol={'PAUSED' if self.patrol_paused else 'ON'}"
+        return text
