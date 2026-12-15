@@ -259,11 +259,12 @@ class PidMixer:
             yaw_rate_dps, dt)
 
         t = _clamp(throttle_cmd, MOTOR_IDLE, MOTOR_MAX)
-        # M1 FR CW, M2 FL CCW, M3 RR CCW, M4 RL CW
-        m1 = t - roll_out - pitch_out - yaw_out
-        m2 = t + roll_out - pitch_out + yaw_out
-        m3 = t - roll_out + pitch_out + yaw_out
-        m4 = t + roll_out + pitch_out - yaw_out
+        # M1 FR CW, M2 FL CCW, M3 RR CCW, M4 RL CW.
+        # In this simulator pitch + means nose-up: raise the front motors.
+        m1 = t - roll_out + pitch_out - yaw_out
+        m2 = t + roll_out + pitch_out + yaw_out
+        m3 = t - roll_out - pitch_out + yaw_out
+        m4 = t + roll_out - pitch_out - yaw_out
         out: List[int] = []
         for raw in (m1, m2, m3, m4):
             v = _clamp(raw, 0.0, float(MOTOR_MAX))
@@ -811,7 +812,7 @@ class VirtualDrone:
         return roll_cdeg, pitch_cdeg, emergency, floor_guard
 
     # ------------------------------------------------------------- camera / CV
-    def render_fpv(self, width: int, height: int):
+    def render_fpv(self, width: int, height: int, renderer=None):
         if cv2 is None:
             return None
         self._read_pose()
@@ -835,7 +836,8 @@ class VirtualDrone:
                 width=width, height=height, viewMatrix=view,
                 projectionMatrix=proj, shadow=0,
                 lightDirection=(-0.4, -0.3, -1.0), lightColor=(1.0, 1.0, 1.0),
-                lightDistance=20.0, renderer=p.ER_TINY_RENDERER,
+                lightDistance=20.0,
+                renderer=(p.ER_TINY_RENDERER if renderer is None else renderer),
                 flags=p.ER_NO_SEGMENTATION_MASK, physicsClientId=self.client,
             )
         except Exception:
@@ -1131,7 +1133,7 @@ class VirtualDrone:
                 motors_active = True
                 angle_mode = True
                 det = self.detection
-                det_fresh = det.found and (now - det.timestamp) <= 0.5
+                det_fresh = det.found and (now - det.timestamp) <= 0.9
                 if det_fresh:
                     self.local_guidance = True
                     target_flag = True
@@ -1217,7 +1219,7 @@ class VirtualDrone:
                 SWARM_STATE_ARMED, SWARM_STATE_DISARMED) else None
 
         self.target_found_flag = target_flag
-        if self.detection.found and (now - self.detection.timestamp) <= 0.5:
+        if self.detection.found and (now - self.detection.timestamp) <= 0.9:
             self.target_found_flag = True
 
         # ------------------------------------------------ motor spin-up lag
@@ -1234,12 +1236,13 @@ class VirtualDrone:
                    for i in range(MOTOR_COUNT)]
         total_thrust = sum(thrusts)
         up = self.up
-        # Aerodynamic quadratic drag.
+        # Aerodynamic drag: quadratic plus linear term.  Ducted frames have
+        # much stronger vertical drag, which also damps altitude hold.
         vx, vy, vz = self.velocity
         speed = math.sqrt(vx * vx + vy * vy + vz * vz)
-        drag = (-self.drag_quad * speed * vx,
-                -self.drag_quad * speed * vy,
-                -self.drag_quad * speed * vz)
+        drag = (-(self.drag_quad * speed + 0.12) * vx,
+                -(self.drag_quad * speed + 0.12) * vy,
+                -(self.drag_quad * speed + 1.0) * vz)
         force_world = (
             up[0] * total_thrust + drag[0],
             up[1] * total_thrust + drag[1],
@@ -1308,7 +1311,7 @@ class VirtualDrone:
             flags |= TELEM_FLAG_FAILSAFE
         if self.state in (SWARM_STATE_EMERGENCY_LAND, SWARM_STATE_FS_DESCEND):
             flags |= TELEM_FLAG_EMERGENCY
-        det_fresh = self.detection.found and (now - self.detection.timestamp) <= 0.5
+        det_fresh = self.detection.found and (now - self.detection.timestamp) <= 0.9
         if self.target_found_flag or det_fresh:
             flags |= TELEM_FLAG_TARGET_FOUND
 

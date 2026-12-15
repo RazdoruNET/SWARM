@@ -1,0 +1,29 @@
+# Python bytecode / caches
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Logs & simulator artifacts
+*.log
+sim_swarm_3d/artifacts/
+sim_swarm_3d/*.png
+sim_swarm_3d/*.jpg
+
+# OS files
+.DS_Store
+Thumbs.db

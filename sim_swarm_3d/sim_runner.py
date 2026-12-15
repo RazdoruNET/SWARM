@@ -94,6 +94,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--local-base-port", type=int, default=5610)
     ap.add_argument("--headless", action="store_true",
                     help="PyBullet DIRECT mode without a window (no hotkeys)")
+    ap.add_argument("--no-video", action="store_true",
+                    help="disable FPV rendering/JPEG streaming (debug only)")
     ap.add_argument("--duration", type=float, default=0.0,
                     help="stop after N seconds (0 = run until closed)")
     ap.add_argument("--standalone", action="store_true",
@@ -103,6 +105,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--espnow-range", type=float, default=8.0,
                     help="simulated ESP-NOW range in metres")
     ap.add_argument("--camera-distance", type=float, default=3.2)
+    ap.add_argument("--target-pos", default=None,
+                    help="optional initial target position 'x,y,z' (debug/test)")
     ap.add_argument("--log-level", default="INFO")
     return ap.parse_args(argv)
 
@@ -214,11 +218,18 @@ def run_simulation(args: argparse.Namespace) -> int:
         for d in drones.values():
             d.force_autonomous(start_wall)
 
+    if args.target_pos:
+        try:
+            vals = [float(v) for v in args.target_pos.replace(",", " ").split()]
+            if len(vals) == 3:
+                maze.set_target_position((vals[0], vals[1], vals[2]))
+        except ValueError:
+            log.warning("Invalid --target-pos value: %s", args.target_pos)
     target_pos = maze.target_position()
     rng = random.Random()
     frame_times: Dict[int, Deque[float]] = {did: deque(maxlen=512) for did in drone_ids}
     speed_ema: Dict[int, float] = {did: 0.0 for did in drone_ids}
-    next_telemetry = {did: start_wall + i * 0.002 for i, did in enumerate(drone_ids)}
+    next_telemetry_sim = {did: start_wall + i * 0.002 for i, did in enumerate(drone_ids)}
     next_video = {did: start_wall + i * 0.013 for i, did in enumerate(drone_ids)}
     next_cam_status = {did: start_wall + 0.4 + i * 0.05 for i, did in enumerate(drone_ids)}
     next_debug = start_wall
@@ -277,29 +288,62 @@ def run_simulation(args: argparse.Namespace) -> int:
     gui = not headless
 
     # ------------------------------------------------------------ main loop
+    gui = not headless
+    renderer = p.ER_BULLET_HARDWARE_OPENGL if gui else p.ER_TINY_RENDERER
+    last_wall = start_wall
+    accum = 0.0
+    sim_steps = 0
     try:
         while running:
-            loop_start = time.monotonic()
-            now = loop_start
+            wall_now = time.monotonic()
+            accum += min(wall_now - last_wall, 0.60)
+            last_wall = wall_now
+            now = wall_now
 
-            # 1. Drain server -> drone packets.
+            # 1. Drain server -> drone packets (once per outer iteration).
             for did, drone in drones.items():
                 for kind, pkt, recv_time in bridge.client(did).poll():
                     drone.handle_packet(kind, pkt, recv_time, now)
 
-            # 2. FC / firmware update (raycasts, control, forces).
+            # 2. Fixed-step simulation catch-up: rendering can be expensive,
+            # so multiple physics/control steps are executed to stay real-time.
+            # In GUI mode rendering is disabled during the batch and re-enabled
+            # for the final step so the viewer still refreshes every iteration.
+            substeps = 0
+            n_steps = min(40, int((accum + 1e-9) / PHYSICS_DT))
+            if gui and n_steps > 1:
+                try:
+                    p.configureDebugVisualizer(
+                        p.COV_ENABLE_RENDERING, 0, physicsClientId=client)
+                except Exception:
+                    pass
+            for k in range(n_steps):
+                if gui and n_steps > 1 and k == n_steps - 1:
+                    try:
+                        p.configureDebugVisualizer(
+                            p.COV_ENABLE_RENDERING, 1, physicsClientId=client)
+                    except Exception:
+                        pass
+                sim_steps += 1
+                sim_now = start_wall + sim_steps * PHYSICS_DT
+                for did, drone in drones.items():
+                    drone.step_control(sim_now, PHYSICS_DT, radio, target_pos)
+                p.stepSimulation(physicsClientId=client)
+                radio.update(sim_now, drones, target_pos)
+                for did, drone in drones.items():
+                    drone.update_contacts(maze, sim_now)
+                    if sim_now >= next_telemetry_sim[did]:
+                        next_telemetry_sim[did] = sim_now + 0.02
+                        pkt, raw = drone.make_telemetry(sim_now)
+                        bridge.client(did).send_telemetry(pkt)
+                accum -= PHYSICS_DT
+                substeps += 1
+            if accum > 0.5:
+                accum = 0.0
+
+            # 3. Metrics / detection tracking from the latest physics state.
             for did, drone in drones.items():
-                drone.step_control(now, PHYSICS_DT, radio, target_pos)
-
-            # 3. Integrate rigid bodies.
-            p.stepSimulation(physicsClientId=client)
-
-            # 4. ESP-NOW medium: beacons, mission sharing, multi-hop relay.
-            radio.update(now, drones, target_pos)
-
-            # 5. Contacts / metrics / detection tracking.
-            for did, drone in drones.items():
-                drone.update_contacts(maze, now)
+                drone._read_pose()
                 if drone.state in (SWARM_STATE_ARMED, SWARM_STATE_AUTONOMOUS_SWARM):
                     if not drone.touching_wall:
                         hv = math.hypot(drone.velocity[0], drone.velocity[1])
@@ -312,47 +356,39 @@ def run_simulation(args: argparse.Namespace) -> int:
                 if drone.server_tracking_time > 0.0 and metrics["server_detect_time"] is None:
                     metrics["server_detect_time"] = drone.server_tracking_time
 
-            # 6. Telemetry at 50 Hz.
-            for did, drone in drones.items():
-                if now >= next_telemetry[did]:
-                    next_telemetry[did] = now + 0.02
-                    pkt, raw = drone.make_telemetry(now)
-                    bridge.client(did).send_telemetry(pkt)
+            # 4. Render at most one due FPV frame per outer iteration so a
+            # slow software renderer cannot stall physics catch-up.
+            if cv2 is not None and not args.no_video:
+                due = [did for did in drone_ids if now >= next_video[did]]
+                if due:
+                    did = min(due, key=lambda d: next_video[d])
+                    drone = drones[did]
+                    fps, quality, frame_size, width, height, cvq = drone.effective_cam_config()
+                    next_video[did] = now + 1.0 / max(1, fps)
+                    frame = drone.render_fpv(width, height, renderer=renderer)
+                    if frame is not None:
+                        drone.process_camera_frame(frame, now)
+                        try:
+                            ok, buf = cv2.imencode(
+                                ".jpg", frame,
+                                [int(cv2.IMWRITE_JPEG_QUALITY), int(cvq)])
+                        except Exception:
+                            ok, buf = False, None
+                        if ok and buf is not None:
+                            jpeg = buf.tobytes()
+                            flags = VIDEO_FLAG_KEYFRAME if (drone.frames_sent % 30 == 0) else 0
+                            bridge.client(did).send_video_frame(jpeg, drone.frames_sent, flags)
+                            drone.frames_sent += 1
+                            ft = frame_times[did]
+                            ft.append(now)
+                            while ft and (now - ft[0]) > 2.0:
+                                ft.popleft()
+                            if len(ft) >= 2 and (ft[-1] - ft[0]) > 1e-6:
+                                drone.actual_fps = (len(ft) - 1) / (ft[-1] - ft[0])
+                            else:
+                                drone.actual_fps = 0.0
 
-            # 7. Video frames according to CamConfig (or autonomous QVGA).
-            for did, drone in drones.items():
-                if now < next_video[did]:
-                    continue
-                fps, quality, frame_size, width, height, cvq = drone.effective_cam_config()
-                next_video[did] = now + 1.0 / max(1, fps)
-                if cv2 is None:
-                    continue
-                frame = drone.render_fpv(width, height)
-                if frame is None:
-                    continue
-                drone.process_camera_frame(frame, now)
-                try:
-                    ok, buf = cv2.imencode(
-                        ".jpg", frame,
-                        [int(cv2.IMWRITE_JPEG_QUALITY), int(cvq)])
-                except Exception:
-                    ok, buf = False, None
-                if not ok or buf is None:
-                    continue
-                jpeg = buf.tobytes()
-                flags = VIDEO_FLAG_KEYFRAME if (drone.frames_sent % 30 == 0) else 0
-                bridge.client(did).send_video_frame(jpeg, drone.frames_sent, flags)
-                drone.frames_sent += 1
-                ft = frame_times[did]
-                ft.append(now)
-                while ft and (now - ft[0]) > 2.0:
-                    ft.popleft()
-                if len(ft) >= 2 and (ft[-1] - ft[0]) > 1e-6:
-                    drone.actual_fps = (len(ft) - 1) / (ft[-1] - ft[0])
-                else:
-                    drone.actual_fps = 0.0
-
-            # 8. CamStatus at 1 Hz.
+            # 5. CamStatus at 1 Hz.
             for did, drone in drones.items():
                 if now >= next_cam_status[did]:
                     next_cam_status[did] = now + 1.0
@@ -360,7 +396,7 @@ def run_simulation(args: argparse.Namespace) -> int:
                     pkt, raw = drone.make_cam_status(now, fps_actual)
                     bridge.client(did).send_cam_status(pkt)
 
-            # 9. Keyboard hotkeys.
+            # 6. Keyboard hotkeys.
             if gui:
                 try:
                     events = p.getKeyboardEvents(physicsClientId=client)
@@ -370,7 +406,7 @@ def run_simulation(args: argparse.Namespace) -> int:
                 except Exception:
                     pass
 
-            # 10. Debug ray visualisation (red = bumper < 450 mm).
+            # 7. Debug ray visualisation (red = bumper < 450 mm).
             if gui and now >= next_debug:
                 next_debug = now + 0.066
                 for did, drone in drones.items():
@@ -385,7 +421,7 @@ def run_simulation(args: argparse.Namespace) -> int:
                         except Exception:
                             pass
 
-            # 11. Observer camera + overlay.
+            # 8. Observer camera + overlay.
             if gui:
                 sel = drones[selected_id]
                 try:
@@ -408,7 +444,7 @@ def run_simulation(args: argparse.Namespace) -> int:
                     except Exception:
                         pass
 
-            # 12. Console statistics at 1 Hz.
+            # 9. Console statistics at 1 Hz.
             if now >= next_console:
                 next_console = now + 1.0
                 print_console_stats(args, maze, drones, bridge, radio,
@@ -417,10 +453,8 @@ def run_simulation(args: argparse.Namespace) -> int:
             if args.duration > 0.0 and (now - start_wall) >= args.duration:
                 running = False
 
-            elapsed = time.monotonic() - loop_start
-            sleep_s = PHYSICS_DT - elapsed
-            if sleep_s > 0.0:
-                time.sleep(sleep_s)
+            if substeps == 0:
+                time.sleep(max(0.001, PHYSICS_DT - accum))
 
     except KeyboardInterrupt:
         print("\nInterrupted by user")
