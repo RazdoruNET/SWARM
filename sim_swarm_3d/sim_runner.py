@@ -230,7 +230,7 @@ def run_simulation(args: argparse.Namespace) -> int:
     maze: Maze = MazeBuilder(client).build(args.maze, seed=args.maze_seed)
     print(f"[scene] {maze.name} type={maze.scene_type} seed={maze.seed} "
           f"grid={maze.cols}x{maze.rows} cell={maze.cell_size:.2f} "
-          f"ceiling={'yes' if maze.ceiling_visual_id is not None else 'no'}")
+          f"ceiling={'yes' if maze.ceiling_collision_id is not None else 'no'}")
     for body_id in (maze.wall_ids | maze.obstacle_ids):
         try:
             p.changeDynamics(body_id, -1, restitution=0.45,

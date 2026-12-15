@@ -293,8 +293,11 @@ class MazeBuilder:
               wall_height: float = DEFAULT_WALL_HEIGHT,
               target_z: float = DEFAULT_TARGET_Z,
               target_size: float = DEFAULT_TARGET_SIZE) -> Maze:
-        if name in ("random", "auto", "any"):
+        is_random = name in ("random", "auto", "any")
+        if is_random:
             name = random.choice(list(SCENE_NAMES))
+            if seed is None:
+                seed = random.SystemRandom().randrange(1, 1_000_000)
         base = name.split(":", 1)[0]
         if base in ("apartment", "stairwell", "entrance", "outdoor", "parking"):
             if ":" in name:
