@@ -24,8 +24,10 @@ firmware_cam_swarm/include/swarm_secrets.h
 # Logs & simulator artifacts
 *.log
 sim_swarm_3d/artifacts/
+sim_swarm_3d/recordings/
 sim_swarm_3d/*.png
 sim_swarm_3d/*.jpg
+sim_swarm_3d/*.mp4
 
 # OS files
 .DS_Store

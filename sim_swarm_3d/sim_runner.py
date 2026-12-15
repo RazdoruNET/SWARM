@@ -21,6 +21,10 @@ Hotkeys (PyBullet window):
     W - training mode: nearest armed mannequin drops weapon / raises white flag
     Q / ESC - quit
 
+Recording:
+    python sim_runner.py --assault --record recordings/demo.mp4 --duration 60
+    records the observer camera view (with HUD) to an MP4 file.
+
 Training scenarios (3 drones, standalone, no server):
     # armed mannequins patrol the maze, swarm hunts them
     python sim_runner.py --training --mannequins 4 --armed-ratio 0.75
@@ -147,8 +151,40 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--surrender-distance", type=float, default=2.0,
                     help="white-flag mannequin drops its weapon when the "
                          "drone is this close, 0 disables auto-surrender")
+    ap.add_argument("--record", default=None,
+                    help="record the observer camera view to this MP4 file")
+    ap.add_argument("--record-fps", type=float, default=15.0,
+                    help="recording frame rate (default 15)")
+    ap.add_argument("--record-size", default="960x540",
+                    help="recording frame size WxH (default 960x540)")
     ap.add_argument("--log-level", default="INFO")
     return ap.parse_args(argv)
+
+
+def _camera_pose(mode: str, drone: VirtualDrone, maze: Maze,
+                 third_distance: float):
+    """Return (target, distance, yaw, pitch, fov) for the observer camera."""
+    if mode == "top":
+        dist = max(maze.width, maze.height) * 0.82 + 2.0
+        return (0.0, 0.0, 0.4), dist, 0.0, -89.0, 60.0
+    if mode == "third":
+        fx, fy = drone.forward[0], drone.forward[1]
+        yaw = math.degrees(math.atan2(-fx, fy))
+        return tuple(drone.position), float(third_distance), yaw, -32.0, 60.0
+    tilt = math.radians(15.0)
+    ct, st = math.cos(tilt), math.sin(tilt)
+    f, u = drone.forward, drone.up
+    vx = f[0] * ct + u[0] * st
+    vy = f[1] * ct + u[1] * st
+    vz = f[2] * ct + u[2] * st
+    yaw = math.degrees(math.atan2(-vx, vy))
+    pitch = math.degrees(math.asin(_clamp(vz, -1.0, 1.0)))
+    eye = 0.12
+    d = 3.0
+    target = (drone.position[0] + vx * (d + eye),
+              drone.position[1] + vy * (d + eye),
+              drone.position[2] + vz * (d + eye))
+    return target, d + eye, yaw, pitch, 70.0
 
 
 def _short_tof(drone: VirtualDrone) -> str:
@@ -292,6 +328,33 @@ def run_simulation(args: argparse.Namespace) -> int:
             csv_file = None
             csv_writer = None
 
+    record_writer = None
+    rec_w, rec_h = 960, 540
+    rec_fps = max(1.0, float(args.record_fps))
+    recorded_frames = 0
+    if args.record:
+        if cv2 is None:
+            log.warning("--record requires opencv-python (cv2); recording disabled")
+        else:
+            try:
+                rec_w, rec_h = [int(v) for v in str(args.record_size).lower().split("x")]
+            except Exception:
+                rec_w, rec_h = 960, 540
+            rec_path = Path(args.record)
+            try:
+                rec_path.parent.mkdir(parents=True, exist_ok=True)
+                record_writer = cv2.VideoWriter(
+                    str(rec_path), cv2.VideoWriter_fourcc(*"mp4v"),
+                    rec_fps, (rec_w, rec_h))
+                if not record_writer.isOpened():
+                    log.warning("cannot open video writer for %s", rec_path)
+                    record_writer = None
+                else:
+                    print(f"[record] {rec_path} {rec_w}x{rec_h} @ {rec_fps:.1f} fps")
+            except Exception as exc:
+                log.warning("recording setup failed: %s", exc)
+                record_writer = None
+
     spawn_positions = maze.spawn_positions(args.drones)
     for i, did in enumerate(drone_ids):
         drones[did] = VirtualDrone(
@@ -346,6 +409,8 @@ def run_simulation(args: argparse.Namespace) -> int:
     next_debug = start_wall
     next_overlay = start_wall
     next_console = start_wall + 1.0
+    next_record = start_wall
+    last_rec_wall = start_wall
     selected_id = drone_ids[0]
     camera_mode = str(args.camera_mode)
     CAMERA_MODES = ("top", "third", "fpv")
@@ -471,6 +536,14 @@ def run_simulation(args: argparse.Namespace) -> int:
                 except Exception:
                     pass
             for k in range(n_steps):
+                try:
+                    connected = p.isConnected(physicsClientId=client)
+                except Exception:
+                    connected = False
+                if not connected:
+                    print("[sim] PyBullet window closed")
+                    running = False
+                    break
                 if gui and n_steps > 1 and k == n_steps - 1:
                     try:
                         p.configureDebugVisualizer(
@@ -500,6 +573,8 @@ def run_simulation(args: argparse.Namespace) -> int:
                 substeps += 1
             if accum > 0.5:
                 accum = 0.0
+            if not running:
+                break
 
             # 3. Metrics / detection tracking from the latest physics state.
             if training is not None:
@@ -589,39 +664,13 @@ def run_simulation(args: argparse.Namespace) -> int:
             if gui:
                 sel = drones[selected_id]
                 try:
-                    if camera_mode == "top":
-                        # Transparent ceiling: only the visual slab is hidden,
-                        # the collision ceiling stays solid for the drones.
-                        maze.set_ceiling_visible(False)
-                        dist = max(maze.width, maze.height) * 0.82 + 2.0
-                        p.resetDebugVisualizerCamera(
-                            dist, 0.0, -89.0, (0.0, 0.0, 0.4),
-                            physicsClientId=client)
-                    elif camera_mode == "third":
-                        maze.set_ceiling_visible(True)
-                        fx, fy = sel.forward[0], sel.forward[1]
-                        yaw = math.degrees(math.atan2(-fx, fy))
-                        p.resetDebugVisualizerCamera(
-                            args.camera_distance, yaw, -32.0, sel.position,
-                            physicsClientId=client)
-                    else:  # fpv
-                        maze.set_ceiling_visible(True)
-                        tilt = math.radians(15.0)
-                        ct, st = math.cos(tilt), math.sin(tilt)
-                        f, u = sel.forward, sel.up
-                        vx = f[0] * ct + u[0] * st
-                        vy = f[1] * ct + u[1] * st
-                        vz = f[2] * ct + u[2] * st
-                        yaw = math.degrees(math.atan2(-vx, vy))
-                        pitch = math.degrees(math.asin(_clamp(vz, -1.0, 1.0)))
-                        eye = 0.12
-                        d = 3.0
-                        target = (sel.position[0] + vx * (d + eye),
-                                  sel.position[1] + vy * (d + eye),
-                                  sel.position[2] + vz * (d + eye))
-                        p.resetDebugVisualizerCamera(
-                            d + eye, yaw, pitch, target,
-                            physicsClientId=client)
+                    # Top-down view: the ceiling visual becomes transparent
+                    # (its collision stays solid for the drones).
+                    maze.set_ceiling_visible(camera_mode != "top")
+                    target, dist, yaw, pitch, _fov = _camera_pose(
+                        camera_mode, sel, maze, args.camera_distance)
+                    p.resetDebugVisualizerCamera(
+                        dist, yaw, pitch, target, physicsClientId=client)
                 except Exception:
                     pass
                 if now >= next_overlay:
@@ -637,6 +686,53 @@ def run_simulation(args: argparse.Namespace) -> int:
                             replaceItemUniqueId=overlay_id, physicsClientId=client)
                     except Exception:
                         pass
+
+            # 8b. Video recording of the observer camera view (with HUD).
+            if record_writer is not None and now >= next_record:
+                next_record = now + 1.0 / rec_fps
+                try:
+                    rec_drone = drones[selected_id]
+                    target, dist, yaw, pitch, fov = _camera_pose(
+                        camera_mode, rec_drone, maze, args.camera_distance)
+                    vm = p.computeViewMatrixFromYawPitchRoll(
+                        target, dist, yaw, pitch, 0, 2)
+                    pm = p.computeProjectionMatrixFOV(
+                        fov, float(rec_w) / float(rec_h), 0.05, 150.0)
+                    img = p.getCameraImage(
+                        rec_w, rec_h, viewMatrix=vm, projectionMatrix=pm,
+                        shadow=0, lightDirection=(-0.4, -0.3, -1.0),
+                        lightColor=(1.0, 1.0, 1.0), lightDistance=20.0,
+                        renderer=(p.ER_BULLET_HARDWARE_OPENGL if gui
+                                  else p.ER_TINY_RENDERER),
+                        flags=p.ER_NO_SEGMENTATION_MASK,
+                        physicsClientId=client)
+                    arr = np.asarray(img[2])
+                    if arr.ndim == 1:
+                        arr = arr.reshape(rec_h, rec_w, -1)
+                    arr = arr[:, :, :3].astype(np.uint8)
+                    frame = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+                    overlay_text = build_overlay(
+                        args, maze, drones, selected_id, bridge, radio,
+                        speed_ema, metrics, now, start_wall, camera_mode)
+                    for i, line in enumerate(overlay_text.split("\n")[:9]):
+                        safe = line.encode("ascii", "replace").decode("ascii")
+                        y = 20 + i * 16
+                        cv2.putText(frame, safe, (10, y),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.42,
+                                    (0, 0, 0), 3, cv2.LINE_AA)
+                        cv2.putText(frame, safe, (10, y),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.42,
+                                    (255, 255, 255), 1, cv2.LINE_AA)
+                    # Duplicate frames when rendering is slower than the
+                    # target fps so the video keeps real-time pacing.
+                    elapsed = max(0.0, now - last_rec_wall)
+                    last_rec_wall = now
+                    copies = int(max(1, min(6, round(elapsed * rec_fps))))
+                    for _ in range(copies):
+                        record_writer.write(frame)
+                    recorded_frames += copies
+                except Exception as exc:
+                    log.debug("record frame failed: %s", exc)
 
             # 9. Console statistics (and optional CSV log) at 1 Hz.
             if now >= next_console:
@@ -691,6 +787,12 @@ def run_simulation(args: argparse.Namespace) -> int:
         print("\nInterrupted by user")
     finally:
         bridge.stop()
+        if record_writer is not None:
+            try:
+                record_writer.release()
+            except Exception:
+                pass
+            print(f"[record] saved {recorded_frames} frames -> {args.record}")
         if csv_file is not None:
             try:
                 csv_file.close()
