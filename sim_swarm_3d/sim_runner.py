@@ -6,11 +6,16 @@ Usage:
 Run ``server_swarm_ai/main.py`` in another terminal first; virtual drones
 register themselves over UDP 5600/5601 and receive commands on 5602.
 
+Scenes (``--maze``): labyrinth_1/2/3, testing_arena, apartment, stairwell,
+entrance, outdoor, parking, seed:N or ``random`` (default: random scene type
+and random seed every run).
+
 Hotkeys (PyBullet window):
     B - toggle simulated server link loss (ControlPacket blackhole)
     T - move the target (normal mode) / scatter mannequins (training mode)
     R - respawn the swarm at the launch room (also restarts assault waves)
-    C - cycle the observer camera between drones
+    C - cycle the observed drone (unit) in any camera mode
+    V - cycle camera: TOP (ceiling transparent) -> THIRD -> FPV -> TOP
     M - training mode: move next mannequin to a random cell
     P - training mode: pause/resume mannequin patrol
     W - training mode: nearest armed mannequin drops weapon / raises white flag
@@ -96,8 +101,14 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="SWARM 3D PyBullet SITL simulator")
     ap.add_argument("--drones", type=int, default=None,
                     help="number of drones (1..5); default 1, or 3 for training")
-    ap.add_argument("--maze", default="labyrinth_1",
-                    help="labyrinth_1, labyrinth_2, labyrinth_3, testing_arena or seed:N")
+    ap.add_argument("--maze", default="random",
+                    help="scene: labyrinth_1/2/3, testing_arena, apartment, "
+                         "stairwell, entrance, outdoor, parking, seed:N or "
+                         "random (default; new layout each run)")
+    ap.add_argument("--camera-mode", default="top",
+                    choices=("top", "third", "fpv"),
+                    help="observer camera: top (ceiling transparent), "
+                         "third (chase) or fpv (hotkey V cycles)")
     ap.add_argument("--maze-seed", type=int, default=None)
     ap.add_argument("--server-ip", default="127.0.0.1")
     ap.add_argument("--video-port", type=int, default=SWARM_UDP_PORT_VIDEO)
@@ -217,6 +228,9 @@ def run_simulation(args: argparse.Namespace) -> int:
 
     # --------------------------------------------------------------- maze
     maze: Maze = MazeBuilder(client).build(args.maze, seed=args.maze_seed)
+    print(f"[scene] {maze.name} type={maze.scene_type} seed={maze.seed} "
+          f"grid={maze.cols}x{maze.rows} cell={maze.cell_size:.2f} "
+          f"ceiling={'yes' if maze.ceiling_visual_id is not None else 'no'}")
     for body_id in (maze.wall_ids | maze.obstacle_ids):
         try:
             p.changeDynamics(body_id, -1, restitution=0.45,
@@ -333,6 +347,8 @@ def run_simulation(args: argparse.Namespace) -> int:
     next_overlay = start_wall
     next_console = start_wall + 1.0
     selected_id = drone_ids[0]
+    camera_mode = str(args.camera_mode)
+    CAMERA_MODES = ("top", "third", "fpv")
     running = True
 
     metrics = {
@@ -360,7 +376,7 @@ def run_simulation(args: argparse.Namespace) -> int:
         reset_target_metrics()
 
     def handle_key(key: int, now: float) -> None:
-        nonlocal selected_id, running
+        nonlocal selected_id, running, camera_mode
         if key in (ord('b'), ord('B')):
             bridge.set_control_blackhole(not bridge.blackhole_control)
             print(f"[KEY B] Server ControlPacket link: "
@@ -401,7 +417,12 @@ def run_simulation(args: argparse.Namespace) -> int:
         elif key in (ord('c'), ord('C')):
             idx = drone_ids.index(selected_id)
             selected_id = drone_ids[(idx + 1) % len(drone_ids)]
-            print(f"[KEY C] Observer camera -> drone {selected_id}")
+            print(f"[KEY C] Observed unit -> drone {selected_id} "
+                  f"(camera={camera_mode.upper()})")
+        elif key in (ord('v'), ord('V')):
+            idx = CAMERA_MODES.index(camera_mode)
+            camera_mode = CAMERA_MODES[(idx + 1) % len(CAMERA_MODES)]
+            print(f"[KEY V] Camera mode -> {camera_mode.upper()}")
         elif key in (ord('q'), ord('Q'), 27):
             running = False
 
@@ -568,16 +589,46 @@ def run_simulation(args: argparse.Namespace) -> int:
             if gui:
                 sel = drones[selected_id]
                 try:
-                    p.resetDebugVisualizerCamera(
-                        args.camera_distance, 45.0, -35.0, sel.position,
-                        physicsClientId=client)
+                    if camera_mode == "top":
+                        # Transparent ceiling: only the visual slab is hidden,
+                        # the collision ceiling stays solid for the drones.
+                        maze.set_ceiling_visible(False)
+                        dist = max(maze.width, maze.height) * 0.82 + 2.0
+                        p.resetDebugVisualizerCamera(
+                            dist, 0.0, -89.0, (0.0, 0.0, 0.4),
+                            physicsClientId=client)
+                    elif camera_mode == "third":
+                        maze.set_ceiling_visible(True)
+                        fx, fy = sel.forward[0], sel.forward[1]
+                        yaw = math.degrees(math.atan2(-fx, fy))
+                        p.resetDebugVisualizerCamera(
+                            args.camera_distance, yaw, -32.0, sel.position,
+                            physicsClientId=client)
+                    else:  # fpv
+                        maze.set_ceiling_visible(True)
+                        tilt = math.radians(15.0)
+                        ct, st = math.cos(tilt), math.sin(tilt)
+                        f, u = sel.forward, sel.up
+                        vx = f[0] * ct + u[0] * st
+                        vy = f[1] * ct + u[1] * st
+                        vz = f[2] * ct + u[2] * st
+                        yaw = math.degrees(math.atan2(-vx, vy))
+                        pitch = math.degrees(math.asin(_clamp(vz, -1.0, 1.0)))
+                        eye = 0.12
+                        d = 3.0
+                        target = (sel.position[0] + vx * (d + eye),
+                                  sel.position[1] + vy * (d + eye),
+                                  sel.position[2] + vz * (d + eye))
+                        p.resetDebugVisualizerCamera(
+                            d + eye, yaw, pitch, target,
+                            physicsClientId=client)
                 except Exception:
                     pass
                 if now >= next_overlay:
                     next_overlay = now + 0.2
                     text = build_overlay(
                         args, maze, drones, selected_id, bridge, radio,
-                        speed_ema, metrics, now, start_wall)
+                        speed_ema, metrics, now, start_wall, camera_mode)
                     pos = (sel.position[0], sel.position[1], sel.position[2] + 1.0)
                     try:
                         overlay_id = p.addUserDebugText(
@@ -686,12 +737,14 @@ def _ping_value(bridge: SwarmNetBridge, drones: Dict[int, VirtualDrone],
 def build_overlay(args, maze: Maze, drones: Dict[int, VirtualDrone], selected_id: int,
                   bridge: SwarmNetBridge, radio: SwarmRadio,
                   speed_ema: Dict[int, float], metrics: dict,
-                  now: float, start_wall: float) -> str:
+                  now: float, start_wall: float,
+                  camera_mode: str = "top") -> str:
     sel = drones[selected_id]
     link = "LINK-LOST(B)" if bridge.blackhole_control else "ONLINE"
     state = STATE_NAMES.get(sel.state, str(sel.state))
     lines = [
-        f"SWARM SITL | {maze.name} | drones={len(drones)} | {link}",
+        f"SWARM SITL | {maze.name} | drones={len(drones)} | {link} | "
+        f"cam={camera_mode.upper()}(V)",
         _detect_text(metrics),
         f"cam=drone{selected_id} [{state}] det={'YES' if sel.detection.found else 'no'} "
         f"wall={sel.wall_touches} v={speed_ema[selected_id]:.2f}m/s",

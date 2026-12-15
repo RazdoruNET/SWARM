@@ -24,6 +24,37 @@ pip install -r requirements.txt
 > `pip install . --no-build-isolation` from that directory. The helper
 > `install_macos.sh` automates this workaround.
 
+## Procedural scenes
+
+`--maze` selects the environment.  With the default `--maze random` (or any
+scene name without an explicit seed) the simulator picks a new random seed
+every run, so every launch produces a different layout:
+
+| `--maze` | Scene |
+|---|---|
+| `random` (default) | Random scene type + random seed |
+| `labyrinth_1/2/3`, `testing_arena`, `seed:N` | Indoor maze presets |
+| `apartment` | Flat with several rooms, hallway and furniture |
+| `stairwell` | Stairwell shaft with flights, landings, elevator doors |
+| `entrance` | Apartment-building entrance hall (mailboxes, columns, bench) |
+| `outdoor` | Fenced yard with trees, benches and bushes (no ceiling) |
+| `parking` | Open-air parking lot with parked cars, bay lines, lamps, trees |
+
+You can force a reproducible layout with `--maze apartment:1234` (any scene
+name followed by `:seed`) or `--maze-seed 1234`.
+
+## Observer camera
+
+`--camera-mode` (default `top`) or hotkey `V` cycles three views:
+
+* `top` - bird's-eye view of the whole scene; the ceiling is hidden for the
+  observer (its collision stays solid for the drones), so the whole layout is
+  visible from above;
+* `third` - third-person chase camera behind the selected drone;
+* `fpv` - first-person view from the selected drone's nose (15 deg up tilt).
+
+Hotkey `C` cycles the observed unit (drone) in any camera mode.
+
 ## Run server + simulator
 
 Terminal 1 (ground station, arm with `A` in the HUD window):
@@ -122,7 +153,8 @@ PyBullet window hotkeys:
 | `B` | Toggle simulated server link loss (drops incoming `ControlPacket`s, drones enter `AUTONOMOUS_SWARM` after 200 ms) |
 | `T` | Move the target cube (normal mode) / scatter all mannequins (training mode) |
 | `R` | Respawn the swarm at the launch room |
-| `C` | Cycle the observer camera between drones |
+| `C` | Cycle the observed unit (drone) in any camera mode |
+| `V` | Cycle camera: TOP (transparent ceiling) -> THIRD -> FPV |
 | `M` | Training mode: move the next mannequin to a random cell |
 | `P` | Training mode: pause/resume mannequin patrol |
 | `W` | Training mode: nearest armed mannequin drops weapon and raises a white flag |

@@ -20,7 +20,7 @@ import math
 import random
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Deque, Dict, List, Optional, Sequence, Tuple
+from typing import Deque, Dict, List, Optional, Sequence, Set, Tuple
 
 import pybullet as p
 
@@ -94,6 +94,7 @@ class TrainingScenario:
         self.rng.shuffle(armed_flags)
 
         start_cell = maze.point_to_cell(*maze.start_center)
+        self.reachable_cells: Set[Tuple[int, int]] = self._reachable_from(start_cell)
         self.objective_cell: Tuple[int, int] = start_cell
         self.objective_xy: Tuple[float, float] = maze.start_center
         self.objective_marker_id: int = -1
@@ -149,7 +150,8 @@ class TrainingScenario:
     def _init_assault_geometry(self, count: int) -> None:
         cells = [(r, c) for r in range(self.maze.rows)
                  for c in range(self.maze.cols)
-                 if (r, c) != self.objective_cell]
+                 if (r, c) != self.objective_cell and
+                 (r, c) in self.reachable_cells]
         cells.sort(key=lambda rc: self._dist_to_objective(
             *self.maze.cell_center(*rc)), reverse=True)
         self.entry_cells = cells[:max(count + 2, 6)]
@@ -238,6 +240,19 @@ class TrainingScenario:
             st["replan_at"] = -1e9
 
     # ------------------------------------------------------------- geometry
+    def _reachable_from(self, start: Tuple[int, int]) -> Set[Tuple[int, int]]:
+        """Cells reachable from start through the scene's open grid edges."""
+        seen: Set[Tuple[int, int]] = {start}
+        queue: Deque[Tuple[int, int]] = deque([start])
+        while queue:
+            cell = queue.popleft()
+            for nb in self._cell_neighbors(cell):
+                if 0 <= nb[0] < self.maze.rows and 0 <= nb[1] < self.maze.cols \
+                        and nb not in seen:
+                    seen.add(nb)
+                    queue.append(nb)
+        return seen
+
     def _cell_neighbors(self, cell: Tuple[int, int]) -> List[Tuple[int, int]]:
         r, c = cell
         nbrs: List[Tuple[int, int]] = []
@@ -283,6 +298,8 @@ class TrainingScenario:
             for c in range(self.maze.cols):
                 if (r, c) in used:
                     continue
+                if self.reachable_cells and (r, c) not in self.reachable_cells:
+                    continue
                 if avoid_cell is not None:
                     if abs(r - avoid_cell[0]) + abs(c - avoid_cell[1]) < min_dist_cells:
                         continue
@@ -292,8 +309,9 @@ class TrainingScenario:
                         continue
                 candidates.append((r, c))
         if not candidates:
-            candidates = [(r, c) for r in range(self.maze.rows)
-                          for c in range(self.maze.cols)]
+            candidates = [c for c in self.reachable_cells if c not in used]
+        if not candidates:
+            candidates = list(self.reachable_cells or {(0, 0)})
         return self.rng.choice(candidates)
 
     # ------------------------------------------------------------- PyBullet
