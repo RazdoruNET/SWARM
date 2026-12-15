@@ -1,8 +1,8 @@
 generation,condition,best_reward,mean_reward,best_intercepted,best_breaches,best_flags,best_walls,elapsed_s
-1,apartment,79.7,22.84,4,0,1,1,50.4
-2,entrance,79.7,39.59,4,0,1,1,99.9
-3,parking,45.0,26.25,3,0,0,0,137.1
-4,apartment,79.7,53.38,4,0,1,1,180.4
-5,entrance,80.0,54.66,4,0,1,0,239.6
-6,parking,35.0,21.67,1,0,1,0,56.1
-7,apartment,80.0,66.32,4,0,1,0,86.4
+1,apartment,79.7,22.84,4,0,1,1,44.3
+2,entrance,79.7,39.59,4,0,1,1,121.0
+3,parking,45.0,26.25,3,0,0,0,172.7
+4,apartment,79.7,53.38,4,0,1,1,207.5
+5,entrance,80.0,54.66,4,0,1,0,273.7
+6,parking,35.0,24.17,1,0,1,0,12.0
+7,apartment,80.0,61.52,4,0,1,0,18.9
