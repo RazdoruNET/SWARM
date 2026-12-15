@@ -385,7 +385,10 @@ def run_simulation(args: argparse.Namespace) -> int:
 
     # ------------------------------------------------------------ main loop
     gui = not headless
-    renderer = p.ER_BULLET_HARDWARE_OPENGL if gui else p.ER_TINY_RENDERER
+    # FPV frames use TinyRenderer in both GUI and DIRECT modes: consistent
+    # software shading across platforms (hardware OpenGL can leave white
+    # surfaces nearly black on macOS) and matches the onboard CV tuning.
+    renderer = p.ER_TINY_RENDERER
     last_wall = start_wall
     accum = 0.0
     sim_steps = 0
