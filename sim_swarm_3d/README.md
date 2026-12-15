@@ -45,6 +45,20 @@ every run, so every launch produces a different layout:
 You can force a reproducible layout with `--maze apartment:1234` (any scene
 name followed by `:seed`) or `--maze-seed 1234`.
 
+## Screenshots gallery
+
+`capture_screenshots.py` runs the assault scenario in every procedural scene and
+renders 1280x720 captures: operator top view (transparent ceiling),
+third-person chase and onboard FPV; plus contact sheets:
+
+```bash
+python capture_screenshots.py --size 1280x720 --out-dir screenshots
+```
+
+Outputs in `screenshots/`: `<scene>_{top,third,fpv}.png` for `apartment`,
+`stairwell`, `entrance`, `outdoor`, `parking`, `labyrinth_1` and overview
+sheets `operator_overview.png`, `chase_overview.png`, `fpv_overview.png`.
+
 ## Observer camera
 
 `--camera-mode` (default `top`) or hotkey `V` cycles three views:
