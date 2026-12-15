@@ -1,0 +1,935 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <esp_heap_caps.h>
+#include <esp_wifi.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <freertos/task.h>
+#include <lwip/sockets.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <math.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "cam_config.h"
+#include "protocol.h"
+#include "uart_link.h"
+#include "cam_streamer.h"
+#include "edge_cv.h"
+#include "swarm_espnow.h"
+
+/* -------------------------------------------------------------------------- */
+/*  Shared state                                                              */
+/* -------------------------------------------------------------------------- */
+
+enum CamRunMode : uint8_t {
+    RUN_SERVER_GUIDED = 0,
+    RUN_AUTONOMOUS = 1,
+};
+
+static portMUX_TYPE g_state_mux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE g_cfg_mux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE g_target_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static volatile uint8_t g_cam_mode_request = RUN_SERVER_GUIDED;
+static volatile uint32_t g_last_server_control_ms = 0;
+
+static CamConfigPacket g_cam_cfg;
+static volatile uint32_t g_config_version = 1;
+
+static MissionTargetPacket g_mission_target;
+static volatile bool g_have_target = false;
+static volatile uint32_t g_target_version = 1;
+
+static TelemetryPacket g_telemetry;
+static volatile bool g_have_telemetry = false;
+static volatile uint32_t g_telemetry_ms = 0;
+
+struct SharedDetection {
+    bool found = false;
+    float cx = 0.0f;
+    float cy = 0.0f;
+    uint32_t area_px = 0;
+    uint8_t confidence = 0;
+    uint16_t dist_mm = 0;
+    uint32_t ms = 0;
+};
+static SharedDetection g_detection;
+
+struct UartFrameMsg {
+    uint8_t type = 0;
+    uint16_t len = 0;
+    uint8_t payload[SWARM_UART_MAX_PAYLOAD] = {};
+};
+
+struct ControlMsg {
+    ControlPacket pkt{};
+    uint32_t rx_ms = 0;
+};
+
+static QueueHandle_t g_uart_rx_queue = nullptr;
+static QueueHandle_t g_relay_ctrl_queue = nullptr;
+
+static volatile uint8_t g_drone_id = 1;
+static volatile uint16_t g_altitude_layer_mm = 350;
+
+/* UDP socket to server; bound to 5602 so server replies (Control/CamConfig/
+ * MissionTarget) arrive on the same socket. */
+static int g_udp_sock = -1;
+static struct sockaddr_in g_server_addr;
+static volatile bool g_udp_ready = false;
+
+static UartLink uart;
+static CamStreamer cam;
+static EdgeCv edge_cv;
+static SwarmEspNow swarm;
+
+/* -------------------------------------------------------------------------- */
+/*  Helpers                                                                   */
+/* -------------------------------------------------------------------------- */
+
+template <typename T>
+static inline T clampT(T v, T lo, T hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static void ledSet(bool on) {
+    /* Built-in red LED on GPIO33 is active-low. Never drive GPIO4 flash LED. */
+    digitalWrite(CAM_LED_GPIO, on ? LOW : HIGH);
+}
+
+static void updateLed(uint32_t now, bool server_fresh, bool wifi_connected,
+                      bool autonomous, bool emergency) {
+    bool on;
+    if (emergency) {
+        on = ((now / 50u) & 1u) != 0;          /* ~10 Hz emergency blink */
+    } else if (!wifi_connected) {
+        on = ((now / 100u) & 1u) != 0;         /* ~5 Hz Wi-Fi search blink */
+    } else if (server_fresh) {
+        on = true;                             /* solid: server link */
+    } else if (autonomous) {
+        on = ((now / 500u) & 1u) != 0;         /* 1 Hz: autonomous swarm */
+    } else {
+        on = false;
+    }
+    ledSet(on);
+}
+
+static CamConfigPacket getCamConfig() {
+    CamConfigPacket cfg;
+    taskENTER_CRITICAL(&g_cfg_mux);
+    cfg = g_cam_cfg;
+    taskEXIT_CRITICAL(&g_cfg_mux);
+    return cfg;
+}
+
+static bool getMissionTarget(MissionTargetPacket &out) {
+    bool have;
+    taskENTER_CRITICAL(&g_target_mux);
+    out = g_mission_target;
+    have = g_have_target;
+    taskEXIT_CRITICAL(&g_target_mux);
+    return have;
+}
+
+static TelemetryPacket getTelemetry(bool &have) {
+    TelemetryPacket t;
+    taskENTER_CRITICAL(&g_state_mux);
+    t = g_telemetry;
+    have = g_have_telemetry;
+    taskEXIT_CRITICAL(&g_state_mux);
+    return t;
+}
+
+static SharedDetection getDetection() {
+    SharedDetection d;
+    taskENTER_CRITICAL(&g_state_mux);
+    d = g_detection;
+    taskEXIT_CRITICAL(&g_state_mux);
+    return d;
+}
+
+static void publishDetection(const EdgeDetection &det, uint32_t now) {
+    SharedDetection d;
+    d.found = det.found;
+    d.cx = det.cx;
+    d.cy = det.cy;
+    d.area_px = det.area_px;
+    d.confidence = det.confidence;
+    d.dist_mm = det.dist_mm;
+    d.ms = now;
+    taskENTER_CRITICAL(&g_state_mux);
+    g_detection = d;
+    taskEXIT_CRITICAL(&g_state_mux);
+}
+
+/* -------------------------------------------------------------------------- */
+/*  UDP transport                                                             */
+/* -------------------------------------------------------------------------- */
+
+static bool udpInit() {
+    g_udp_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+    if (g_udp_sock < 0) {
+        Serial.println("[NET] UDP socket failed");
+        return false;
+    }
+    int opt = 1;
+    setsockopt(g_udp_sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in local;
+    memset(&local, 0, sizeof(local));
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_ANY);
+    local.sin_port = htons(SWARM_UDP_PORT_CTRL);
+    if (bind(g_udp_sock, (struct sockaddr *)&local, sizeof(local)) < 0) {
+        Serial.println("[NET] UDP bind 5602 failed");
+        close(g_udp_sock);
+        g_udp_sock = -1;
+        return false;
+    }
+
+    const int flags = fcntl(g_udp_sock, F_GETFL, 0);
+    fcntl(g_udp_sock, F_SETFL, flags | O_NONBLOCK);
+
+    memset(&g_server_addr, 0, sizeof(g_server_addr));
+    g_server_addr.sin_family = AF_INET;
+    g_server_addr.sin_addr.s_addr = inet_addr(CAM_SERVER_IP);
+    g_server_addr.sin_port = htons(SWARM_UDP_PORT_CTRL);
+    g_udp_ready = true;
+    return true;
+}
+
+static bool udpSendPort(uint16_t port, const void *data, size_t len) {
+    if (!g_udp_ready || g_udp_sock < 0 || data == nullptr) {
+        return false;
+    }
+    struct sockaddr_in dst = g_server_addr;
+    dst.sin_port = htons(port);
+    const int n = sendto(g_udp_sock, data, len, 0,
+                         (struct sockaddr *)&dst, sizeof(dst));
+    return n == (int)len;
+}
+
+static int udpRecvAny(uint8_t *buf, size_t max_len) {
+    if (!g_udp_ready || g_udp_sock < 0) {
+        return -1;
+    }
+    struct sockaddr_in from;
+    socklen_t from_len = sizeof(from);
+    return recvfrom(g_udp_sock, buf, max_len, 0,
+                    (struct sockaddr *)&from, &from_len);
+}
+
+/* -------------------------------------------------------------------------- */
+/*  UART callback / relay callback                                            */
+/* -------------------------------------------------------------------------- */
+
+static void onUartFrame(void *user, uint8_t type,
+                        const uint8_t *payload, uint16_t len) {
+    (void)user;
+    if (len > SWARM_UART_MAX_PAYLOAD || g_uart_rx_queue == nullptr) {
+        return;
+    }
+    UartFrameMsg msg;
+    msg.type = type;
+    msg.len = len;
+    if (len > 0 && payload != nullptr) {
+        memcpy(msg.payload, payload, len);
+    }
+    xQueueSend(g_uart_rx_queue, &msg, 0);
+}
+
+static void onRelayPacket(void *user, const SwarmRelayPacket *pkt) {
+    (void)user;
+    if (pkt == nullptr || pkt->kind != SWARM_RELAY_KIND_CONTROL ||
+        pkt->payload_len != sizeof(ControlPacket)) {
+        return;
+    }
+    ControlPacket ctrl;
+    memcpy(&ctrl, pkt->payload, sizeof(ctrl));
+    if (!swarm_validate_control(&ctrl)) {
+        return;
+    }
+    if (ctrl.drone_id != SWARM_DRONE_ID_BROADCAST &&
+        ctrl.drone_id != (uint8_t)g_drone_id) {
+        return;
+    }
+    if (g_relay_ctrl_queue == nullptr) {
+        return;
+    }
+    ControlMsg msg;
+    msg.pkt = ctrl;
+    msg.rx_ms = millis();
+    xQueueSend(g_relay_ctrl_queue, &msg, 0);
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Local guidance / control packet creation                                  */
+/* -------------------------------------------------------------------------- */
+
+static void buildLocalGuideControl(const EdgeDetection &det, uint16_t seq,
+                                   ControlPacket &ctrl) {
+    memset(&ctrl, 0, sizeof(ctrl));
+    ctrl.magic = SWARM_MAGIC_CTRL;
+    ctrl.version = SWARM_VERSION;
+    ctrl.drone_id = g_drone_id;
+    ctrl.flags = CTRL_FLAG_LOCAL_GUIDE | CTRL_FLAG_TARGET_FOUND | CTRL_FLAG_ANGLE_MODE;
+    ctrl.seq = seq;
+    ctrl.timestamp_ms = millis();
+
+    /* X error -> yaw rate (0.1 deg/s, + = right). Y error -> pitch angle
+     * (centidegrees, + nose up). Add a gentle forward bias when target is
+     * centered and still far away. */
+    const float cx = clampT(det.cx, -1.0f, 1.0f);
+    const float cy = clampT(det.cy, -1.0f, 1.0f);
+    const float yaw_dps = clampT(cx * 90.0f, -120.0f, 120.0f);
+    float pitch_deg = clampT(-cy * 12.0f, -15.0f, 15.0f);
+    if (fabsf(cx) < 0.25f && det.dist_mm > 800) {
+        pitch_deg = clampT(pitch_deg - 4.0f, -15.0f, 15.0f);
+    }
+
+    ctrl.roll = 0;
+    ctrl.pitch = (int16_t)(pitch_deg * 100.0f);
+    ctrl.yaw_rate = (int16_t)(yaw_dps * 10.0f);
+    ctrl.throttle = 500;
+}
+
+static void buildNoTargetLocalGuide(uint16_t seq, ControlPacket &ctrl) {
+    memset(&ctrl, 0, sizeof(ctrl));
+    ctrl.magic = SWARM_MAGIC_CTRL;
+    ctrl.version = SWARM_VERSION;
+    ctrl.drone_id = g_drone_id;
+    ctrl.flags = CTRL_FLAG_LOCAL_GUIDE | CTRL_FLAG_ANGLE_MODE;
+    ctrl.seq = seq;
+    ctrl.timestamp_ms = millis();
+    ctrl.roll = 0;
+    ctrl.pitch = 0;
+    ctrl.yaw_rate = 0;
+    ctrl.throttle = 500;
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Camera task (Core 1, capture + Edge CV)                                   */
+/* -------------------------------------------------------------------------- */
+
+static void cameraTaskLoop(void *arg) {
+    (void)arg;
+    CamMode active_mode = (CamMode)0xFF;
+    uint32_t last_cfg_ver = 0xFFFFFFFFu;
+    uint32_t last_target_ver = 0xFFFFFFFFu;
+    uint32_t last_capture_ms = 0;
+    uint32_t last_guide_ms = 0;
+    uint32_t drop_counter = 0;
+    uint16_t frame_id = (uint16_t)(millis() & 0xFFFFu);
+    uint16_t control_seq = 0;
+    bool was_found = false;
+
+    for (;;) {
+        const uint8_t req = g_cam_mode_request;
+        const CamMode want = (req == RUN_SERVER_GUIDED) ? CAM_MODE_SERVER_GUIDED
+                                                        : CAM_MODE_AUTONOMOUS;
+
+        if (active_mode != want) {
+            if (!cam.setMode(want)) {
+                vTaskDelay(pdMS_TO_TICKS(20));
+                continue;
+            }
+            active_mode = want;
+            edge_cv.reset();
+            last_cfg_ver = 0xFFFFFFFFu;
+            last_target_ver = 0xFFFFFFFFu;
+            last_capture_ms = 0;
+            last_guide_ms = 0;
+            was_found = false;
+            EdgeDetection empty{};
+            publishDetection(empty, millis());
+        }
+
+        const uint32_t now = millis();
+
+        if (want == CAM_MODE_SERVER_GUIDED) {
+            const uint32_t cfg_ver = g_config_version;
+            if (cfg_ver != last_cfg_ver) {
+                const CamConfigPacket cfg = getCamConfig();
+                cam.applyServerConfig(cfg);
+                last_cfg_ver = cfg_ver;
+            }
+
+            const CamConfigPacket active = cam.activeConfig();
+            const uint32_t fps = active.target_fps == 0 ? 1u : active.target_fps;
+            uint32_t interval_ms = 1000u / fps;
+            if (interval_ms < 5u) interval_ms = 5u;
+            if ((uint32_t)(now - last_capture_ms) < interval_ms) {
+                vTaskDelay(2);
+                continue;
+            }
+            last_capture_ms = now;
+
+            bool drop = false;
+            if (active.drop_ratio > 0) {
+                ++drop_counter;
+                if ((drop_counter % 100u) < active.drop_ratio) {
+                    drop = true;
+                }
+            }
+            if (drop) {
+                continue;
+            }
+
+            bool dropped = false;
+            if (cam.captureJpegToQueue(frame_id, VIDEO_FLAG_KEYFRAME, dropped)) {
+                ++frame_id;
+            }
+        } else {
+            const uint32_t target_ver = g_target_version;
+            if (target_ver != last_target_ver) {
+                MissionTargetPacket target;
+                if (getMissionTarget(target)) {
+                    edge_cv.setParams(target);
+                } else {
+                    edge_cv.setDefaults();
+                }
+                last_target_ver = target_ver;
+            }
+
+            const uint32_t interval_ms = 1000u / CAM_AUTONOMOUS_FPS;
+            if ((uint32_t)(now - last_capture_ms) < interval_ms) {
+                vTaskDelay(2);
+                continue;
+            }
+            last_capture_ms = now;
+
+            camera_fb_t *fb = nullptr;
+            if (!cam.captureRgb565(&fb)) {
+                vTaskDelay(5);
+                continue;
+            }
+            const EdgeDetection det = edge_cv.detectRgb565(fb->buf, fb->width, fb->height);
+            cam.returnFrame(fb);
+
+            publishDetection(det, millis());
+
+            if (det.found) {
+                was_found = true;
+                if ((uint32_t)(millis() - last_guide_ms) >= 50u) {
+                    ControlPacket ctrl;
+                    buildLocalGuideControl(det, control_seq++, ctrl);
+                    uart.sendControl(ctrl);
+                    last_guide_ms = millis();
+                }
+            } else if (was_found) {
+                was_found = false;
+                ControlPacket ctrl;
+                buildNoTargetLocalGuide(control_seq++, ctrl);
+                uart.sendControl(ctrl);
+                last_guide_ms = millis();
+            }
+        }
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Video UDP sender task (Core 0)                                            */
+/* -------------------------------------------------------------------------- */
+
+static void videoTxTaskLoop(void *arg) {
+    (void)arg;
+    static uint8_t pkt_buf[sizeof(VideoChunkHeader) + SWARM_VIDEO_CHUNK_MAX];
+    for (;;) {
+        CamFrameMeta meta;
+        if (!cam.receiveFrame(meta, pdMS_TO_TICKS(100))) {
+            continue;
+        }
+        if (g_cam_mode_request != RUN_SERVER_GUIDED) {
+            cam.releaseSlot(meta.slot);
+            continue;
+        }
+        const uint8_t *frame = cam.slotData(meta.slot);
+        if (frame == nullptr || meta.len == 0) {
+            cam.releaseSlot(meta.slot);
+            continue;
+        }
+
+        const uint32_t frame_len = meta.len;
+        uint16_t chunk_count = (uint16_t)((frame_len + SWARM_VIDEO_CHUNK_MAX - 1u) /
+                                          SWARM_VIDEO_CHUNK_MAX);
+        if (chunk_count == 0) {
+            chunk_count = 1;
+        }
+
+        bool send_ok = true;
+        uint16_t chunk_idx = 0;
+        for (uint32_t off = 0; off < frame_len; off += SWARM_VIDEO_CHUNK_MAX) {
+            uint16_t plen = (uint16_t)((frame_len - off) > SWARM_VIDEO_CHUNK_MAX
+                                           ? SWARM_VIDEO_CHUNK_MAX
+                                           : (frame_len - off));
+            VideoChunkHeader hdr;
+            memset(&hdr, 0, sizeof(hdr));
+            hdr.magic = SWARM_MAGIC_VIDEO;
+            hdr.version = SWARM_VERSION;
+            hdr.drone_id = g_drone_id;
+            hdr.flags = meta.flags;
+            hdr.reserved = 0;
+            hdr.frame_id = meta.frame_id;
+            hdr.chunk_idx = chunk_idx;
+            hdr.chunk_count = chunk_count;
+            hdr.payload_len = plen;
+            hdr.frame_len = frame_len;
+            hdr.crc16 = swarm_video_crc16(&hdr, frame + off);
+
+            memcpy(pkt_buf, &hdr, sizeof(hdr));
+            memcpy(pkt_buf + sizeof(hdr), frame + off, plen);
+            if (!udpSendPort(SWARM_UDP_PORT_VIDEO, pkt_buf, sizeof(hdr) + plen)) {
+                send_ok = false;
+                break;
+            }
+            ++chunk_idx;
+            if ((chunk_idx & 0x03u) == 0) {
+                taskYIELD();
+            }
+        }
+        (void)send_ok;
+        cam.releaseSlot(meta.slot);
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Network / swarm task (Core 0)                                             */
+/* -------------------------------------------------------------------------- */
+
+static void handleServerControl(const ControlPacket &ctrl, uint32_t rx_ms,
+                                bool via_relay) {
+    g_last_server_control_ms = rx_ms;
+    uart.sendControl(ctrl);
+
+    if (!via_relay && ctrl.drone_id == SWARM_DRONE_ID_BROADCAST) {
+        /* Broadcast server control is also distributed over ESP-NOW for drones
+         * without a direct Wi-Fi path to the server. */
+        swarm.originateRelay(SWARM_RELAY_KIND_CONTROL, SWARM_DRONE_ID_BROADCAST,
+                             ctrl.seq, &ctrl, (uint16_t)sizeof(ctrl),
+                             SWARM_RELAY_DEFAULT_TTL);
+    }
+}
+
+static void handleServerDatagram(const uint8_t *buf, int len) {
+    if (len <= 0) {
+        return;
+    }
+    uint32_t magic = 0;
+    if (len >= (int)sizeof(uint32_t)) {
+        memcpy(&magic, buf, sizeof(magic));
+    }
+
+    if (len == (int)sizeof(ControlPacket)) {
+        ControlPacket ctrl;
+        memcpy(&ctrl, buf, sizeof(ctrl));
+        if (swarm_validate_control(&ctrl)) {
+            handleServerControl(ctrl, millis(), false);
+        }
+    } else if (len == (int)sizeof(CamConfigPacket) &&
+               magic == SWARM_MAGIC_CAM_CFG) {
+        CamConfigPacket cfg;
+        memcpy(&cfg, buf, sizeof(cfg));
+        if (swarm_validate_cam_config(&cfg)) {
+            taskENTER_CRITICAL(&g_cfg_mux);
+            g_cam_cfg = cfg;
+            taskEXIT_CRITICAL(&g_cfg_mux);
+            ++g_config_version;
+            uart.sendCamConfig(cfg);
+        }
+    } else if (len == (int)sizeof(MissionTargetPacket) &&
+               magic == SWARM_MAGIC_MISSION_TARGET) {
+        MissionTargetPacket target;
+        memcpy(&target, buf, sizeof(target));
+        if (swarm_validate_mission_target(&target)) {
+            taskENTER_CRITICAL(&g_target_mux);
+            g_mission_target = target;
+            g_have_target = true;
+            taskEXIT_CRITICAL(&g_target_mux);
+            ++g_target_version;
+            uart.sendMissionTarget(target);
+        }
+    }
+}
+
+static SwarmLocalState buildSwarmLocalState(bool server_fresh, bool autonomous,
+                                            bool emergency, uint32_t now) {
+    SwarmLocalState s;
+    TelemetryPacket telem;
+    bool have_telem = false;
+    {
+        taskENTER_CRITICAL(&g_state_mux);
+        telem = g_telemetry;
+        have_telem = g_have_telemetry;
+        taskEXIT_CRITICAL(&g_state_mux);
+    }
+    const SharedDetection det = getDetection();
+    const bool det_fresh = det.found && (uint32_t)(now - det.ms) <= 300u;
+
+    s.role = SWARM_ROLE_SEARCH;
+    if (emergency) {
+        s.role = SWARM_ROLE_EMERGENCY_LAND;
+        s.beacon_flags |= BEACON_FLAG_EMERGENCY_LAND;
+    } else if (autonomous) {
+        s.role = det_fresh ? SWARM_ROLE_AUTONOMOUS_TRACK
+                           : SWARM_ROLE_AUTONOMOUS_SEARCH;
+        s.beacon_flags |= BEACON_FLAG_AUTONOMOUS;
+    } else {
+        s.role = det_fresh ? SWARM_ROLE_TRACK : SWARM_ROLE_SEARCH;
+    }
+    if (det_fresh) {
+        s.beacon_flags |= BEACON_FLAG_TARGET_FOUND;
+    }
+    if (server_fresh) {
+        s.beacon_flags |= BEACON_FLAG_SERVER_LINK_OK;
+    } else if (swarm.neighborCount() > 0) {
+        s.beacon_flags |= BEACON_FLAG_RELAY_CHAIN;
+    }
+
+    s.yaw_cdeg = have_telem ? (int16_t)(telem.yaw_deg * 100.0f) : 0;
+    s.battery_mv = have_telem ? telem.battery_mv : 0;
+    s.altitude_layer_mm = g_altitude_layer_mm;
+    if (have_telem && telem.altitude_m >= 0.0f) {
+        const float alt_mm = telem.altitude_m * 1000.0f;
+        s.altitude_mm = (uint16_t)clampT(alt_mm, 0.0f, 65535.0f);
+    } else {
+        s.altitude_mm = g_altitude_layer_mm;
+    }
+    if (have_telem) {
+        s.vel_cms[0] = (int16_t)clampT(telem.flow_vx_mps * 100.0f, -32000.0f, 32000.0f);
+        s.vel_cms[1] = (int16_t)clampT(telem.flow_vy_mps * 100.0f, -32000.0f, 32000.0f);
+    }
+    s.dist_to_target_mm = det_fresh ? det.dist_mm : SWARM_TARGET_NONE;
+    s.confidence = det_fresh ? det.confidence : 0;
+    s.rssi_dbm = swarm.bestRssi();
+
+    uint8_t mode_bits = SWARM_MISSION_MODE_IDLE;
+    if (emergency) {
+        mode_bits = SWARM_MISSION_MODE_EMERGENCY;
+    } else if (autonomous) {
+        mode_bits = SWARM_MISSION_MODE_AUTONOMOUS;
+    }
+    s.mission_mode_flags = mode_bits;
+    if (det_fresh) {
+        s.mission_mode_flags |= MISSION_FLAG_TARGET_FOUND;
+    }
+    if (server_fresh) {
+        s.mission_mode_flags |= MISSION_FLAG_SERVER_LINK_OK;
+    } else if (swarm.neighborCount() > 0) {
+        s.mission_mode_flags |= MISSION_FLAG_RELAY_CHAIN;
+    }
+
+    if (det_fresh) {
+        const float bearing_rad = det.cx * 0.5236f; /* half of ~60 deg HFOV */
+        const float dist_cm = (float)det.dist_mm / 10.0f;
+        s.target_rel_cm[0] = (int16_t)clampT(dist_cm * cosf(bearing_rad), -32000.0f, 32000.0f);
+        s.target_rel_cm[1] = (int16_t)clampT(dist_cm * sinf(bearing_rad), -32000.0f, 32000.0f);
+        s.target_rel_cm[2] = (int16_t)clampT(-det.cy * 50.0f, -32000.0f, 32000.0f);
+    }
+
+    /* If another drone already reports TARGET_FOUND, advertise the relay
+     * chain so the swarm can pull together / form a relay chain. */
+    if (!det_fresh && swarm.anyNeighborTargetFound()) {
+        s.beacon_flags |= BEACON_FLAG_RELAY_CHAIN;
+        s.mission_mode_flags |= MISSION_FLAG_RELAY_CHAIN;
+    }
+    return s;
+}
+
+static void netTaskLoop(void *arg) {
+    (void)arg;
+    TickType_t last_wake = xTaskGetTickCount();
+    uint32_t last_beacon_ms = 0;
+    uint32_t last_mission_ms = 0;
+    uint32_t last_status_ms = 0;
+    uint32_t last_neighbor_uart_ms = 0;
+    uint32_t last_wifi_retry_ms = 0;
+    uint32_t last_auto_telem_ms = 0;
+    uint16_t cam_status_seq = 0;
+    uint8_t last_mode = 0xFF;
+    bool server_fresh = false;
+
+    for (;;) {
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(CAM_NET_TICK_MS));
+        const uint32_t now = millis();
+
+        /* ---- Receive server UDP datagrams ---- */
+        uint8_t rxbuf[1600];
+        for (int i = 0; i < 16; ++i) {
+            const int n = udpRecvAny(rxbuf, sizeof(rxbuf));
+            if (n <= 0) {
+                break;
+            }
+            handleServerDatagram(rxbuf, n);
+        }
+
+        /* ---- Relayed server control from ESP-NOW ---- */
+        ControlMsg relay_msg;
+        while (g_relay_ctrl_queue != nullptr &&
+               xQueueReceive(g_relay_ctrl_queue, &relay_msg, 0) == pdTRUE) {
+            handleServerControl(relay_msg.pkt, relay_msg.rx_ms, true);
+        }
+
+        /* ---- UART frames from flight controller ---- */
+        UartFrameMsg uart_msg;
+        while (g_uart_rx_queue != nullptr &&
+               xQueueReceive(g_uart_rx_queue, &uart_msg, 0) == pdTRUE) {
+            if (uart_msg.type == SWARM_UART_TYPE_TELEMETRY &&
+                uart_msg.len == sizeof(TelemetryPacket)) {
+                TelemetryPacket telem;
+                memcpy(&telem, uart_msg.payload, sizeof(telem));
+                if (swarm_validate_telemetry(&telem)) {
+                    taskENTER_CRITICAL(&g_state_mux);
+                    g_telemetry = telem;
+                    g_have_telemetry = true;
+                    g_telemetry_ms = now;
+                    taskEXIT_CRITICAL(&g_state_mux);
+
+                    if (g_cam_mode_request == RUN_SERVER_GUIDED) {
+                        udpSendPort(SWARM_UDP_PORT_TELEM, uart_msg.payload, uart_msg.len);
+                    } else if ((uint32_t)(now - last_auto_telem_ms) >= 1000u) {
+                        /* In autonomous mode keep only rare server-search
+                         * beacons, not the 50 Hz stream. */
+                        udpSendPort(SWARM_UDP_PORT_TELEM, uart_msg.payload, uart_msg.len);
+                        last_auto_telem_ms = now;
+                    }
+                }
+            } else if (uart_msg.type == SWARM_UART_TYPE_CAM_STATUS &&
+                       uart_msg.len == sizeof(CamStatusPacket)) {
+                CamStatusPacket st;
+                memcpy(&st, uart_msg.payload, sizeof(st));
+                if (swarm_validate_cam_status(&st) &&
+                    g_cam_mode_request == RUN_SERVER_GUIDED) {
+                    udpSendPort(SWARM_UDP_PORT_TELEM, uart_msg.payload, uart_msg.len);
+                }
+            }
+        }
+
+        /* ---- Server-loss mode selection (200 ms threshold) ---- */
+        const bool server_ok =
+            (g_last_server_control_ms != 0) &&
+            ((uint32_t)(now - g_last_server_control_ms) <= CAM_SERVER_LOSS_TIMEOUT_MS);
+        server_fresh = server_ok;
+        const uint8_t req_mode = server_ok ? RUN_SERVER_GUIDED : RUN_AUTONOMOUS;
+        if (req_mode != g_cam_mode_request) {
+            g_cam_mode_request = req_mode;
+            Serial.printf("[MODE] -> %s\n",
+                          (req_mode == RUN_SERVER_GUIDED) ? "SERVER_GUIDED"
+                                                          : "AUTONOMOUS_SWARM");
+        }
+        if (req_mode != last_mode) {
+            last_mode = req_mode;
+            if (req_mode == RUN_AUTONOMOUS) {
+                g_altitude_layer_mm = (uint16_t)(350u + ((uint32_t)g_drone_id % 3u) * 150u);
+                Serial.printf("[MODE] altitude layer=%u mm\n",
+                              (unsigned)g_altitude_layer_mm);
+            }
+        }
+
+        /* ---- Wi-Fi station reconnect (non-blocking) ---- */
+        if (WiFi.status() != WL_CONNECTED &&
+            (uint32_t)(now - last_wifi_retry_ms) >= CAM_WIFI_RETRY_MS) {
+            last_wifi_retry_ms = now;
+            WiFi.begin(CAM_STA_SSID, CAM_STA_PASS, CAM_WIFI_CHANNEL);
+            esp_wifi_set_ps(WIFI_PS_NONE);
+        } else if (WiFi.status() == WL_CONNECTED &&
+                   (uint32_t)(now - last_wifi_retry_ms) > 10000u) {
+            last_wifi_retry_ms = now;
+            /* Keep station/adapter on the same fixed channel as ESP-NOW. */
+            uint8_t primary = 0;
+            wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
+            if (esp_wifi_get_channel(&primary, &second) == ESP_OK &&
+                primary != (uint8_t)CAM_WIFI_CHANNEL) {
+                esp_wifi_set_channel(CAM_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
+            }
+        }
+
+        /* ---- Telemetry state for LED / emergency detection ---- */
+        bool have_telem = false;
+        TelemetryPacket telem;
+        {
+            taskENTER_CRITICAL(&g_state_mux);
+            telem = g_telemetry;
+            have_telem = g_have_telemetry;
+            taskEXIT_CRITICAL(&g_state_mux);
+        }
+        const uint8_t telem_state = have_telem ? telem.state : SWARM_STATE_DISARMED;
+        const bool emergency =
+            (telem_state == SWARM_STATE_EMERGENCY_LAND) ||
+            (telem_state == SWARM_STATE_FS_DESCEND) ||
+            (telem_state == SWARM_STATE_FS_DISARM) ||
+            (telem_state == SWARM_STATE_ERROR);
+        const bool autonomous = (req_mode == RUN_AUTONOMOUS);
+
+        /* ---- Publish swarm local state + beacons (10-20 Hz) ---- */
+        const SwarmLocalState local =
+            buildSwarmLocalState(server_ok, autonomous, emergency, now);
+        swarm.setLocalState(local);
+
+        if ((uint32_t)(now - last_beacon_ms) >= CAM_BEACON_PERIOD_MS) {
+            last_beacon_ms = now;
+            swarm.sendBeacon();
+        }
+        if (autonomous &&
+            (uint32_t)(now - last_mission_ms) >= CAM_MISSION_TX_PERIOD_MS) {
+            last_mission_ms = now;
+            swarm.sendMission();
+        }
+
+        /* ---- CamStatus heartbeat to server + FC ---- */
+        if ((uint32_t)(now - last_status_ms) >= CAM_CAM_STATUS_PERIOD_MS) {
+            last_status_ms = now;
+            const CamConfigPacket active = cam.activeConfig();
+            CamStatusPacket st;
+            memset(&st, 0, sizeof(st));
+            st.magic = SWARM_MAGIC_CAM_STATUS;
+            st.version = SWARM_VERSION;
+            st.drone_id = g_drone_id;
+            st.cam_ok = cam.camOk() ? 1 : 0;
+            st.active_fps = active.target_fps;
+            st.jpeg_quality = active.jpeg_quality;
+            st.frame_size = active.frame_size;
+            st.drop_ratio = active.drop_ratio;
+            st.reserved = 0;
+            st.seq = cam_status_seq++;
+            st.width = cam.frameWidth();
+            st.height = cam.frameHeight();
+            st.timestamp_ms = now;
+            st.crc16 = swarm_crc16_prefix(&st, offsetof(CamStatusPacket, crc16));
+            udpSendPort(SWARM_UDP_PORT_TELEM, &st, sizeof(st));
+            uart.sendCamStatus(st);
+        }
+
+        /* ---- Nearest neighbor info forwarded to FC over UART ---- */
+        if ((uint32_t)(now - last_neighbor_uart_ms) >= CAM_NEIGHBOR_UART_PERIOD_MS) {
+            last_neighbor_uart_ms = now;
+            SwarmNeighbor nb;
+            if (swarm.nearestNeighbor(nb) && nb.has_beacon) {
+                uart.sendFrame(CAM_UART_TYPE_SWARM_BEACON, &nb.beacon,
+                               (uint16_t)sizeof(nb.beacon));
+            }
+        }
+
+        /* ---- LED status ---- */
+        updateLed(now, server_ok, WiFi.status() == WL_CONNECTED,
+                  autonomous, emergency);
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Wi-Fi / ESP-NOW bring-up                                                  */
+/* -------------------------------------------------------------------------- */
+
+static bool wifiInit() {
+    WiFi.persistent(false);
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.setSleep(false);
+    esp_wifi_set_ps(WIFI_PS_NONE);
+
+    const bool ap_ok = WiFi.softAP(CAM_AP_SSID, CAM_AP_PASS,
+                                   (int)CAM_WIFI_CHANNEL, 0, 4);
+    if (!ap_ok) {
+        Serial.println("[WIFI] softAP failed");
+    }
+
+    WiFi.begin(CAM_STA_SSID, CAM_STA_PASS, (int32_t)CAM_WIFI_CHANNEL);
+    const uint32_t t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && (uint32_t)(millis() - t0) < 3000u) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    esp_wifi_set_channel((uint8_t)CAM_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
+    WiFi.setSleep(false);
+    esp_wifi_set_ps(WIFI_PS_NONE);
+
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.printf("[WIFI] STA connected ip=%s ch=%u\n",
+                      WiFi.localIP().toString().c_str(),
+                      (unsigned)CAM_WIFI_CHANNEL);
+    } else {
+        Serial.println("[WIFI] STA not connected yet, will retry");
+    }
+    return ap_ok;
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Arduino entry points                                                      */
+/* -------------------------------------------------------------------------- */
+
+void setup() {
+    Serial.begin(115200);
+    vTaskDelay(pdMS_TO_TICKS(200));
+    Serial.println("[CAM] boot");
+
+    pinMode(CAM_LED_GPIO, OUTPUT);
+    digitalWrite(CAM_LED_GPIO, HIGH); /* off (active-low) */
+    pinMode(CAM_FLASH_GPIO, OUTPUT);
+    digitalWrite(CAM_FLASH_GPIO, LOW); /* never brighten flash LED */
+
+    const uint64_t mac = ESP.getEfuseMac();
+    uint8_t id = (uint8_t)(mac & 0xFFu);
+    if (id == 0u || id == 0xFFu) {
+        id = 1u;
+    }
+    g_drone_id = id;
+    Serial.printf("[CAM] drone_id=%u\n", (unsigned)g_drone_id);
+
+    g_uart_rx_queue = xQueueCreate(16, sizeof(UartFrameMsg));
+    g_relay_ctrl_queue = xQueueCreate(8, sizeof(ControlMsg));
+    if (g_uart_rx_queue == nullptr || g_relay_ctrl_queue == nullptr) {
+        Serial.println("[CAM] queue allocation failed");
+        while (true) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
+
+    if (!uart.begin()) {
+        Serial.println("[CAM] UART init failed");
+    } else {
+        uart.setCallback(onUartFrame, nullptr);
+        uart.startRxTask(CAM_TASK_UART_PRIO, CAM_CORE_NET);
+    }
+
+    if (!edge_cv.begin()) {
+        Serial.println("[CAM] EdgeCV allocation failed");
+    }
+
+    if (!cam.begin()) {
+        Serial.println("[CAM] camera init failed");
+    }
+    {
+        const CamConfigPacket init_cfg = cam.activeConfig();
+        taskENTER_CRITICAL(&g_cfg_mux);
+        g_cam_cfg = init_cfg;
+        g_cam_cfg.target_fps = CAM_SERVER_DEFAULT_FPS;
+        g_cam_cfg.jpeg_quality = CAM_SERVER_DEFAULT_QUALITY;
+        g_cam_cfg.frame_size = CAM_FRAME_SIZE_VGA;
+        g_cam_cfg.drop_ratio = 0;
+        taskEXIT_CRITICAL(&g_cfg_mux);
+    }
+
+    wifiInit();
+    udpInit();
+    if (!swarm.begin((uint8_t)CAM_WIFI_CHANNEL, (uint8_t)g_drone_id)) {
+        Serial.println("[CAM] ESP-NOW init failed");
+    }
+    swarm.setRelayCallback(onRelayPacket, nullptr);
+
+    xTaskCreatePinnedToCore([](void *arg) { cameraTaskLoop(arg); }, "cam_capture",
+                            CAM_CAMERA_TASK_STACK, nullptr, CAM_TASK_CAMERA_PRIO,
+                            nullptr, CAM_CORE_CAMERA);
+    xTaskCreatePinnedToCore([](void *arg) { videoTxTaskLoop(arg); }, "cam_video_tx",
+                            CAM_VIDEO_TASK_STACK, nullptr, CAM_TASK_VIDEO_PRIO,
+                            nullptr, CAM_CORE_NET);
+    xTaskCreatePinnedToCore([](void *arg) { netTaskLoop(arg); }, "cam_net",
+                            CAM_NET_TASK_STACK, nullptr, CAM_TASK_NET_PRIO,
+                            nullptr, CAM_CORE_NET);
+
+    Serial.println("[CAM] tasks started");
+}
+
+void loop() {
+    vTaskDelay(pdMS_TO_TICKS(1000));
+}

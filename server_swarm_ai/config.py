@@ -1,0 +1,204 @@
+"""Server swarm configuration and shared protocol access.
+
+Importing this module inserts ``../shared`` into ``sys.path`` so that every
+other module can simply ``from protocol import ...``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import os
+import sys
+
+_SHARED_DIR = Path(__file__).resolve().parent.parent / "shared"
+if str(_SHARED_DIR) not in sys.path:
+    sys.path.insert(0, str(_SHARED_DIR))
+
+from protocol import (
+    CamConfigPacket,
+    MissionTargetPacket,
+    SWARM_DRONE_ID_BROADCAST,
+    SWARM_UDP_PORT_CTRL,
+    SWARM_UDP_PORT_TELEM,
+    SWARM_UDP_PORT_VIDEO,
+    SWARM_TOF_NONE,
+    SWARM_VERSION,
+    CAM_FRAME_SIZE_VGA,
+    CAM_FRAME_SIZE_QVGA,
+    TARGET_TYPE_HSV_COLOR,
+    TARGET_TYPE_ARUCO,
+    TARGET_CFG_FLAG_ENABLED,
+)
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+@dataclass
+class Config:
+    # ------------------------------------------------------------------ network
+    host: str = os.environ.get("SWARM_HOST", "0.0.0.0")
+    video_port: int = _env_int("SWARM_VIDEO_PORT", SWARM_UDP_PORT_VIDEO)       # 5600
+    telemetry_port: int = _env_int("SWARM_TELEM_PORT", SWARM_UDP_PORT_TELEM)  # 5601
+    control_port: int = _env_int("SWARM_CTRL_PORT", SWARM_UDP_PORT_CTRL)      # 5602
+    socket_rcvbuf: int = _env_int("SWARM_RCVBUF", 4 * 1024 * 1024)
+
+    # ------------------------------------------------------------ frame assembler
+    frame_timeout_s: float = _env_float("SWARM_FRAME_TIMEOUT", 0.25)
+    max_pending_frames: int = _env_int("SWARM_MAX_PENDING_FRAMES", 64)
+    max_frame_bytes: int = _env_int("SWARM_MAX_FRAME_BYTES", 512 * 1024)
+
+    # ------------------------------------------------------------------- vision
+    # "classic" (HSV/ArUco OpenCV) or "yolo" (ultralytics YOLOv8n/YOLO11n)
+    vision_mode: str = os.environ.get("SWARM_VISION_MODE", "classic").lower()
+    classic_mode: str = os.environ.get("SWARM_CLASSIC_MODE", "hsv").lower()
+
+    # YOLO settings
+    yolo_model: str = os.environ.get("SWARM_YOLO_MODEL", "yolov8n.pt")
+    yolo_device: str = os.environ.get("SWARM_YOLO_DEVICE", "auto")  # auto/cpu/cuda:0
+    yolo_conf: float = _env_float("SWARM_YOLO_CONF", 0.35)
+    yolo_imgsz: int = _env_int("SWARM_YOLO_IMGSZ", 640)
+    # Names or class ids; empty list means any class.
+    yolo_classes: tuple = ()
+
+    # Target parameters sent to drones in MissionTargetPacket and used by
+    # classic vision. HSV hue is OpenCV 0..179, S/V are 0..255.
+    target_type: int = TARGET_TYPE_HSV_COLOR
+    h_min: int = _env_int("SWARM_TARGET_H_MIN", 0)
+    h_max: int = _env_int("SWARM_TARGET_H_MAX", 15)
+    s_min: int = _env_int("SWARM_TARGET_S_MIN", 120)
+    s_max: int = _env_int("SWARM_TARGET_S_MAX", 255)
+    v_min: int = _env_int("SWARM_TARGET_V_MIN", 80)
+    v_max: int = _env_int("SWARM_TARGET_V_MAX", 255)
+    target_min_area_px: int = _env_int("SWARM_TARGET_MIN_AREA", 80)
+    target_max_area_px: int = _env_int("SWARM_TARGET_MAX_AREA", 30720)
+    target_width_mm: int = _env_int("SWARM_TARGET_WIDTH_MM", 100)
+    target_height_mm: int = _env_int("SWARM_TARGET_HEIGHT_MM", 100)
+    target_min_confidence: int = _env_int("SWARM_TARGET_MIN_CONF", 35)
+
+    # Approximate camera focal length in pixels for distance estimate.
+    camera_focal_px: float = _env_float("SWARM_CAMERA_FOCAL_PX", 500.0)
+
+    # ArUco settings for classic_mode="aruco"
+    aruco_dictionary: str = os.environ.get("SWARM_ARUCO_DICT", "DICT_4X4_50")
+    aruco_marker_id: int = _env_int("SWARM_ARUCO_MARKER_ID", -1)  # -1 = any
+
+    # ----------------------------------------------------------- coordinator
+    control_hz: float = _env_float("SWARM_CONTROL_HZ", 30.0)
+    arm_packet_cycles: int = _env_int("SWARM_ARM_CYCLES", 18)
+    arm_release_cycles: int = _env_int("SWARM_ARM_RELEASE_CYCLES", 12)
+    arm_throttle_limit: int = 0
+
+    hover_throttle: int = _env_int("SWARM_HOVER_THROTTLE", 500)
+    altitude_target_mm: int = _env_int("SWARM_ALTITUDE_TARGET_MM", 450)
+    altitude_layer_base_mm: int = _env_int("SWARM_ALT_LAYER_BASE_MM", 350)
+    altitude_layer_step_mm: int = _env_int("SWARM_ALT_LAYER_STEP_MM", 150)
+    altitude_min_mm: int = 100
+    altitude_max_mm: int = 1500
+    throttle_min: int = 0
+    throttle_max: int = 1000
+
+    # Cascaded PID: outer image error -> desired attitude/rate, inner attitude
+    # error -> rate command sent to FC in RATE mode.
+    control_angle_mode: bool = os.environ.get("SWARM_CONTROL_ANGLE_MODE", "0") == "1"
+    outer_roll_kp: float = _env_float("SWARM_OUTER_ROLL_KP", 22.0)
+    outer_roll_ki: float = 0.0
+    outer_roll_kd: float = 0.0
+    outer_pitch_kp: float = _env_float("SWARM_OUTER_PITCH_KP", 22.0)
+    outer_pitch_ki: float = 0.0
+    outer_pitch_kd: float = 0.0
+    outer_yaw_kp: float = _env_float("SWARM_OUTER_YAW_KP", 140.0)
+    outer_yaw_ki: float = 0.0
+    outer_yaw_kd: float = _env_float("SWARM_OUTER_YAW_KD", 15.0)
+    inner_roll_kp: float = _env_float("SWARM_INNER_ROLL_KP", 4.0)
+    inner_roll_ki: float = 0.15
+    inner_roll_kd: float = 0.0
+    inner_pitch_kp: float = _env_float("SWARM_INNER_PITCH_KP", 4.0)
+    inner_pitch_ki: float = 0.15
+    inner_pitch_kd: float = 0.0
+    max_roll_deg: float = _env_float("SWARM_MAX_ROLL_DEG", 20.0)
+    max_pitch_deg: float = _env_float("SWARM_MAX_PITCH_DEG", 20.0)
+    max_rate_dps: float = _env_float("SWARM_MAX_RATE_DPS", 180.0)
+    max_yaw_rate_dps: float = _env_float("SWARM_MAX_YAW_RATE_DPS", 120.0)
+
+    distance_target_mm: int = _env_int("SWARM_DISTANCE_TARGET_MM", 600)
+    distance_approach_kp: float = _env_float("SWARM_DISTANCE_KP", 8.0)
+    max_yaw_correction_dps: float = 30.0
+
+    # Altitude hold PID on the lower VL53L1X channel
+    alt_kp: float = _env_float("SWARM_ALT_KP", 0.25)
+    alt_ki: float = _env_float("SWARM_ALT_KI", 0.02)
+    alt_kd: float = _env_float("SWARM_ALT_KD", 0.0)
+
+    # ToF safety limits (mm)
+    tof_side_warn_mm: int = _env_int("SWARM_TOF_WARN_MM", 450)
+    tof_side_hard_mm: int = _env_int("SWARM_TOF_HARD_MM", 250)
+    tof_floor_min_mm: int = _env_int("SWARM_TOF_FLOOR_MIN_MM", 100)
+    tof_front_stop_mm: int = _env_int("SWARM_TOF_FRONT_STOP_MM", 300)
+    tof_rear_stop_mm: int = _env_int("SWARM_TOF_REAR_STOP_MM", 300)
+
+    # Dynamic CamConfig values
+    search_fps: int = _env_int("SWARM_SEARCH_FPS", 7)
+    search_quality: int = _env_int("SWARM_SEARCH_QUALITY", 18)
+    search_frame_size: int = CAM_FRAME_SIZE_VGA
+    track_fps: int = _env_int("SWARM_TRACK_FPS", 28)
+    track_quality: int = _env_int("SWARM_TRACK_QUALITY", 12)
+    track_frame_size: int = CAM_FRAME_SIZE_VGA
+
+    cam_config_period_s: float = _env_float("SWARM_CAM_CONFIG_PERIOD", 2.0)
+    mission_sync_period_s: float = _env_float("SWARM_MISSION_PERIOD", 2.0)
+    drone_offline_timeout_s: float = _env_float("SWARM_OFFLINE_TIMEOUT", 5.0)
+
+    # ------------------------------------------------------------------- HUD
+    hud_enabled: bool = os.environ.get("SWARM_HUD", "1") != "0"
+    hud_fps: float = _env_float("SWARM_HUD_FPS", 20.0)
+    hud_tile_width: int = _env_int("SWARM_HUD_TILE_W", 480)
+    hud_tile_height: int = _env_int("SWARM_HUD_TILE_H", 360)
+    hud_max_drones: int = _env_int("SWARM_HUD_MAX_DRONES", 5)
+
+    def build_mission_target(self, drone_id: int = SWARM_DRONE_ID_BROADCAST) -> MissionTargetPacket:
+        return MissionTargetPacket(
+            drone_id=drone_id,
+            target_type=self.target_type,
+            flags=TARGET_CFG_FLAG_ENABLED,
+            h_min=self.h_min,
+            h_max=self.h_max,
+            s_min=self.s_min,
+            s_max=self.s_max,
+            v_min=self.v_min,
+            v_max=self.v_max,
+            min_area_px=self.target_min_area_px,
+            max_area_px=self.target_max_area_px,
+            target_width_mm=self.target_width_mm,
+            target_height_mm=self.target_height_mm,
+            min_confidence=self.target_min_confidence,
+        )
+
+    def build_cam_config(self, drone_id: int, tracking: bool) -> CamConfigPacket:
+        if tracking:
+            return CamConfigPacket(
+                drone_id=drone_id,
+                target_fps=self.track_fps,
+                jpeg_quality=self.track_quality,
+                frame_size=self.track_frame_size,
+                drop_ratio=0,
+            )
+        return CamConfigPacket(
+            drone_id=drone_id,
+            target_fps=self.search_fps,
+            jpeg_quality=self.search_quality,
+            frame_size=self.search_frame_size,
+            drop_ratio=0,
+        )

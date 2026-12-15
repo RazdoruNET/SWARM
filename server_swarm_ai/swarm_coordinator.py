@@ -1,0 +1,717 @@
+"""Swarm registry, dynamic traffic shaping, guidance PID and operator control."""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+import logging
+import math
+import time
+from typing import Callable, Deque, Dict, List, Optional, Tuple
+
+try:
+    from . import config as _config_module
+except ImportError:
+    import config as _config_module
+
+from protocol import (
+    CamConfigPacket,
+    CamStatusPacket,
+    ControlPacket,
+    MissionTargetPacket,
+    TelemetryPacket,
+    SWARM_TOF_NONE,
+    SWARM_TOF_DOWN,
+    SWARM_TOF_FRONT,
+    SWARM_TOF_LEFT,
+    SWARM_TOF_RIGHT,
+    SWARM_TOF_REAR,
+    SWARM_STATE_AUTONOMOUS_SWARM,
+    SWARM_STATE_DISARMED,
+    SWARM_STATE_EMERGENCY_LAND,
+    SWARM_STATE_ERROR,
+    SWARM_STATE_FS_DESCEND,
+    SWARM_STATE_FS_DISARM,
+    CTRL_FLAG_ARM,
+    CTRL_FLAG_ANGLE_MODE,
+    CTRL_FLAG_ALT_HOLD,
+    CTRL_FLAG_ESTOP,
+)
+
+from vision_engine import TargetDetection
+
+log = logging.getLogger("coordinator")
+
+SendDatagram = Callable[[str, bytes], None]
+
+
+class Pid:
+    """Simple PID with output and integral clamping + derivative on measurement."""
+
+    def __init__(self, kp: float, ki: float, kd: float, limit: float,
+                 integral_limit: Optional[float] = None) -> None:
+        self.kp = kp
+        self.ki = ki
+        self.kd = kd
+        self.limit = abs(limit)
+        self.integral_limit = abs(integral_limit) if integral_limit is not None else self.limit
+        self.integral = 0.0
+        self.prev_measurement: Optional[float] = None
+
+    def reset(self) -> None:
+        self.integral = 0.0
+        self.prev_measurement = None
+
+    def update(self, setpoint: float, measurement: float, dt: float) -> float:
+        if dt <= 0.0:
+            return 0.0
+        error = setpoint - measurement
+        self.integral += error * dt
+        if self.integral > self.integral_limit:
+            self.integral = self.integral_limit
+        elif self.integral < -self.integral_limit:
+            self.integral = -self.integral_limit
+        derivative = 0.0
+        if self.prev_measurement is not None:
+            derivative = (measurement - self.prev_measurement) / dt
+        self.prev_measurement = measurement
+        output = self.kp * error + self.ki * self.integral - self.kd * derivative
+        if output > self.limit:
+            output = self.limit
+        elif output < -self.limit:
+            output = -self.limit
+        return output
+
+
+def _clamp(v: float, lo: float, hi: float) -> float:
+    if v < lo:
+        return lo
+    if v > hi:
+        return hi
+    return v
+
+
+@dataclass
+class DroneState:
+    drone_id: int
+    ip: str = ""
+    last_packet_time: float = 0.0
+    last_telemetry_time: float = 0.0
+    last_cam_status_time: float = 0.0
+    last_video_time: float = 0.0
+    telemetry: Optional[TelemetryPacket] = None
+    cam_status: Optional[CamStatusPacket] = None
+
+    state: int = SWARM_STATE_DISARMED
+    battery_mv: int = 0
+    roll_deg: float = 0.0
+    pitch_deg: float = 0.0
+    yaw_deg: float = 0.0
+    gyro_dps: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    dist_mm: Tuple[int, int, int, int, int] = (SWARM_TOF_NONE,) * 5
+    altitude_m: float = -1.0
+    link_age_ms: int = 0
+    video_fps: float = 0.0
+    _frame_times: Deque[float] = field(default_factory=deque)
+
+    detection: TargetDetection = field(default_factory=TargetDetection)
+    detection_time: float = 0.0
+    target_found: bool = False
+    role: str = "SEARCHING"
+
+    control_seq: int = 0
+    cam_config_seq: int = 0
+    mission_seq: int = 0
+
+    phase: str = "DISARMED"      # DISARMED/RELEASE/ARMING/ARMED/LANDING
+    phase_left: int = 0
+    estop_hold: bool = False
+    estop_pulse_left: int = 0
+    force_autonomous: bool = False
+    landing_start: float = 0.0
+    landing_throttle: float = 0.0
+    last_control_time: float = 0.0
+    last_cam_config_time: float = 0.0
+    last_cam_config_sig: int = -1
+    last_mission_time: float = 0.0
+
+    pids: Dict[str, Pid] = field(default_factory=dict)
+
+    def packets_age(self, now: float) -> float:
+        return now - self.last_packet_time if self.last_packet_time else 1e9
+
+    def status_label(self) -> str:
+        if self.estop_hold or self.estop_pulse_left > 0:
+            return "ESTOP"
+        if self.phase == "LANDING":
+            return "LAND"
+        if self.force_autonomous:
+            return "AUTONOMOUS"
+        if self.phase in ("RELEASE", "ARMING"):
+            return "ARMING"
+        if self.state == SWARM_STATE_AUTONOMOUS_SWARM:
+            return "AUTONOMOUS"
+        if self.state == SWARM_STATE_EMERGENCY_LAND or self.state == SWARM_STATE_FS_DESCEND:
+            return "LAND"
+        if self.state in (SWARM_STATE_FS_DISARM, SWARM_STATE_ERROR):
+            return "ERROR"
+        if self.phase == "ARMED":
+            return "SERVER_GUIDED"
+        return "DISARMED"
+
+
+class SwarmCoordinator:
+    def __init__(self, cfg: _config_module.Config,
+                 send_datagram: Optional[SendDatagram] = None) -> None:
+        self.cfg = cfg
+        self.send_datagram = send_datagram
+        self.drones: Dict[int, DroneState] = {}
+        self.selected_drone_id: Optional[int] = None
+        self.active_tracker_id: Optional[int] = None
+        self._last_tick = time.monotonic()
+        self.estop_all_latch = False
+
+    # -------------------------------------------------------------- registry
+    def _ensure_drone(self, drone_id: int, ip: str = "") -> DroneState:
+        d = self.drones.get(drone_id)
+        if d is None:
+            d = DroneState(drone_id=drone_id)
+            self.drones[drone_id] = d
+            log.info("New drone %d registered from %s", drone_id, ip or "?")
+        if ip and d.ip != ip:
+            d.ip = ip
+        return d
+
+    def on_telemetry(self, pkt: TelemetryPacket, ip: str, now: float) -> DroneState:
+        d = self._ensure_drone(pkt.drone_id, ip)
+        d.telemetry = pkt
+        d.last_packet_time = now
+        d.last_telemetry_time = now
+        d.state = pkt.state
+        d.battery_mv = pkt.battery_mv
+        d.roll_deg = pkt.roll_deg
+        d.pitch_deg = pkt.pitch_deg
+        d.yaw_deg = pkt.yaw_deg
+        d.gyro_dps = tuple(pkt.gyro_dps)  # type: ignore
+        d.dist_mm = tuple(pkt.dist_mm)  # type: ignore
+        d.altitude_m = pkt.altitude_m
+        d.link_age_ms = pkt.link_age_ms
+        return d
+
+    def on_cam_status(self, pkt: CamStatusPacket, ip: str, now: float) -> DroneState:
+        d = self._ensure_drone(pkt.drone_id, ip)
+        d.cam_status = pkt
+        d.last_packet_time = now
+        d.last_cam_status_time = now
+        return d
+
+    def register_video(self, drone_id: int, ip: str, now: float) -> DroneState:
+        d = self._ensure_drone(drone_id, ip)
+        d.last_packet_time = now
+        d.last_video_time = now
+        d._frame_times.append(now)
+        while d._frame_times and (now - d._frame_times[0]) > 2.0:
+            d._frame_times.popleft()
+        if len(d._frame_times) >= 2:
+            span = now - d._frame_times[0]
+            d.video_fps = (len(d._frame_times) - 1) / span if span > 0.0 else 0.0
+        return d
+
+    def update_detection(self, drone_id: int, det: TargetDetection, now: float) -> None:
+        d = self._ensure_drone(drone_id)
+        if det.found:
+            d.detection = det
+            d.detection_time = now
+            d.target_found = True
+            d.role = "TRACKING"
+        else:
+            if (now - d.detection_time) > 0.6:
+                d.detection = det
+                d.target_found = False
+                d.role = "SEARCHING"
+
+        # Choose the best recently-detecting drone as the primary tracker.
+        best_id = None
+        best_score = -1.0
+        for did, drone in self.drones.items():
+            if drone.target_found and (now - drone.detection_time) <= 0.75:
+                score = drone.detection.confidence
+                if did == self.selected_drone_id:
+                    score += 0.05
+                if score > best_score:
+                    best_score = score
+                    best_id = did
+        self.active_tracker_id = best_id
+
+    def expire_detections(self, now: float) -> None:
+        changed = False
+        for d in self.drones.values():
+            if d.target_found and (now - d.detection_time) > 0.75:
+                d.target_found = False
+                d.role = "SEARCHING"
+                d.detection = TargetDetection()
+                changed = True
+        if changed or self.active_tracker_id is not None:
+            best_id = None
+            best_score = -1.0
+            for did, drone in self.drones.items():
+                if drone.target_found and (now - drone.detection_time) <= 0.75:
+                    score = drone.detection.confidence
+                    if did == self.selected_drone_id:
+                        score += 0.05
+                    if score > best_score:
+                        best_score = score
+                        best_id = did
+            self.active_tracker_id = best_id
+
+    def mark_target_found_from_swarm(self, drone_id: int, target_dist_mm: int,
+                                     confidence: int, now: float) -> None:
+        d = self._ensure_drone(drone_id)
+        d.last_packet_time = now
+        if target_dist_mm != SWARM_TOF_NONE and confidence > 0:
+            d.target_found = True
+            d.detection_time = now
+            d.role = "TRACKING"
+            d.detection.found = True
+            d.detection.confidence = confidence / 100.0
+            d.detection.distance_mm = target_dist_mm
+
+    def active_drones(self, now: Optional[float] = None) -> List[DroneState]:
+        if now is None:
+            now = time.monotonic()
+        timeout = self.cfg.drone_offline_timeout_s
+        return [
+            d for d in self.drones.values()
+            if d.last_packet_time and (now - d.last_packet_time) <= timeout
+        ]
+
+    def drone_ids(self) -> List[int]:
+        return sorted(self.drones.keys())
+
+    def get_drone(self, drone_id: int) -> Optional[DroneState]:
+        return self.drones.get(drone_id)
+
+    def set_selected_drone(self, drone_id: Optional[int]) -> None:
+        if drone_id is not None and drone_id not in self.drones:
+            return
+        self.selected_drone_id = drone_id
+
+    def select_by_index(self, index: int) -> Optional[int]:
+        ids = self.drone_ids()
+        if 0 <= index < len(ids):
+            self.selected_drone_id = ids[index]
+            return ids[index]
+        return None
+
+    def cycle_selected(self) -> Optional[int]:
+        ids = self.drone_ids()
+        if not ids:
+            self.selected_drone_id = None
+            return None
+        if self.selected_drone_id not in ids:
+            self.selected_drone_id = ids[0]
+        else:
+            idx = (ids.index(self.selected_drone_id) + 1) % len(ids)
+            self.selected_drone_id = ids[idx]
+        return self.selected_drone_id
+
+    # ----------------------------------------------------- operator commands
+    def _ids_for_scope(self, ids: Optional[List[int]]) -> List[int]:
+        if ids is not None:
+            return [i for i in ids if i in self.drones]
+        if self.selected_drone_id is not None:
+            return [self.selected_drone_id]
+        return list(self.drones.keys())
+
+    def arm(self, ids: Optional[List[int]] = None) -> None:
+        for did in self._ids_for_scope(ids):
+            d = self.drones[did]
+            d.force_autonomous = False
+            d.estop_hold = False
+            d.estop_pulse_left = 0
+            if d.phase != "ARMED":
+                if d.phase in ("DISARMED", "LANDING"):
+                    d.phase = "RELEASE"
+                    d.phase_left = max(1, self.cfg.arm_release_cycles)
+                else:
+                    d.phase = "ARMING"
+                    d.phase_left = max(1, self.cfg.arm_packet_cycles)
+                self._reset_pids(d)
+            log.info("ARM requested for drone %d", did)
+
+    def arm_all(self) -> None:
+        self.arm(ids=list(self.drones.keys()))
+
+    def arm_selected_or_all(self) -> None:
+        if self.selected_drone_id is not None:
+            self.arm([self.selected_drone_id])
+        else:
+            self.arm_all()
+
+    def disarm(self, ids: Optional[List[int]] = None) -> None:
+        for did in self._ids_for_scope(ids):
+            d = self.drones[did]
+            d.phase = "DISARMED"
+            d.force_autonomous = False
+            d.estop_hold = False
+            d.estop_pulse_left = 2
+            d.phase_left = 0
+            d.landing_throttle = 0.0
+            self._reset_pids(d)
+            log.info("DISARM requested for drone %d", did)
+
+    def disarm_all(self) -> None:
+        self.disarm(ids=list(self.drones.keys()))
+
+    def toggle_selected_arm(self) -> None:
+        did = self.selected_drone_id
+        if did is None:
+            if any(d.phase == "ARMED" for d in self.drones.values()):
+                self.disarm_all()
+            else:
+                self.arm_all()
+            return
+        d = self.drones.get(did)
+        if d is None:
+            return
+        if d.phase in ("ARMED", "ARMING", "RELEASE", "LANDING"):
+            self.disarm([did])
+        else:
+            self.arm([did])
+
+    def estop_all(self) -> None:
+        self.estop_all_latch = True
+        for did, d in self.drones.items():
+            d.phase = "DISARMED"
+            d.force_autonomous = False
+            d.landing_throttle = 0.0
+            d.estop_hold = True
+            self._reset_pids(d)
+            log.warning("ESTOP for drone %d", did)
+
+    def land(self, ids: Optional[List[int]] = None) -> None:
+        now = time.monotonic()
+        for did in self._ids_for_scope(ids):
+            d = self.drones[did]
+            if d.phase == "ARMED":
+                d.phase = "LANDING"
+                d.landing_start = now
+                d.landing_throttle = float(d.landing_throttle or self.cfg.hover_throttle)
+                self._reset_pids(d)
+                log.info("LAND requested for drone %d", did)
+            elif d.phase in ("DISARMED", "RELEASE"):
+                self.disarm([did])
+
+    def land_all(self) -> None:
+        self.land(ids=list(self.drones.keys()))
+
+    def force_autonomous(self, ids: Optional[List[int]] = None) -> None:
+        for did in self._ids_for_scope(ids):
+            d = self.drones[did]
+            d.force_autonomous = True
+            d.estop_hold = False
+            log.info("FORCE AUTONOMOUS for drone %d", did)
+
+    def force_autonomous_all(self) -> None:
+        self.force_autonomous(ids=list(self.drones.keys()))
+
+    # ------------------------------------------------------------ PID helpers
+    def _reset_pids(self, d: DroneState) -> None:
+        for pid in d.pids.values():
+            pid.reset()
+
+    def _pid(self, d: DroneState, name: str, kp: float, ki: float, kd: float,
+             limit: float) -> Pid:
+        pid = d.pids.get(name)
+        if pid is None:
+            pid = Pid(kp, ki, kd, limit)
+            d.pids[name] = pid
+        return pid
+
+    # ------------------------------------------------------------- control TX
+    def _send(self, d: DroneState, packet) -> bool:
+        if self.send_datagram is None or not d.ip:
+            return False
+        try:
+            self.send_datagram(d.ip, packet.pack())
+            return True
+        except Exception as exc:
+            log.debug("send to %s failed: %s", d.ip, exc)
+            return False
+
+    def _send_control(self, d: DroneState, now: float, flags: int,
+                      roll: float, pitch: float, yaw_rate: float,
+                      throttle: float) -> None:
+        pkt = ControlPacket(
+            drone_id=d.drone_id,
+            flags=flags & 0xFF,
+            seq=d.control_seq,
+            timestamp_ms=int(now * 1000.0) & 0xFFFFFFFF,
+            roll=int(_clamp(round(roll), -32768, 32767)),
+            pitch=int(_clamp(round(pitch), -32768, 32767)),
+            yaw_rate=int(_clamp(round(yaw_rate), -32768, 32767)),
+            throttle=int(_clamp(round(throttle), 0, 1000)),
+        )
+        d.control_seq = (d.control_seq + 1) & 0xFFFF
+        d.last_control_time = now
+        self._send(d, pkt)
+
+    def _altitude_target_mm(self, d: DroneState) -> float:
+        if d.drone_id == self.active_tracker_id and d.target_found:
+            return float(self.cfg.altitude_target_mm)
+        layer = self.cfg.altitude_layer_base_mm + \
+                (d.drone_id % 3) * self.cfg.altitude_layer_step_mm
+        return float(layer)
+
+    def _compute_altitude_throttle(self, d: DroneState, dt: float,
+                                   target_alt_mm: float) -> float:
+        down = d.dist_mm[SWARM_TOF_DOWN] if len(d.dist_mm) > SWARM_TOF_DOWN else SWARM_TOF_NONE
+        if down == SWARM_TOF_NONE or down <= 0:
+            return float(self.cfg.hover_throttle)
+        measured = float(down)
+        pid = self._pid(d, "alt", self.cfg.alt_kp, self.cfg.alt_ki,
+                        self.cfg.alt_kd, 300.0)
+        correction = pid.update(target_alt_mm, measured, dt)
+        throttle = self.cfg.hover_throttle + correction
+        if down < self.cfg.tof_floor_min_mm:
+            throttle = max(throttle, self.cfg.hover_throttle + 150.0)
+        return _clamp(throttle, max(0.0, float(self.cfg.throttle_min)),
+                      float(self.cfg.throttle_max))
+
+    def _apply_tof_safety(self, d: DroneState, roll_deg: float, pitch_deg: float,
+                          throttle: float) -> Tuple[float, float, float]:
+        """Keep the target command away from measured walls/floor."""
+        if len(d.dist_mm) < 5:
+            return roll_deg, pitch_deg, throttle
+        down, front, left, right, rear = d.dist_mm[:5]
+        warn = self.cfg.tof_side_warn_mm
+        hard = self.cfg.tof_side_hard_mm
+
+        if front != SWARM_TOF_NONE:
+            if front < self.cfg.tof_front_stop_mm:
+                pitch_deg = max(pitch_deg, 0.0)
+            elif front < warn:
+                pitch_deg = max(pitch_deg, 0.0)
+            if front < hard:
+                pitch_deg = max(pitch_deg, 8.0)
+        if rear != SWARM_TOF_NONE:
+            if rear < self.cfg.tof_rear_stop_mm:
+                pitch_deg = min(pitch_deg, 0.0)
+            if rear < hard:
+                pitch_deg = min(pitch_deg, -6.0)
+        if left != SWARM_TOF_NONE:
+            if left < warn:
+                roll_deg = max(roll_deg, 4.0)
+            if left < hard:
+                roll_deg = max(roll_deg, 10.0)
+        if right != SWARM_TOF_NONE:
+            if right < warn:
+                roll_deg = min(roll_deg, -4.0)
+            if right < hard:
+                roll_deg = min(roll_deg, -10.0)
+        if down != SWARM_TOF_NONE and down < self.cfg.tof_floor_min_mm:
+            throttle = max(throttle, float(self.cfg.hover_throttle) + 100.0)
+        return (_clamp(roll_deg, -self.cfg.max_roll_deg, self.cfg.max_roll_deg),
+                _clamp(pitch_deg, -self.cfg.max_pitch_deg, self.cfg.max_pitch_deg),
+                _clamp(throttle, float(self.cfg.throttle_min),
+                       float(self.cfg.throttle_max)))
+
+    def _compute_guidance(self, d: DroneState, now: float, dt: float) -> Tuple[float, float, float, float]:
+        """Return (roll_field, pitch_field, yaw_rate_field, throttle).
+
+        The fields depend on ``control_angle_mode``: centidegrees/rate or
+        0.1 deg/s rate values. The outer loop maps image error to desired
+        attitude; the inner loop maps attitude error to body rates.
+        """
+        tracking = (d.drone_id == self.active_tracker_id and d.target_found and
+                    (now - d.detection_time) <= 0.75)
+        err_x = 0.0
+        err_y = 0.0
+        det_distance = 0
+        if tracking:
+            det = d.detection
+            err_x = det.err_x
+            err_y = det.err_y
+            det_distance = det.distance_mm
+
+        outer_roll = self._pid(d, "outer_roll", self.cfg.outer_roll_kp,
+                               self.cfg.outer_roll_ki, self.cfg.outer_roll_kd,
+                               self.cfg.max_roll_deg)
+        outer_pitch = self._pid(d, "outer_pitch", self.cfg.outer_pitch_kp,
+                                self.cfg.outer_pitch_ki, self.cfg.outer_pitch_kd,
+                                self.cfg.max_pitch_deg)
+        outer_yaw = self._pid(d, "outer_yaw", self.cfg.outer_yaw_kp,
+                              self.cfg.outer_yaw_ki, self.cfg.outer_yaw_kd,
+                              self.cfg.max_yaw_rate_dps)
+
+        # Target right (err_x > 0) -> roll right (+), and yaw right (+).
+        desired_roll_deg = outer_roll.update(0.0, -err_x, dt) if tracking else 0.0
+        # Target below (err_y > 0) -> nose down (negative pitch).
+        desired_pitch_deg = outer_pitch.update(0.0, err_y, dt) if tracking else 0.0
+        yaw_rate_dps = outer_yaw.update(0.0, -err_x, dt) if tracking else 0.0
+
+        if tracking and det_distance > 0:
+            dist_err_m = (float(det_distance) - float(self.cfg.distance_target_mm)) / 1000.0
+            approach = -self.cfg.distance_approach_kp * dist_err_m
+            desired_pitch_deg = _clamp(desired_pitch_deg + approach,
+                                       -self.cfg.max_pitch_deg,
+                                       self.cfg.max_pitch_deg)
+
+        # Non-tracking drones hold their own altitude layer and stay safe.
+        target_alt = self._altitude_target_mm(d)
+        throttle = self._compute_altitude_throttle(d, dt, target_alt)
+        desired_roll_deg, desired_pitch_deg, throttle = self._apply_tof_safety(
+            d, desired_roll_deg, desired_pitch_deg, throttle)
+
+        if not tracking and d.drone_id != self.active_tracker_id:
+            # Gentle search/sector rotation only when not tracking; never while
+            # a target is actively tracked by another drone.
+            if self.active_tracker_id is not None:
+                yaw_rate_dps = 0.0
+
+        yaw_rate_dps = _clamp(yaw_rate_dps, -self.cfg.max_yaw_rate_dps,
+                              self.cfg.max_yaw_rate_dps)
+
+        if self.cfg.control_angle_mode:
+            roll_field = desired_roll_deg * 100.0
+            pitch_field = desired_pitch_deg * 100.0
+            yaw_field = yaw_rate_dps * 10.0
+        else:
+            inner_roll = self._pid(d, "inner_roll", self.cfg.inner_roll_kp,
+                                   self.cfg.inner_roll_ki, self.cfg.inner_roll_kd,
+                                   self.cfg.max_rate_dps)
+            inner_pitch = self._pid(d, "inner_pitch", self.cfg.inner_pitch_kp,
+                                    self.cfg.inner_pitch_ki, self.cfg.inner_pitch_kd,
+                                    self.cfg.max_rate_dps)
+            roll_rate_dps = inner_roll.update(desired_roll_deg, d.roll_deg, dt)
+            pitch_rate_dps = inner_pitch.update(desired_pitch_deg, d.pitch_deg, dt)
+            roll_field = _clamp(roll_rate_dps, -self.cfg.max_rate_dps,
+                                self.cfg.max_rate_dps) * 10.0
+            pitch_field = _clamp(pitch_rate_dps, -self.cfg.max_rate_dps,
+                                 self.cfg.max_rate_dps) * 10.0
+            yaw_field = yaw_rate_dps * 10.0
+        return roll_field, pitch_field, yaw_field, throttle
+
+    def _send_cam_config(self, d: DroneState, now: float) -> None:
+        tracking = (d.drone_id == self.active_tracker_id and d.target_found and
+                    not d.force_autonomous)
+        cfg = self.cfg.build_cam_config(d.drone_id, tracking)
+        cfg.seq = d.cam_config_seq
+        cfg.timestamp_ms = int(now * 1000.0) & 0xFFFFFFFF
+        d.cam_config_seq = (d.cam_config_seq + 1) & 0xFFFF
+        d.last_cam_config_time = now
+        d.last_cam_config_sig = int(tracking)
+        self._send(d, cfg)
+
+    def _send_mission_target(self, d: DroneState, now: float) -> None:
+        pkt = self.cfg.build_mission_target(d.drone_id)
+        pkt.seq = d.mission_seq
+        pkt.timestamp_ms = int(now * 1000.0) & 0xFFFFFFFF
+        d.mission_seq = (d.mission_seq + 1) & 0xFFFF
+        d.last_mission_time = now
+        self._send(d, pkt)
+
+    def tick(self, now: Optional[float] = None) -> None:
+        if now is None:
+            now = time.monotonic()
+        dt = now - self._last_tick
+        if dt <= 0.0:
+            dt = 1.0 / max(1.0, self.cfg.control_hz)
+        if dt > 0.2:
+            dt = 0.2
+        self._last_tick = now
+
+        for d in list(self.drones.values()):
+            if not d.ip:
+                continue
+            if d.packets_age(now) > self.cfg.drone_offline_timeout_s:
+                continue
+
+            # Sync the autonomous mission target and camera traffic policy.
+            if (d.last_mission_time == 0.0 or
+                    (now - d.last_mission_time) >= self.cfg.mission_sync_period_s):
+                self._send_mission_target(d, now)
+            tracking_sig = int(d.drone_id == self.active_tracker_id and d.target_found
+                               and not d.force_autonomous)
+            if (d.last_cam_config_time == 0.0 or
+                    (now - d.last_cam_config_time) >= self.cfg.cam_config_period_s or
+                    d.last_cam_config_sig != tracking_sig):
+                self._send_cam_config(d, now)
+
+            if d.force_autonomous:
+                # Stopping ControlPacket lets FC fall into AUTONOMOUS_SWARM
+                # after its 200 ms server-link timeout.
+                continue
+
+            if d.estop_hold:
+                self._send_control(d, now, CTRL_FLAG_ESTOP, 0, 0, 0, 0)
+                continue
+
+            if d.phase in ("DISARMED", "RELEASE"):
+                flags = 0
+                if d.estop_pulse_left > 0:
+                    flags |= CTRL_FLAG_ESTOP
+                    d.estop_pulse_left -= 1
+                self._send_control(d, now, flags, 0, 0, 0, 0)
+                if d.phase == "RELEASE":
+                    d.phase_left -= 1
+                    if d.phase_left <= 0:
+                        d.phase = "ARMING"
+                        d.phase_left = max(1, self.cfg.arm_packet_cycles)
+                continue
+
+            if d.phase == "ARMING":
+                # FC requires >=10 ARM packets with throttle < 50.
+                self._send_control(d, now, CTRL_FLAG_ARM, 0, 0, 0,
+                                   float(self.cfg.arm_throttle_limit))
+                d.phase_left -= 1
+                if d.phase_left <= 0:
+                    d.phase = "ARMED"
+                    self._reset_pids(d)
+                    log.info("Drone %d ARMED", d.drone_id)
+                continue
+
+            if d.phase == "LANDING":
+                down = d.dist_mm[SWARM_TOF_DOWN] if len(d.dist_mm) > 0 else SWARM_TOF_NONE
+                if d.landing_throttle <= 0.0:
+                    d.landing_throttle = float(self.cfg.hover_throttle)
+                d.landing_throttle -= 180.0 * dt
+                if (down != SWARM_TOF_NONE and 0 < down < 80) or \
+                        (now - d.landing_start) > 3.5:
+                    d.phase = "DISARMED"
+                    d.estop_pulse_left = 2
+                    d.landing_throttle = 0.0
+                    self._send_control(d, now, CTRL_FLAG_ESTOP, 0, 0, 0, 0)
+                    log.info("Drone %d LANDED / DISARMED", d.drone_id)
+                    continue
+                throttle = max(0.0, d.landing_throttle)
+                flags = CTRL_FLAG_ARM | CTRL_FLAG_ALT_HOLD
+                self._send_control(d, now, flags, 0, 0, 0, throttle)
+                continue
+
+            if d.phase == "ARMED":
+                roll_f, pitch_f, yaw_f, throttle = self._compute_guidance(d, now, dt)
+                flags = CTRL_FLAG_ARM | CTRL_FLAG_ALT_HOLD
+                if self.cfg.control_angle_mode:
+                    flags |= CTRL_FLAG_ANGLE_MODE
+                self._send_control(d, now, flags, roll_f, pitch_f, yaw_f, throttle)
+
+    def status_summary(self, now: Optional[float] = None) -> Dict[int, Dict[str, object]]:
+        if now is None:
+            now = time.monotonic()
+        out: Dict[int, Dict[str, object]] = {}
+        for did, d in self.drones.items():
+            out[did] = {
+                "ip": d.ip,
+                "status": d.status_label(),
+                "phase": d.phase,
+                "battery_mv": d.battery_mv,
+                "fps": round(d.video_fps, 1),
+                "link_age_ms": int(max(0.0, (now - d.last_packet_time) * 1000.0))
+                if d.last_packet_time else 999999,
+                "tracking": did == self.active_tracker_id,
+                "selected": did == self.selected_drone_id,
+                "tof_mm": tuple(d.dist_mm),
+                "target_found": d.target_found,
+            }
+        return out

@@ -1,0 +1,318 @@
+"""SWARM server entry point: UDP engine, frame assembler, vision, coordinator, HUD."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import logging
+import signal
+import time
+from typing import Dict, Optional, Tuple
+
+try:
+    from . import config as _config_module
+except ImportError:
+    import config as _config_module
+
+from protocol import (
+    MISSION_FLAG_TARGET_FOUND,
+    SwarmBeaconPacket,
+    SwarmMissionPacket,
+)
+
+try:
+    from .frame_assembler import AssembledFrame, FrameAssembler
+    from .hud_dashboard import HudDashboard
+    from .net_udp import NetworkEngine
+    from .swarm_coordinator import SwarmCoordinator
+    from .vision_engine import VisionEngine
+except ImportError:
+    from frame_assembler import AssembledFrame, FrameAssembler
+    from hud_dashboard import HudDashboard
+    from net_udp import NetworkEngine
+    from swarm_coordinator import SwarmCoordinator
+    from vision_engine import VisionEngine
+
+log = logging.getLogger("server")
+
+
+class FrameProcessor:
+    """Offloads vision inference to a thread and keeps only latest frame/drone."""
+
+    def __init__(self, cfg: _config_module.Config, vision: VisionEngine,
+                 coordinator: SwarmCoordinator) -> None:
+        self.cfg = cfg
+        self.vision = vision
+        self.coordinator = coordinator
+        self.pending: Dict[int, AssembledFrame] = {}
+        self.frames: Dict[int, object] = {}
+        self._wake = asyncio.Event()
+        self._stop = False
+        max_workers = 1 if cfg.vision_mode == "yolo" else 2
+        self._executor = ThreadPoolExecutor(max_workers=max_workers,
+                                            thread_name_prefix="vision")
+        self.dropped_frames = 0
+
+    def submit(self, frame: AssembledFrame) -> None:
+        if frame.image is None and not frame.jpeg:
+            return
+        if frame.drone_id in self.pending:
+            self.dropped_frames += 1
+        self.pending[frame.drone_id] = frame
+        self._wake.set()
+
+    def _decode_and_detect(self, frame: AssembledFrame):
+        image = frame.image
+        if image is None:
+            image = FrameAssembler.decode_jpeg(frame.jpeg)
+        if image is None:
+            return None, None
+        return image, self.vision.detect(image)
+
+    def stop(self) -> None:
+        self._stop = True
+        self._wake.set()
+
+    async def run(self) -> None:
+        loop = asyncio.get_running_loop()
+        while not self._stop:
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=0.5)
+            except asyncio.TimeoutError:
+                continue
+            self._wake.clear()
+            while self.pending and not self._stop:
+                drone_id = next(iter(self.pending))
+                frame = self.pending.pop(drone_id)
+                try:
+                    image, det = await loop.run_in_executor(
+                        self._executor, self._decode_and_detect, frame)
+                except Exception:
+                    log.exception("Vision inference failed for drone %s", drone_id)
+                    continue
+                if image is None or det is None:
+                    continue
+                self.coordinator.update_detection(drone_id, det, time.monotonic())
+                self.frames[drone_id] = image
+                # Bound HUD cache.
+                if len(self.frames) > 16:
+                    oldest = next(iter(self.frames))
+                    self.frames.pop(oldest, None)
+
+    def close(self) -> None:
+        self.stop()
+        try:
+            self._executor.shutdown(wait=False)
+        except Exception:
+            pass
+
+
+class SwarmServerApp:
+    def __init__(self, cfg: _config_module.Config) -> None:
+        self.cfg = cfg
+        self.assembler = FrameAssembler(
+            timeout_s=cfg.frame_timeout_s,
+            max_pending_frames=cfg.max_pending_frames,
+            max_frame_bytes=cfg.max_frame_bytes,
+        )
+        self.vision = VisionEngine(cfg)
+        self.coordinator = SwarmCoordinator(cfg)
+        self.hud = HudDashboard(cfg, self.coordinator, self.vision)
+        self.network = NetworkEngine(
+            cfg,
+            on_video=self._on_video,
+            on_telemetry=self._on_telemetry,
+            on_cam_status=self._on_cam_status,
+            on_relay=self._on_relay,
+            on_swarm_packet=self._on_swarm_packet,
+        )
+        self.coordinator.send_datagram = lambda ip, data: self.network.send_to(
+            ip, data, cfg.control_port)
+
+        self.frame_processor: Optional[FrameProcessor] = None
+        self.stop_event: Optional[asyncio.Event] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+    # ------------------------------------------------------------- callbacks
+    def _on_video(self, data: bytes, addr: Tuple[str, int]) -> None:
+        # Decode JPEG on the vision worker thread, not in the UDP callback.
+        frame = self.assembler.feed(data, addr, decode=False)
+        if frame is None:
+            return
+        self.coordinator.register_video(frame.drone_id, addr[0], time.monotonic())
+        if self.frame_processor is not None:
+            self.frame_processor.submit(frame)
+
+    def _on_telemetry(self, pkt, addr: Tuple[str, int], relayed: bool) -> None:
+        self.coordinator.on_telemetry(pkt, addr[0], time.monotonic())
+
+    def _on_cam_status(self, pkt, addr: Tuple[str, int], relayed: bool) -> None:
+        self.coordinator.on_cam_status(pkt, addr[0], time.monotonic())
+
+    def _on_relay(self, info: dict, addr: Tuple[str, int]) -> None:
+        # Reassembled telemetry/cam-status relay payloads are already routed by
+        # NetworkEngine; keep this hook for diagnostics / future control relays.
+        log.debug("Relay packet from %s kind=%s origin=%s ttl=%s",
+                  addr[0], info.get("kind"), info.get("origin_id"), info.get("ttl"))
+
+    def _on_swarm_packet(self, kind: str, data: bytes, addr: Tuple[str, int]) -> None:
+        now = time.monotonic()
+        try:
+            if kind == "mission" and len(data) == 32:
+                pkt = SwarmMissionPacket.unpack(data)
+                if not pkt.valid():
+                    return
+                if pkt.mode_flags & MISSION_FLAG_TARGET_FOUND:
+                    self.coordinator.mark_target_found_from_swarm(
+                        pkt.drone_id, pkt.target_dist_mm, pkt.confidence, now)
+            elif kind == "beacon" and len(data) == 32:
+                pkt = SwarmBeaconPacket.unpack(data)
+                if pkt.valid():
+                    # Beacon has no IP; only refresh a known drone entry.
+                    d = self.coordinator.get_drone(pkt.drone_id)
+                    if d is not None:
+                        d.last_packet_time = now
+        except ValueError:
+            return
+
+    # ---------------------------------------------------------------- loops
+    async def _control_loop(self) -> None:
+        period = 1.0 / max(1.0, self.cfg.control_hz)
+        next_t = time.monotonic()
+        while self.stop_event is not None and not self.stop_event.is_set():
+            now = time.monotonic()
+            try:
+                self.coordinator.tick(now)
+            except Exception:
+                log.exception("coordinator tick failed")
+            next_t += period
+            sleep_s = next_t - time.monotonic()
+            if sleep_s < 0.0:
+                next_t = time.monotonic()
+                sleep_s = 0.0
+            await self._sleep_or_stop(sleep_s)
+
+    async def _monitor_loop(self) -> None:
+        next_log = time.monotonic()
+        while self.stop_event is not None and not self.stop_event.is_set():
+            now = time.monotonic()
+            self.assembler.expire(now)
+            self.coordinator.expire_detections(now)
+            if now >= next_log:
+                next_log = now + 5.0
+                st = self.assembler.stats()
+                log.info(
+                    "drones=%d active=%s frames=%d drop_to=%d drop_ovl=%d chunks_bad=%d "
+                    "pending=%d fps=%.1f",
+                    len(self.coordinator.drones),
+                    self.coordinator.active_tracker_id,
+                    st["frames_completed"],
+                    st["frames_dropped_timeout"],
+                    st["frames_dropped_overlap"],
+                    st["chunks_bad"],
+                    st["pending"],
+                    self.coordinator.drones[self.coordinator.active_tracker_id].video_fps
+                    if self.coordinator.active_tracker_id in self.coordinator.drones else 0.0,
+                )
+            await self._sleep_or_stop(0.1)
+
+    async def _hud_loop(self) -> None:
+        period = 1.0 / max(1.0, self.cfg.hud_fps)
+        while self.stop_event is not None and not self.stop_event.is_set():
+            now = time.monotonic()
+            frames = self.frame_processor.frames if self.frame_processor else {}
+            try:
+                self.hud.render(frames, now)
+                self.hud.poll_keys()
+                if self.hud.quit_requested:
+                    self.stop_event.set()
+            except Exception:
+                log.exception("HUD update failed")
+            await self._sleep_or_stop(period)
+
+    async def _sleep_or_stop(self, seconds: float) -> None:
+        if self.stop_event is None:
+            return
+        if seconds <= 0.0:
+            await asyncio.sleep(0)
+            return
+        try:
+            await asyncio.wait_for(self.stop_event.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            pass
+
+    # ----------------------------------------------------------------- run
+    async def run(self) -> None:
+        loop = asyncio.get_running_loop()
+        self._loop = loop
+        self.stop_event = asyncio.Event()
+        self.frame_processor = FrameProcessor(self.cfg, self.vision, self.coordinator)
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, self.stop_event.set)
+            except (NotImplementedError, RuntimeError):
+                pass
+
+        await self.network.start()
+        log.info("SWARM server started: vision=%s classic=%s hud=%s",
+                 self.vision.mode, self.cfg.classic_mode,
+                 "on" if (self.cfg.hud_enabled and not self.hud.headless) else "off")
+
+        tasks = [
+            asyncio.create_task(self.frame_processor.run(), name="vision"),
+            asyncio.create_task(self._control_loop(), name="control"),
+            asyncio.create_task(self._monitor_loop(), name="monitor"),
+            asyncio.create_task(self._hud_loop(), name="hud"),
+        ]
+        try:
+            await asyncio.gather(*tasks)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if self.frame_processor is not None:
+                self.frame_processor.close()
+            self.network.stop()
+            self.hud.close()
+            log.info("SWARM server stopped")
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="SWARM autonomous micro-UAV server")
+    parser.add_argument("--mode", choices=["classic", "yolo"], default=None,
+                        help="override config.vision_mode")
+    parser.add_argument("--classic-mode", choices=["hsv", "aruco"], default=None,
+                        help="override config.classic_mode")
+    parser.add_argument("--no-hud", action="store_true", help="disable OpenCV HUD")
+    parser.add_argument("--log-level", default="INFO", help="logging level")
+    return parser.parse_args(argv)
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    logging.basicConfig(
+        level=getattr(logging, str(args.log_level).upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    cfg = _config_module.Config()
+    if args.mode:
+        cfg.vision_mode = args.mode
+    if args.classic_mode:
+        cfg.classic_mode = args.classic_mode
+    if args.no_hud:
+        cfg.hud_enabled = False
+
+    app = SwarmServerApp(cfg)
+    try:
+        asyncio.run(app.run())
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

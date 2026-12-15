@@ -1,0 +1,471 @@
+#ifndef SWARM_PROTOCOL_H
+#define SWARM_PROTOCOL_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* -------------------------------------------------------------------------- */
+/*  Common constants (must match shared/protocol.py and README.md)            */
+/* -------------------------------------------------------------------------- */
+
+#define SWARM_VERSION                 1u
+
+#define SWARM_MAGIC_CTRL              0x53574301UL  /* "SWC\1" */
+#define SWARM_MAGIC_TELEM             0x53575401UL  /* "SWT\1" */
+#define SWARM_MAGIC_VIDEO             0x53575601UL  /* "SWV\1" */
+#define SWARM_MAGIC_CAM_CFG           0x53574343UL  /* "SWCC"  */
+#define SWARM_MAGIC_CAM_STATUS        0x53574353UL  /* "SWCS"  */
+#define SWARM_MAGIC_BEACON            0x5357424EUL  /* "SWBN"  */
+#define SWARM_MAGIC_RELAY             0x5357524CUL  /* "SWRL"  */
+#define SWARM_MAGIC_MISSION_TARGET    0x53574D54UL  /* "SWMT"  */
+#define SWARM_MAGIC_SWARM_MISSION     0x53574D53UL  /* "SWMS"  */
+
+#define SWARM_UDP_PORT_VIDEO          5600u
+#define SWARM_UDP_PORT_TELEM          5601u
+#define SWARM_UDP_PORT_CTRL           5602u
+
+#define SWARM_VIDEO_CHUNK_MAX         1400u
+#define SWARM_TOF_COUNT               5u
+#define SWARM_TOF_NONE                0xFFFFu
+#define SWARM_TARGET_NONE             0xFFFFu
+#define SWARM_DRONE_ID_BROADCAST      0xFFu
+
+/* ToF channel order: 0 down, 1 front, 2 left, 3 right, 4 rear */
+#define SWARM_TOF_DOWN                0u
+#define SWARM_TOF_FRONT               1u
+#define SWARM_TOF_LEFT                2u
+#define SWARM_TOF_RIGHT               3u
+#define SWARM_TOF_REAR                4u
+
+/* Flight / telemetry states */
+#define SWARM_STATE_DISARMED          0u
+#define SWARM_STATE_ARMED             1u
+#define SWARM_STATE_FS_DESCEND        2u
+#define SWARM_STATE_FS_DISARM         3u
+#define SWARM_STATE_ERROR             4u
+#define SWARM_STATE_CALIBRATING       5u
+#define SWARM_STATE_AUTONOMOUS_SWARM  6u
+#define SWARM_STATE_EMERGENCY_LAND    7u
+/* Server guided flight is the armed state under server ControlPacket control */
+#define SWARM_STATE_SERVER_GUIDED     SWARM_STATE_ARMED
+
+/* ControlPacket flags */
+#define CTRL_FLAG_ARM                 0x01u
+#define CTRL_FLAG_ANGLE_MODE          0x02u
+#define CTRL_FLAG_ALT_HOLD            0x04u
+#define CTRL_FLAG_ESTOP               0x08u
+/* Higher bits are used by the ESP32-CAM local CV fallback over UART */
+#define CTRL_FLAG_LOCAL_GUIDE         0x10u
+#define CTRL_FLAG_TARGET_FOUND        0x20u
+
+/* TelemetryPacket flags */
+#define TELEM_FLAG_IMU_OK             0x01u
+#define TELEM_FLAG_TOF_OK             0x02u
+#define TELEM_FLAG_FLOW_OK            0x04u
+#define TELEM_FLAG_LINK_OK            0x08u
+#define TELEM_FLAG_FAILSAFE           0x10u
+#define TELEM_FLAG_AUTONOMOUS         0x20u
+#define TELEM_FLAG_EMERGENCY          0x40u
+#define TELEM_FLAG_TARGET_FOUND       0x80u
+
+/* Swarm role / beacon status */
+#define SWARM_ROLE_SEARCH             0u
+#define SWARM_ROLE_TRACK              1u
+#define SWARM_ROLE_RETURN             2u
+#define SWARM_ROLE_FAILSAFE           3u
+#define SWARM_ROLE_AUTONOMOUS_SEARCH  4u
+#define SWARM_ROLE_AUTONOMOUS_TRACK   5u
+#define SWARM_ROLE_EMERGENCY_LAND     6u
+
+/* SwarmBeaconPacket autonomous flags */
+#define BEACON_FLAG_AUTONOMOUS        0x01u
+#define BEACON_FLAG_TARGET_FOUND      0x02u
+#define BEACON_FLAG_EMERGENCY_LAND    0x04u
+#define BEACON_FLAG_SERVER_LINK_OK    0x08u
+#define BEACON_FLAG_RELAY_CHAIN       0x10u
+
+/* SwarmMissionPacket flags and mode_flags layout */
+#define MISSION_FLAG_TARGET_FOUND     0x10u
+#define MISSION_FLAG_SERVER_LINK_OK   0x20u
+#define MISSION_FLAG_RELAY_CHAIN      0x40u
+#define MISSION_MODE_MASK             0x0Fu
+
+#define SWARM_MISSION_MODE_IDLE       0u
+#define SWARM_MISSION_MODE_AUTONOMOUS 1u
+#define SWARM_MISSION_MODE_EMERGENCY  2u
+
+/* SwarmRelayPacket kinds */
+#define SWARM_RELAY_KIND_TELEMETRY    1u
+#define SWARM_RELAY_KIND_CONTROL      2u
+#define SWARM_RELAY_KIND_CAM_STATUS   3u
+#define SWARM_RELAY_DEFAULT_TTL       2u
+#define SWARM_RELAY_PAYLOAD_MAX       86u
+
+/* VideoChunkPacket flags */
+#define VIDEO_FLAG_KEYFRAME           0x01u
+
+/* CamConfig / CamStatus frame-size codes */
+#define CAM_FRAME_SIZE_QVGA           0u
+#define CAM_FRAME_SIZE_VGA            1u
+
+/* MissionTargetPacket target types and flags */
+#define TARGET_TYPE_HSV_COLOR         0u
+#define TARGET_TYPE_CONTRAST_BLOB     1u
+#define TARGET_TYPE_ARUCO             2u
+#define TARGET_TYPE_THERMAL_LIGHT     3u
+
+#define TARGET_CFG_FLAG_ENABLED       0x01u
+#define TARGET_CFG_FLAG_GRID_SEARCH   0x02u
+
+/* UART framing: 0xAA 0x55 | type(1) | len(2 LE) | payload | crc16(2 LE) */
+#define SWARM_UART_SYNC0              0xAAu
+#define SWARM_UART_SYNC1              0x55u
+#define SWARM_UART_TYPE_CONTROL       0x01u
+#define SWARM_UART_TYPE_TELEMETRY     0x02u
+#define SWARM_UART_TYPE_CAM_CONFIG    0x03u
+#define SWARM_UART_TYPE_CAM_STATUS    0x04u
+#define SWARM_UART_TYPE_MISSION_TARGET 0x05u
+#define SWARM_UART_MAX_PAYLOAD        128u
+#define SWARM_UART_FRAME_MAX          (5u + SWARM_UART_MAX_PAYLOAD + 2u)
+
+#if defined(__cplusplus)
+#define SWARM_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#else
+#define SWARM_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#endif
+
+#define SWARM_PACKED __attribute__((packed))
+
+/* -------------------------------------------------------------------------- */
+/*  Packet structures                                                         */
+/* -------------------------------------------------------------------------- */
+
+typedef struct SWARM_PACKED {                    /* 24 bytes */
+    uint32_t magic;          /* SWARM_MAGIC_CTRL */
+    uint8_t  version;
+    uint8_t  drone_id;       /* 0xFF = broadcast */
+    uint8_t  flags;
+    uint8_t  reserved;
+    uint16_t seq;
+    uint32_t timestamp_ms;
+    int16_t  roll;           /* centideg (ANGLE) / 0.1 deg/s (RATE) */
+    int16_t  pitch;          /* centideg (ANGLE) / 0.1 deg/s (RATE) */
+    int16_t  yaw_rate;       /* 0.1 deg/s, + = right */
+    uint16_t throttle;       /* 0..1000 */
+    uint16_t crc16;          /* over bytes [0..21] */
+} ControlPacket;
+
+typedef struct SWARM_PACKED {                    /* 86 bytes */
+    uint32_t magic;          /* SWARM_MAGIC_TELEM */
+    uint8_t  version;
+    uint8_t  drone_id;
+    uint8_t  state;
+    uint8_t  flags;          /* TELEM_FLAG_* */
+    uint16_t seq;
+    uint16_t link_age_ms;    /* ms since last valid ControlPacket, sat. 65535 */
+    uint32_t timestamp_us;
+    float    roll_deg;
+    float    pitch_deg;
+    float    yaw_deg;
+    float    gyro_dps[3];
+    float    accel_g[3];
+    float    altitude_m;     /* VL53L1X down or -1 */
+    float    flow_vx_mps;
+    float    flow_vy_mps;
+    uint16_t motor[4];       /* 0..1000 */
+    uint16_t dist_mm[5];     /* down, front, left, right, rear; 0xFFFF = n/a */
+    uint16_t battery_mv;
+    uint16_t crc16;          /* over bytes [0..83] */
+} TelemetryPacket;
+
+typedef struct SWARM_PACKED {                    /* 22 bytes */
+    uint32_t magic;          /* SWARM_MAGIC_VIDEO */
+    uint8_t  version;
+    uint8_t  drone_id;
+    uint8_t  flags;          /* VIDEO_FLAG_KEYFRAME */
+    uint8_t  reserved;
+    uint16_t frame_id;
+    uint16_t chunk_idx;
+    uint16_t chunk_count;
+    uint16_t payload_len;    /* <= SWARM_VIDEO_CHUNK_MAX */
+    uint32_t frame_len;
+    uint16_t crc16;          /* over header bytes [0..19] + payload */
+} VideoChunkHeader;
+
+typedef struct SWARM_PACKED {
+    VideoChunkHeader header;
+    uint8_t payload[SWARM_VIDEO_CHUNK_MAX];
+} VideoChunkPacket;
+
+typedef struct SWARM_PACKED {                    /* 32 bytes, ESP-NOW broadcast */
+    uint32_t magic;          /* SWARM_MAGIC_BEACON */
+    uint8_t  version;
+    uint8_t  drone_id;
+    uint8_t  status;         /* SWARM_ROLE_* */
+    uint8_t  flags;          /* BEACON_FLAG_* (autonomous status) */
+    uint16_t seq;
+    uint32_t timestamp_ms;
+    int16_t  vel_cms[3];     /* cm/s in field frame */
+    int16_t  yaw_cdeg;
+    uint16_t altitude_mm;
+    uint16_t battery_mv;
+    uint16_t dist_to_target_mm; /* SWARM_TARGET_NONE = no target */
+    uint8_t  ttl;            /* relay hops left */
+    uint8_t  relay_id;
+    uint16_t crc16;          /* over bytes [0..29] */
+} SwarmBeaconPacket;
+
+typedef struct SWARM_PACKED {                    /* variable payload, max 106 bytes */
+    uint32_t magic;          /* SWARM_MAGIC_RELAY */
+    uint8_t  version;
+    uint8_t  kind;           /* SWARM_RELAY_KIND_* */
+    uint8_t  origin_id;
+    uint8_t  relay_id;
+    uint16_t msg_id;         /* anti-duplicate key: (origin_id, msg_id) */
+    uint8_t  ttl;            /* default SWARM_RELAY_DEFAULT_TTL, decrement per hop */
+    uint8_t  hops;
+    uint16_t payload_len;
+    uint32_t timestamp_ms;
+    uint8_t  payload[SWARM_RELAY_PAYLOAD_MAX];
+    uint16_t crc16;          /* over header prefix + payload[0..payload_len-1] */
+} SwarmRelayPacket;
+
+typedef struct SWARM_PACKED {                    /* 20 bytes */
+    uint32_t magic;          /* SWARM_MAGIC_CAM_CFG */
+    uint8_t  version;
+    uint8_t  drone_id;
+    uint8_t  target_fps;
+    uint8_t  jpeg_quality;
+    uint8_t  frame_size;     /* CAM_FRAME_SIZE_* */
+    uint8_t  drop_ratio;     /* 0..100 % frames to drop */
+    uint16_t seq;
+    uint32_t timestamp_ms;
+    uint16_t reserved;
+    uint16_t crc16;          /* over bytes [0..17] */
+} CamConfigPacket;
+
+typedef struct SWARM_PACKED {                    /* 24 bytes */
+    uint32_t magic;          /* SWARM_MAGIC_CAM_STATUS */
+    uint8_t  version;
+    uint8_t  drone_id;
+    uint8_t  cam_ok;
+    uint8_t  active_fps;
+    uint8_t  jpeg_quality;
+    uint8_t  frame_size;
+    uint8_t  drop_ratio;
+    uint8_t  reserved;
+    uint16_t seq;
+    uint16_t width;
+    uint16_t height;
+    uint32_t timestamp_ms;
+    uint16_t crc16;          /* over bytes [0..21] */
+} CamStatusPacket;
+
+typedef struct SWARM_PACKED {                    /* 32 bytes, server -> CAM/FC */
+    uint32_t magic;          /* SWARM_MAGIC_MISSION_TARGET */
+    uint8_t  version;
+    uint8_t  drone_id;       /* 0xFF = broadcast */
+    uint8_t  target_type;    /* TARGET_TYPE_* */
+    uint8_t  flags;          /* TARGET_CFG_FLAG_* */
+    uint16_t seq;
+    uint32_t timestamp_ms;
+    uint8_t  h_min;          /* HSV / brightness thresholds loaded before flight */
+    uint8_t  h_max;
+    uint8_t  s_min;
+    uint8_t  s_max;
+    uint8_t  v_min;
+    uint8_t  v_max;
+    uint16_t min_area_px;
+    uint16_t max_area_px;
+    uint16_t target_width_mm;
+    uint16_t target_height_mm;
+    uint8_t  min_confidence; /* 0..100 */
+    uint8_t  reserved;
+    uint16_t crc16;          /* over bytes [0..29] */
+} MissionTargetPacket;
+
+typedef struct SWARM_PACKED {                    /* 32 bytes, ESP-NOW autonomous swarming */
+    uint32_t magic;          /* SWARM_MAGIC_SWARM_MISSION */
+    uint8_t  version;
+    uint8_t  drone_id;
+    uint8_t  mode_flags;     /* low 4 bits SWARM_MISSION_MODE_*, high bits MISSION_FLAG_* */
+    uint8_t  ttl;
+    uint16_t seq;
+    uint32_t timestamp_ms;
+    int16_t  target_rel_cm[3]; /* coarse target vector from sender, cm (x,y,z) */
+    int16_t  vel_cms[2];     /* sender horizontal velocity, cm/s (x,y) */
+    uint16_t altitude_layer_mm;
+    uint16_t target_dist_mm; /* SWARM_TARGET_NONE = none */
+    uint8_t  confidence;     /* 0..100 */
+    int8_t   rssi_dbm;
+    uint16_t crc16;          /* over bytes [0..29] */
+} SwarmMissionPacket;
+
+/* -------------------------------------------------------------------------- */
+/*  Compile-time contract checks                                              */
+/* -------------------------------------------------------------------------- */
+
+SWARM_STATIC_ASSERT(sizeof(ControlPacket) == 24, "ControlPacket must be 24 bytes");
+SWARM_STATIC_ASSERT(sizeof(TelemetryPacket) == 86, "TelemetryPacket must be 86 bytes");
+SWARM_STATIC_ASSERT(sizeof(SwarmBeaconPacket) == 32, "SwarmBeaconPacket must be 32 bytes");
+SWARM_STATIC_ASSERT(sizeof(VideoChunkHeader) == 22, "VideoChunkHeader must be 22 bytes");
+SWARM_STATIC_ASSERT(sizeof(VideoChunkPacket) == 22 + SWARM_VIDEO_CHUNK_MAX,
+                    "VideoChunkPacket size mismatch");
+SWARM_STATIC_ASSERT(sizeof(CamConfigPacket) == 20, "CamConfigPacket must be 20 bytes");
+SWARM_STATIC_ASSERT(sizeof(CamStatusPacket) == 24, "CamStatusPacket must be 24 bytes");
+SWARM_STATIC_ASSERT(sizeof(MissionTargetPacket) == 32, "MissionTargetPacket must be 32 bytes");
+SWARM_STATIC_ASSERT(sizeof(SwarmMissionPacket) == 32, "SwarmMissionPacket must be 32 bytes");
+SWARM_STATIC_ASSERT(sizeof(SwarmRelayPacket) == 106, "SwarmRelayPacket layout changed");
+SWARM_STATIC_ASSERT(offsetof(ControlPacket, crc16) == 22, "ControlPacket CRC offset");
+SWARM_STATIC_ASSERT(offsetof(TelemetryPacket, crc16) == 84, "TelemetryPacket CRC offset");
+SWARM_STATIC_ASSERT(offsetof(VideoChunkHeader, crc16) == 20, "VideoChunkHeader CRC offset");
+SWARM_STATIC_ASSERT(offsetof(SwarmBeaconPacket, crc16) == 30, "SwarmBeaconPacket CRC offset");
+
+/* -------------------------------------------------------------------------- */
+/*  CRC16-CCITT (poly 0x1021, init 0xFFFF, no final xor)                      */
+/* -------------------------------------------------------------------------- */
+
+static const uint16_t kSwarmCrc16Table[256] = {
+    0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50A5, 0x60C6, 0x70E7,
+    0x8108, 0x9129, 0xA14A, 0xB16B, 0xC18C, 0xD1AD, 0xE1CE, 0xF1EF,
+    0x1231, 0x0210, 0x3273, 0x2252, 0x52B5, 0x4294, 0x72F7, 0x62D6,
+    0x9339, 0x8318, 0xB37B, 0xA35A, 0xD3BD, 0xC39C, 0xF3FF, 0xE3DE,
+    0x2462, 0x3443, 0x0420, 0x1401, 0x64E6, 0x74C7, 0x44A4, 0x5485,
+    0xA56A, 0xB54B, 0x8528, 0x9509, 0xE5EE, 0xF5CF, 0xC5AC, 0xD58D,
+    0x3653, 0x2672, 0x1611, 0x0630, 0x76D7, 0x66F6, 0x5695, 0x46B4,
+    0xB75B, 0xA77A, 0x9719, 0x8738, 0xF7DF, 0xE7FE, 0xD79D, 0xC7BC,
+    0x48C4, 0x58E5, 0x6886, 0x78A7, 0x0840, 0x1861, 0x2802, 0x3823,
+    0xC9CC, 0xD9ED, 0xE98E, 0xF9AF, 0x8948, 0x9969, 0xA90A, 0xB92B,
+    0x5AF5, 0x4AD4, 0x7AB7, 0x6A96, 0x1A71, 0x0A50, 0x3A33, 0x2A12,
+    0xDBFD, 0xCBDC, 0xFBBF, 0xEB9E, 0x9B79, 0x8B58, 0xBB3B, 0xAB1A,
+    0x6CA6, 0x7C87, 0x4CE4, 0x5CC5, 0x2C22, 0x3C03, 0x0C60, 0x1C41,
+    0xEDAE, 0xFD8F, 0xCDEC, 0xDDCD, 0xAD2A, 0xBD0B, 0x8D68, 0x9D49,
+    0x7E97, 0x6EB6, 0x5ED5, 0x4EF4, 0x3E13, 0x2E32, 0x1E51, 0x0E70,
+    0xFF9F, 0xEFBE, 0xDFDD, 0xCFFC, 0xBF1B, 0xAF3A, 0x9F59, 0x8F78,
+    0x9188, 0x81A9, 0xB1CA, 0xA1EB, 0xD10C, 0xC12D, 0xF14E, 0xE16F,
+    0x1080, 0x00A1, 0x30C2, 0x20E3, 0x5004, 0x4025, 0x7046, 0x6067,
+    0x83B9, 0x9398, 0xA3FB, 0xB3DA, 0xC33D, 0xD31C, 0xE37F, 0xF35E,
+    0x02B1, 0x1290, 0x22F3, 0x32D2, 0x4235, 0x5214, 0x6277, 0x7256,
+    0xB5EA, 0xA5CB, 0x95A8, 0x8589, 0xF56E, 0xE54F, 0xD52C, 0xC50D,
+    0x34E2, 0x24C3, 0x14A0, 0x0481, 0x7466, 0x6447, 0x5424, 0x4405,
+    0xA7DB, 0xB7FA, 0x8799, 0x97B8, 0xE75F, 0xF77E, 0xC71D, 0xD73C,
+    0x26D3, 0x36F2, 0x0691, 0x16B0, 0x6657, 0x7676, 0x4615, 0x5634,
+    0xD94C, 0xC96D, 0xF90E, 0xE92F, 0x99C8, 0x89E9, 0xB98A, 0xA9AB,
+    0x5844, 0x4865, 0x7806, 0x6827, 0x18C0, 0x08E1, 0x3882, 0x28A3,
+    0xCB7D, 0xDB5C, 0xEB3F, 0xFB1E, 0x8BF9, 0x9BD8, 0xABBB, 0xBB9A,
+    0x4A75, 0x5A54, 0x6A37, 0x7A16, 0x0AF1, 0x1AD0, 0x2AB3, 0x3A92,
+    0xFD2E, 0xED0F, 0xDD6C, 0xCD4D, 0xBDAA, 0xAD8B, 0x9DE8, 0x8DC9,
+    0x7C26, 0x6C07, 0x5C64, 0x4C45, 0x3CA2, 0x2C83, 0x1CE0, 0x0CC1,
+    0xEF1F, 0xFF3E, 0xCF5D, 0xDF7C, 0xAF9B, 0xBFBA, 0x8FD9, 0x9FF8,
+    0x6E17, 0x7E36, 0x4E55, 0x5E74, 0x2E93, 0x3EB2, 0x0ED1, 0x1EF0,
+};
+
+static inline uint16_t swarm_crc16_update(uint16_t crc, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; ++i) {
+        crc = (uint16_t)((crc << 8) ^ kSwarmCrc16Table[((crc >> 8) ^ p[i]) & 0xFFu]);
+    }
+    return crc;
+}
+
+static inline uint16_t swarm_crc16(const void *data, size_t len) {
+    return swarm_crc16_update(0xFFFFu, data, len);
+}
+
+static inline uint16_t swarm_crc16_prefix(const void *packet, size_t crc_offset) {
+    return swarm_crc16(packet, crc_offset);
+}
+
+static inline uint16_t swarm_video_crc16(const VideoChunkHeader *hdr, const uint8_t *payload) {
+    uint16_t crc = swarm_crc16_prefix(hdr, offsetof(VideoChunkHeader, crc16));
+    if (hdr->payload_len > 0u) {
+        crc = swarm_crc16_update(crc, payload, hdr->payload_len);
+    }
+    return crc;
+}
+
+static inline uint16_t swarm_relay_crc16(const SwarmRelayPacket *pkt) {
+    uint16_t crc = swarm_crc16_prefix(pkt, offsetof(SwarmRelayPacket, payload));
+    size_t len = pkt->payload_len;
+    if (len > SWARM_RELAY_PAYLOAD_MAX) {
+        len = SWARM_RELAY_PAYLOAD_MAX;
+    }
+    if (len > 0u) {
+        crc = swarm_crc16_update(crc, pkt->payload, len);
+    }
+    return crc;
+}
+
+static inline uint16_t swarm_uart_frame_crc16(uint8_t type, const uint8_t *payload, uint16_t len) {
+    uint8_t len_le[2] = {(uint8_t)(len & 0xFFu), (uint8_t)((len >> 8) & 0xFFu)};
+    uint16_t crc = swarm_crc16_update(0xFFFFu, &type, 1u);
+    crc = swarm_crc16_update(crc, len_le, 2u);
+    if (len > 0u) {
+        crc = swarm_crc16_update(crc, payload, len);
+    }
+    return crc;
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Packet validation helpers                                                 */
+/* -------------------------------------------------------------------------- */
+
+static inline int swarm_validate_control(const ControlPacket *p) {
+    return p->magic == SWARM_MAGIC_CTRL && p->version == SWARM_VERSION &&
+           p->crc16 == swarm_crc16_prefix(p, offsetof(ControlPacket, crc16));
+}
+
+static inline int swarm_validate_telemetry(const TelemetryPacket *p) {
+    return p->magic == SWARM_MAGIC_TELEM && p->version == SWARM_VERSION &&
+           p->crc16 == swarm_crc16_prefix(p, offsetof(TelemetryPacket, crc16));
+}
+
+static inline int swarm_validate_beacon(const SwarmBeaconPacket *p) {
+    return p->magic == SWARM_MAGIC_BEACON && p->version == SWARM_VERSION &&
+           p->crc16 == swarm_crc16_prefix(p, offsetof(SwarmBeaconPacket, crc16));
+}
+
+static inline int swarm_validate_video(const VideoChunkHeader *h, const uint8_t *payload) {
+    return h->magic == SWARM_MAGIC_VIDEO && h->version == SWARM_VERSION &&
+           h->payload_len <= SWARM_VIDEO_CHUNK_MAX &&
+           h->crc16 == swarm_video_crc16(h, payload);
+}
+
+static inline int swarm_validate_cam_config(const CamConfigPacket *p) {
+    return p->magic == SWARM_MAGIC_CAM_CFG && p->version == SWARM_VERSION &&
+           p->crc16 == swarm_crc16_prefix(p, offsetof(CamConfigPacket, crc16));
+}
+
+static inline int swarm_validate_cam_status(const CamStatusPacket *p) {
+    return p->magic == SWARM_MAGIC_CAM_STATUS && p->version == SWARM_VERSION &&
+           p->crc16 == swarm_crc16_prefix(p, offsetof(CamStatusPacket, crc16));
+}
+
+static inline int swarm_validate_mission_target(const MissionTargetPacket *p) {
+    return p->magic == SWARM_MAGIC_MISSION_TARGET && p->version == SWARM_VERSION &&
+           p->crc16 == swarm_crc16_prefix(p, offsetof(MissionTargetPacket, crc16));
+}
+
+static inline int swarm_validate_swarm_mission(const SwarmMissionPacket *p) {
+    return p->magic == SWARM_MAGIC_SWARM_MISSION && p->version == SWARM_VERSION &&
+           p->crc16 == swarm_crc16_prefix(p, offsetof(SwarmMissionPacket, crc16));
+}
+
+static inline int swarm_validate_relay(const SwarmRelayPacket *p) {
+    if (p->magic != SWARM_MAGIC_RELAY || p->version != SWARM_VERSION ||
+        p->payload_len > SWARM_RELAY_PAYLOAD_MAX) {
+        return 0;
+    }
+    return p->crc16 == swarm_relay_crc16(p);
+}
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* SWARM_PROTOCOL_H */

@@ -1,0 +1,5 @@
+numpy>=1.24
+opencv-python>=4.8
+# YOLO mode (YOLOv8n/YOLO11n). If only classic HSV/ArUco mode is used, this
+# package can be omitted and VISION_MODE can remain "classic".
+ultralytics>=8.2.0

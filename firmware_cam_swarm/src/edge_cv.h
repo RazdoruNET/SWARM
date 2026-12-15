@@ -1,0 +1,65 @@
+#pragma once
+
+#include <Arduino.h>
+
+#include "protocol.h"
+
+/* Lightweight on-board target detector for QVGA RGB565 frames in PSRAM.
+ *
+ * HSV hue is scaled 0..179 (OpenCV convention), S and V are 0..255.
+ * The detector works on a 2x downsampled grid (160x120 for QVGA), finds
+ * connected components and returns the centroid, area, confidence and an
+ * approximate distance based on the configured target physical width.
+ */
+struct EdgeCvParams {
+    uint8_t target_type = TARGET_TYPE_HSV_COLOR;
+    uint8_t flags = TARGET_CFG_FLAG_ENABLED;
+    uint8_t h_min = 0;
+    uint8_t h_max = 15;
+    uint8_t s_min = 120;
+    uint8_t s_max = 255;
+    uint8_t v_min = 80;
+    uint8_t v_max = 255;
+    uint16_t min_area_px = 40;
+    uint16_t max_area_px = 30720;
+    uint16_t target_width_mm = 100;
+    uint16_t target_height_mm = 100;
+    uint8_t min_confidence = 30;
+};
+
+struct EdgeDetection {
+    bool found = false;
+    float cx = 0.0f;          /* normalized -1..+1, + = right */
+    float cy = 0.0f;          /* normalized -1..+1, + = down */
+    uint32_t area_px = 0;
+    uint8_t confidence = 0;
+    uint16_t dist_mm = 0;
+    uint16_t bbox_x = 0;
+    uint16_t bbox_y = 0;
+    uint16_t bbox_w = 0;
+    uint16_t bbox_h = 0;
+};
+
+class EdgeCv {
+public:
+    bool begin();
+    void setParams(const MissionTargetPacket &pkt);
+    void setParams(const EdgeCvParams &params) { params_ = params; }
+    void setDefaults();
+    void reset();
+
+    const EdgeCvParams &params() const { return params_; }
+    EdgeDetection detectRgb565(const uint8_t *buf, uint16_t width, uint16_t height);
+
+private:
+    static constexpr uint16_t kMaxGridW = 160;
+    static constexpr uint16_t kMaxGridH = 120;
+
+    bool pixelMatches(uint8_t h, uint8_t s, uint8_t v) const;
+    static void rgb565ToHsv(uint16_t px, uint8_t &h, uint8_t &s, uint8_t &v);
+
+    EdgeCvParams params_{};
+    uint8_t *grid_ = nullptr;      /* 0 = no, 1 = candidate, 2 = visited */
+    uint16_t *queue_ = nullptr;    /* BFS queue of grid indices */
+    bool begun_ = false;
+};

@@ -1,0 +1,200 @@
+"""Asyncio UDP receive/send engine for the swarm server."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import socket
+import struct
+from typing import Callable, Optional, Tuple
+
+try:
+    from . import config as _config_module
+except ImportError:
+    import config as _config_module
+
+from protocol import (
+    CamStatusPacket,
+    SWARM_MAGIC_BEACON,
+    SWARM_MAGIC_CAM_STATUS,
+    SWARM_MAGIC_RELAY,
+    SWARM_MAGIC_SWARM_MISSION,
+    SWARM_MAGIC_TELEM,
+    SWARM_RELAY_KIND_CAM_STATUS,
+    SWARM_RELAY_KIND_TELEMETRY,
+    TelemetryPacket,
+    unpack_relay,
+)
+
+log = logging.getLogger("net_udp")
+
+VideoCallback = Callable[[bytes, Tuple[str, int]], None]
+TelemetryCallback = Callable[[TelemetryPacket, Tuple[str, int], bool], None]
+CamStatusCallback = Callable[[CamStatusPacket, Tuple[str, int], bool], None]
+RelayCallback = Callable[[dict, Tuple[str, int]], None]
+SwarmPacketCallback = Callable[[str, object, Tuple[str, int]], None]
+
+
+class _DatagramSink(asyncio.DatagramProtocol):
+    def __init__(self, callback):
+        self.callback = callback
+        self.transport: Optional[asyncio.DatagramTransport] = None
+
+    def connection_made(self, transport) -> None:
+        self.transport = transport
+
+    def datagram_received(self, data: bytes, addr: Tuple[str, int]) -> None:
+        try:
+            self.callback(data, addr)
+        except Exception:
+            log.exception("UDP callback failed")
+
+    def error_received(self, exc: Exception) -> None:
+        log.debug("UDP receive error: %s", exc)
+
+
+class NetworkEngine:
+    """Binds ports 5600/5601 and sends Control/CamConfig/MissionTarget to 5602."""
+
+    def __init__(
+        self,
+        cfg: _config_module.Config,
+        on_video: VideoCallback,
+        on_telemetry: TelemetryCallback,
+        on_cam_status: CamStatusCallback,
+        on_relay: Optional[RelayCallback] = None,
+        on_swarm_packet: Optional[SwarmPacketCallback] = None,
+    ) -> None:
+        self.cfg = cfg
+        self.on_video = on_video
+        self.on_telemetry = on_telemetry
+        self.on_cam_status = on_cam_status
+        self.on_relay = on_relay
+        self.on_swarm_packet = on_swarm_packet
+
+        self.video_transport: Optional[asyncio.DatagramTransport] = None
+        self.telemetry_transport: Optional[asyncio.DatagramTransport] = None
+        self.send_transport: Optional[asyncio.DatagramTransport] = None
+        self.bytes_received_video = 0
+        self.bytes_received_telemetry = 0
+        self.packets_received_video = 0
+        self.packets_received_telemetry = 0
+
+    @staticmethod
+    def _make_socket(host: str, port: int, rcvbuf: int) -> socket.socket:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+        except OSError:
+            pass
+        sock.bind((host, port))
+        sock.setblocking(False)
+        return sock
+
+    async def start(self) -> None:
+        loop = asyncio.get_running_loop()
+
+        video_sock = self._make_socket(self.cfg.host, self.cfg.video_port,
+                                       self.cfg.socket_rcvbuf)
+        self.video_transport, _ = await loop.create_datagram_endpoint(
+            lambda: _DatagramSink(self._handle_video), sock=video_sock)
+
+        telem_sock = self._make_socket(self.cfg.host, self.cfg.telemetry_port,
+                                       self.cfg.socket_rcvbuf)
+        self.telemetry_transport, _ = await loop.create_datagram_endpoint(
+            lambda: _DatagramSink(self._handle_telemetry), sock=telem_sock)
+
+        send_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM,
+                                  socket.IPPROTO_UDP)
+        send_sock.setblocking(False)
+        self.send_transport, _ = await loop.create_datagram_endpoint(
+            asyncio.DatagramProtocol, sock=send_sock)
+        log.info("UDP listening video=%d telemetry=%d -> control=%d",
+                 self.cfg.video_port, self.cfg.telemetry_port,
+                 self.cfg.control_port)
+
+    def stop(self) -> None:
+        for tr in (self.video_transport, self.telemetry_transport,
+                   self.send_transport):
+            if tr is not None:
+                try:
+                    tr.close()
+                except Exception:
+                    pass
+        self.video_transport = None
+        self.telemetry_transport = None
+        self.send_transport = None
+
+    def _handle_video(self, data: bytes, addr: Tuple[str, int]) -> None:
+        self.packets_received_video += 1
+        self.bytes_received_video += len(data)
+        self.on_video(data, addr)
+
+    def _handle_telemetry(self, data: bytes, addr: Tuple[str, int]) -> None:
+        self.packets_received_telemetry += 1
+        self.bytes_received_telemetry += len(data)
+        if len(data) < 4:
+            return
+        magic = struct.unpack_from("<I", data, 0)[0]
+
+        if magic == SWARM_MAGIC_TELEM and len(data) == 86:
+            try:
+                pkt = TelemetryPacket.unpack(data)
+            except ValueError:
+                return
+            if pkt.valid():
+                self.on_telemetry(pkt, addr, False)
+        elif magic == SWARM_MAGIC_CAM_STATUS and len(data) == 24:
+            try:
+                st = CamStatusPacket.unpack(data)
+            except ValueError:
+                return
+            if st.valid():
+                self.on_cam_status(st, addr, False)
+        elif magic == SWARM_MAGIC_RELAY and len(data) == 106:
+            try:
+                info = unpack_relay(data)
+            except ValueError:
+                return
+            self._handle_relay(info, addr)
+        elif magic == SWARM_MAGIC_BEACON and len(data) == 32:
+            if self.on_swarm_packet is not None:
+                self.on_swarm_packet("beacon", data, addr)
+        elif magic == SWARM_MAGIC_SWARM_MISSION and len(data) == 32:
+            if self.on_swarm_packet is not None:
+                self.on_swarm_packet("mission", data, addr)
+
+    def _handle_relay(self, info: dict, addr: Tuple[str, int]) -> None:
+        kind = info.get("kind")
+        payload = info.get("payload", b"")
+        if self.on_relay is not None:
+            self.on_relay(info, addr)
+        if kind == SWARM_RELAY_KIND_TELEMETRY and len(payload) == 86:
+            try:
+                pkt = TelemetryPacket.unpack(payload)
+            except ValueError:
+                return
+            if pkt.valid():
+                self.on_telemetry(pkt, addr, True)
+        elif kind == SWARM_RELAY_KIND_CAM_STATUS and len(payload) == 24:
+            try:
+                st = CamStatusPacket.unpack(payload)
+            except ValueError:
+                return
+            if st.valid():
+                self.on_cam_status(st, addr, True)
+
+    def send_to(self, ip: str, data: bytes, port: Optional[int] = None) -> bool:
+        if self.send_transport is None or not ip:
+            return False
+        try:
+            dst_port = self.cfg.control_port if port is None else port
+            self.send_transport.sendto(data, (ip, dst_port))
+            return True
+        except Exception as exc:
+            log.debug("UDP send to %s:%s failed: %s", ip, port, exc)
+            return False
+
+    def send_control_raw(self, ip: str, data: bytes) -> bool:
+        return self.send_to(ip, data, self.cfg.control_port)
