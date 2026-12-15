@@ -394,6 +394,12 @@ def run_simulation(args: argparse.Namespace) -> int:
     sim_steps = 0
     try:
         while running:
+            try:
+                if not p.isConnected(physicsClientId=client):
+                    print("[sim] PyBullet window closed")
+                    break
+            except Exception:
+                break
             wall_now = time.monotonic()
             accum += min(wall_now - last_wall, 0.60)
             last_wall = wall_now
