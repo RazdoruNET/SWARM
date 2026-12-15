@@ -45,6 +45,38 @@ every run, so every launch produces a different layout:
 You can force a reproducible layout with `--maze apartment:1234` (any scene
 name followed by `:seed`) or `--maze-seed 1234`.
 
+## Two-regime 5-drone series training (`train_modes.py`)
+
+Trains the onboard defense policy separately for the two combat regimes with
+**5 drones** across six different conditions (scene, attacker count, speed,
+head-start):
+
+* `guided` - mothership ONLINE (central planner + onboard policy);
+* `autonomous` - mothership UNAVAILABLE but the alert/target exists
+  (dead-hand sortie: `SwarmMind` ESP-NOW consensus + onboard policy).
+
+```bash
+python train_modes.py --mode both --generations 5 --population 8 --episode-seconds 8
+```
+
+Artifacts: `models/policy_guided.npz`, `models/policy_autonomous.npz`,
+`models/modes_guided_history.csv`, `models/modes_autonomous_history.csv`,
+`models/modes_training_results.csv` (prior vs trained per condition).
+`sim_runner.py` auto-selects the regime policy (`--policy-guided`,
+`--policy-autonomous` override; `--policy` is the shared fallback) and swaps it
+when `H`/dead-hand switches the mothership on/off.
+
+### Continuation (fine-tuning) instead of training from scratch
+
+`train_modes.py` saves a checkpoint after every generation
+(`models/checkpoint_guided.npz`, `models/checkpoint_autonomous.npz`) and
+appends to the history CSV.  The **next launch automatically continues the
+previous session**: it restores the CEM mean/sigma/best weights and the
+generation counter from the checkpoint (or, if only a previous
+`policy_*.npz` exists, fine-tunes from those weights and continues the
+generation numbering).  New results are appended to the same history.
+Use `--fresh` to explicitly ignore previous state and train from scratch.
+
 ## Dead hand: autonomous swarm without the mothership
 
 The combat sortie has a "dead hand" failsafe for the case when the mothership

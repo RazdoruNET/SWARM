@@ -196,9 +196,14 @@ def parse_args(argv=None) -> argparse.Namespace:
                          "default: models/white_flag_mlp.npz if present, "
                          "'off' disables")
     ap.add_argument("--policy", default=None,
-                    help="learned defense policy weights (.npz, trained by "
-                         "train_policy.py); default: models/defense_policy.npz "
-                         "if present, 'off' disables")
+                    help="fallback defense policy weights (.npz); default: "
+                         "models/defense_policy.npz if present, 'off' disables")
+    ap.add_argument("--policy-guided", default=None,
+                    help="policy weights for the mothership-guided regime; "
+                         "default: models/policy_guided.npz if present")
+    ap.add_argument("--policy-autonomous", default=None,
+                    help="policy weights for the dead-hand (mothership offline) "
+                         "regime; default: models/policy_autonomous.npz if present")
     ap.add_argument("--record", default=None,
                     help="record the observer camera view to this MP4 file")
     ap.add_argument("--record-fps", type=float, default=15.0,
@@ -464,6 +469,8 @@ def run_simulation(args: argparse.Namespace) -> int:
             training.mothership_online = False
             for d in drones.values():
                 d.force_dead_hand(time.monotonic())
+                if policy_deadhand is not None:
+                    d.policy_weights = policy_deadhand.copy()
             print("[DEAD-HAND] mothership offline from start: swarm fights "
                   "autonomously (ESP-NOW consensus, sector patrol, white flag)")
         elif swarm_cfg_path:
@@ -482,24 +489,42 @@ def run_simulation(args: argparse.Namespace) -> int:
         else:
             log.warning("white-flag model not loaded; using HSV heuristic")
 
-    policy_weights = None
-    pol_path = args.policy
-    if pol_path is None:
-        default_policy = _HERE / "models" / "defense_policy.npz"
-        pol_path = str(default_policy) if default_policy.exists() else None
-    elif str(pol_path).lower() in ("off", "none", "0"):
-        pol_path = None
-    if pol_path:
+    def _load_policy(path: Optional[str], label: str):
+        if not path or str(path).lower() in ("off", "none", "0"):
+            return None
         try:
-            data = np.load(pol_path)
+            data = np.load(str(path))
             w = np.asarray(data["weights"], dtype=np.float64)
             if w.shape == (3, 10):
-                policy_weights = w
-                print(f"[policy] learned defense policy loaded: {pol_path}")
-            else:
-                log.warning("unexpected policy shape %s in %s", w.shape, pol_path)
+                print(f"[policy] {label} loaded: {path}")
+                return w
+            log.warning("unexpected policy shape %s in %s", w.shape, path)
         except Exception as exc:
-            log.warning("cannot load policy %s: %s", pol_path, exc)
+            log.warning("cannot load policy %s: %s", path, exc)
+        return None
+
+    def _auto_model(explicit: Optional[str], auto_name: str, fallback: Optional[str]):
+        if explicit is not None:
+            return explicit
+        default = _HERE / "models" / auto_name
+        if default.exists():
+            return str(default)
+        return fallback
+
+    fallback_policy = args.policy
+    if fallback_policy is None:
+        default_policy = _HERE / "models" / "defense_policy.npz"
+        fallback_policy = str(default_policy) if default_policy.exists() else None
+    guided_path = _auto_model(args.policy_guided, "policy_guided.npz", fallback_policy)
+    autonomous_path = _auto_model(args.policy_autonomous, "policy_autonomous.npz",
+                                  fallback_policy)
+    policy_online = _load_policy(guided_path, "guided defense policy")
+    policy_deadhand = _load_policy(autonomous_path, "autonomous defense policy")
+    if policy_deadhand is None and policy_online is not None and policy_online is not policy_deadhand:
+        # No dedicated dead-hand policy yet: reuse the guided one.
+        if autonomous_path != guided_path:
+            policy_deadhand = policy_online
+    policy_weights = policy_online if policy_online is not None else policy_deadhand
     for d in drones.values():
         d.policy_weights = None if policy_weights is None else policy_weights.copy()
 
@@ -564,14 +589,18 @@ def run_simulation(args: argparse.Namespace) -> int:
         training._guidance.clear()
         if swarm_mind is not None:
             swarm_mind.reset()
-        if online:
-            for d in drones.values():
+        regime_policy = policy_online if online else policy_deadhand
+        for d in drones.values():
+            d.policy_weights = (None if regime_policy is None
+                                else regime_policy.copy())
+            if online:
                 d.clear_dead_hand(now)
+            else:
+                d.force_dead_hand(now)
+        if online:
             print("[DEAD-HAND] mothership link restored -> central guidance resumed",
                   flush=True)
         else:
-            for d in drones.values():
-                d.force_dead_hand(now)
             print("[DEAD-HAND] mothership link lost -> autonomous swarm combat "
                   "(ESP-NOW consensus, no central guidance)", flush=True)
 
