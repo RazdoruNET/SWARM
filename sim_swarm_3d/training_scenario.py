@@ -57,6 +57,8 @@ class Mannequin:
     flag_body_id: int = -1
     entry_cell: Optional[Tuple[int, int]] = None
     start_dist_m: float = 0.0
+    down: bool = False
+    down_until: float = 0.0
 
 
 class TrainingScenario:
@@ -195,6 +197,8 @@ class TrainingScenario:
         mq.recognized = False
         mq.surrender_time = 0.0
         mq.recognized_time = 0.0
+        mq.down = False
+        mq.down_until = 0.0
         mq.entry_cell = cell
         self._place_mannequin(mq, cell)
         self._route_to_objective(mq)
@@ -460,6 +464,12 @@ class TrainingScenario:
         for mq in self.mannequins:
             if mq.surrendered:
                 continue
+            if mq.down:
+                if sim_now >= mq.down_until:
+                    mq.down = False
+                    self._route_to_objective(mq)
+                else:
+                    continue
             step = mq.speed * dt
             # Walk along the cached cell-centre path (max 3 cells per tick).
             for _ in range(3):
@@ -505,7 +515,7 @@ class TrainingScenario:
 
     @staticmethod
     def is_threat(mq: Mannequin) -> bool:
-        return bool(mq.armed and not mq.surrendered)
+        return bool(mq.armed and not mq.surrendered and not mq.down)
 
     def surrender_mannequin(self, mq: Mannequin, sim_now: float,
                             reason: str = "manual") -> bool:
@@ -789,10 +799,13 @@ class TrainingScenario:
             mq.cooldown_until = sim_now + 0.6
             if self.assault:
                 # The neutralised attacker is replaced by a new wave from the
-                # perimeter so the swarm keeps defending.
+                # perimeter; it re-forms there for a short delay before
+                # advancing again, so the swarms sees distinct assault waves.
                 self._respawn_attacker(
                     mq, sim_now,
                     avoid_xy=(drone.position[0], drone.position[1]))
+                mq.down = True
+                mq.down_until = sim_now + 3.0
             else:
                 # Respawn the struck mannequin far from the drone so the next
                 # target is a new armed mannequin.
