@@ -544,33 +544,44 @@ def run_simulation(args: argparse.Namespace) -> int:
                     print("[sim] PyBullet window closed")
                     running = False
                     break
-                if gui and n_steps > 1 and k == n_steps - 1:
+                try:
+                    if gui and n_steps > 1 and k == n_steps - 1:
+                        try:
+                            p.configureDebugVisualizer(
+                                p.COV_ENABLE_RENDERING, 1, physicsClientId=client)
+                        except Exception:
+                            pass
+                    sim_steps += 1
+                    sim_now = start_wall + sim_steps * PHYSICS_DT
+                    if training is not None:
+                        training.update_motion(sim_now, PHYSICS_DT)
+                        for did, drone in drones.items():
+                            training.guide_drone(drone, sim_now)
+                    for did, drone in drones.items():
+                        drone.step_control(sim_now, PHYSICS_DT, radio, target_pos)
+                    p.stepSimulation(physicsClientId=client)
+                    if training is not None:
+                        for did, drone in drones.items():
+                            training.check_hits(drone, sim_now)
+                    radio.update(sim_now, drones, target_pos)
+                    for did, drone in drones.items():
+                        drone.update_contacts(maze, sim_now)
+                        if sim_now >= next_telemetry_sim[did]:
+                            next_telemetry_sim[did] = sim_now + 0.02
+                            pkt, raw = drone.make_telemetry(sim_now)
+                            bridge.client(did).send_telemetry(pkt)
+                    accum -= PHYSICS_DT
+                    substeps += 1
+                except Exception as exc:
                     try:
-                        p.configureDebugVisualizer(
-                            p.COV_ENABLE_RENDERING, 1, physicsClientId=client)
+                        still_connected = p.isConnected(physicsClientId=client)
                     except Exception:
-                        pass
-                sim_steps += 1
-                sim_now = start_wall + sim_steps * PHYSICS_DT
-                if training is not None:
-                    training.update_motion(sim_now, PHYSICS_DT)
-                    for did, drone in drones.items():
-                        training.guide_drone(drone, sim_now)
-                for did, drone in drones.items():
-                    drone.step_control(sim_now, PHYSICS_DT, radio, target_pos)
-                p.stepSimulation(physicsClientId=client)
-                if training is not None:
-                    for did, drone in drones.items():
-                        training.check_hits(drone, sim_now)
-                radio.update(sim_now, drones, target_pos)
-                for did, drone in drones.items():
-                    drone.update_contacts(maze, sim_now)
-                    if sim_now >= next_telemetry_sim[did]:
-                        next_telemetry_sim[did] = sim_now + 0.02
-                        pkt, raw = drone.make_telemetry(sim_now)
-                        bridge.client(did).send_telemetry(pkt)
-                accum -= PHYSICS_DT
-                substeps += 1
+                        still_connected = False
+                    if not still_connected:
+                        print("[sim] PyBullet window closed")
+                        running = False
+                        break
+                    raise
             if accum > 0.5:
                 accum = 0.0
             if not running:
