@@ -556,10 +556,10 @@ class VirtualDrone:
                              (0, 0, 0), (0, 0, 0)],
                 rgbaColors=[
                     (0.15, 0.15, 0.18, 1.0),
-                    (0.85, 0.25, 0.10, 1.0),
-                    (0.85, 0.25, 0.10, 1.0),
-                    (0.10, 0.55, 0.90, 1.0),
-                    (0.10, 0.55, 0.90, 1.0),
+                    (0.18, 0.32, 0.82, 1.0),
+                    (0.18, 0.32, 0.82, 1.0),
+                    (0.16, 0.68, 0.42, 1.0),
+                    (0.16, 0.68, 0.42, 1.0),
                 ],
                 visualFramePositions=positions,
                 visualFrameOrientations=orientations,
@@ -1420,6 +1420,10 @@ class VirtualDrone:
         self.last_control_latency_ms = 0.0
         self._read_pose()
         self.update_tof(now)
+        if self.standalone:
+            self.state = SWARM_STATE_AUTONOMOUS_SWARM
+            self.nav.reset()
+            self.state_enter_time = now
 
     def force_autonomous(self, now: float) -> None:
         """Used by --standalone (no ground station) to start exploration."""

@@ -10,8 +10,19 @@ and works with the unmodified [`../server_swarm_ai`](../server_swarm_ai) server.
 cd sim_swarm_3d
 python3 -m venv .venv
 source .venv/bin/activate
+pip install --upgrade pip setuptools wheel
+# Install NumPy/OpenCV first: PyBullet detects NumPy at build time and
+# compiles getCameraImage with fast NumPy buffers (`isNumpyEnabled()==1`).
+pip install numpy opencv-python
 pip install -r requirements.txt
 ```
+
+> On very new macOS/Xcode toolchains the PyBullet sdist can fail building
+> `examples/ThirdPartyLibs/zlib/zutil.c` because of its old `fdopen` macro.
+> Remove the `#define fdopen(fd, mode) NULL` block from `zutil.h` in the
+> unpacked sdist (macOS libc provides `fdopen`) and run
+> `pip install . --no-build-isolation` from that directory. The helper
+> `install_macos.sh` automates this workaround.
 
 ## Run server + simulator
 
@@ -40,6 +51,18 @@ Headless/CI validation (no PyBullet window, runs for 20 s):
 ```bash
 python sim_runner.py --drones 3 --maze labyrinth_1 --headless --duration 20 --standalone
 ```
+
+Log 1 Hz training/benchmark metrics to CSV (detection time, wall touches,
+corridor speed, ping, battery, ToF rays):
+
+```bash
+python sim_runner.py --drones 3 --maze labyrinth_1 --headless --duration 60 \
+    --csv-log metrics.csv
+```
+
+Useful debug flags: `--standalone` (no server), `--target-pos x,y,z`
+(place the target for tests), `--espnow-range 8.0`, `--strict-failsafe`
+(enables the firmware 2 s full-link-loss emergency landing).
 
 ## Controls
 

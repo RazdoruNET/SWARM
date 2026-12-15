@@ -17,6 +17,7 @@ Hotkeys (PyBullet window):
 from __future__ import annotations
 
 import argparse
+import csv
 import logging
 import math
 import random
@@ -107,6 +108,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--camera-distance", type=float, default=3.2)
     ap.add_argument("--target-pos", default=None,
                     help="optional initial target position 'x,y,z' (debug/test)")
+    ap.add_argument("--csv-log", default=None,
+                    help="write 1 Hz per-drone telemetry/metrics rows to CSV")
     ap.add_argument("--log-level", default="INFO")
     return ap.parse_args(argv)
 
@@ -196,6 +199,24 @@ def run_simulation(args: argparse.Namespace) -> int:
         p.disconnect(physicsClientId=client)
         return 3
     bridge.start()
+
+    csv_file = None
+    csv_writer = None
+    if args.csv_log:
+        try:
+            csv_file = open(args.csv_log, "w", newline="", encoding="utf-8")
+            csv_writer = csv.writer(csv_file)
+            csv_writer.writerow([
+                "t_s", "drone_id", "state", "x", "y", "z", "roll_deg",
+                "pitch_deg", "yaw_deg", "speed_mps", "wall_touches",
+                "ping_ms", "fps", "battery_mv", "det_found", "det_dist_mm",
+                "tof_front", "tof_left", "tof_right", "tof_rear", "tof_down",
+                "target_onboard_s", "target_server_s",
+            ])
+        except OSError as exc:
+            log.warning("Cannot open CSV log %s: %s", args.csv_log, exc)
+            csv_file = None
+            csv_writer = None
 
     spawn_positions = maze.spawn_positions(args.drones)
     for i, did in enumerate(drone_ids):
@@ -444,11 +465,41 @@ def run_simulation(args: argparse.Namespace) -> int:
                     except Exception:
                         pass
 
-            # 9. Console statistics at 1 Hz.
+            # 9. Console statistics (and optional CSV log) at 1 Hz.
             if now >= next_console:
                 next_console = now + 1.0
                 print_console_stats(args, maze, drones, bridge, radio,
                                     speed_ema, metrics, now, start_wall)
+                if csv_writer is not None:
+                    t_rel = now - start_wall
+                    ob_t = metrics.get("onboard_detect_time")
+                    sv_t = metrics.get("server_detect_time")
+                    ob_s = "" if ob_t is None else f"{ob_t - start_wall:.3f}"
+                    sv_s = "" if sv_t is None else f"{sv_t - start_wall:.3f}"
+                    for did in sorted(drones):
+                        d = drones[did]
+                        ping = (d.last_control_latency_ms
+                                if d.have_server and (now - d.last_control_rx_time) < 0.5
+                                else "")
+                        tof = d.tof_mm
+                        csv_writer.writerow([
+                            f"{t_rel:.2f}", did,
+                            STATE_NAMES.get(d.state, d.state),
+                            f"{d.position[0]:.3f}", f"{d.position[1]:.3f}",
+                            f"{d.position[2]:.3f}", f"{d.roll_deg:.1f}",
+                            f"{d.pitch_deg:.1f}", f"{d.yaw_cw_deg:.1f}",
+                            f"{speed_ema[did]:.3f}", d.wall_touches, ping,
+                            f"{getattr(d, 'actual_fps', 0.0):.1f}",
+                            d.battery_mv, int(d.detection.found),
+                            d.detection.dist_mm, tof[SWARM_TOF_FRONT],
+                            tof[SWARM_TOF_LEFT], tof[SWARM_TOF_RIGHT],
+                            tof[SWARM_TOF_REAR], tof[SWARM_TOF_DOWN],
+                            ob_s, sv_s,
+                        ])
+                    try:
+                        csv_file.flush()
+                    except Exception:
+                        pass
 
             if args.duration > 0.0 and (now - start_wall) >= args.duration:
                 running = False
@@ -460,6 +511,11 @@ def run_simulation(args: argparse.Namespace) -> int:
         print("\nInterrupted by user")
     finally:
         bridge.stop()
+        if csv_file is not None:
+            try:
+                csv_file.close()
+            except Exception:
+                pass
         try:
             p.disconnect(physicsClientId=client)
         except Exception:
@@ -532,6 +588,7 @@ def print_console_stats(args, maze: Maze, drones: Dict[int, VirtualDrone],
         ping = (f"{d.last_control_latency_ms:.1f}ms"
                 if d.have_server and (now - d.last_control_rx_time) < 0.5 else "--")
         print(f"  d{did} {STATE_NAMES.get(d.state, d.state):<13} "
+              f"z={d.position[2]:.2f} rp=({d.roll_deg:+.0f},{d.pitch_deg:+.0f}) "
               f"wall={d.wall_touches:<3} speed={speed_ema[did]:.2f}m/s "
               f"ping={ping:<8} fps={getattr(d, 'actual_fps', 0.0):4.1f} "
               f"batt={d.battery_mv}mV det={'Y' if d.detection.found else '-'} "
