@@ -178,6 +178,114 @@ def _default_mission_target() -> MissionTargetPacket:
     )
 
 
+# ---------------------------------------------------- white-flag vision (CV+ML)
+WHITE_FLAG_CROP = 16
+_WHITE_FLAG_MODEL: Optional[dict] = None
+
+
+def white_flag_candidates(frame_bgr) -> List[Tuple[int, int, int, int, float, float]]:
+    """HSV achromatic blob candidates: (x, y, w, h, area, heuristic_conf)."""
+    if cv2 is None or frame_bgr is None:
+        return []
+    h, w = frame_bgr.shape[:2]
+    half_w, half_h = max(8, w // 2), max(8, h // 2)
+    small = cv2.resize(frame_bgr, (half_w, half_h),
+                       interpolation=cv2.INTER_NEAREST)
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    # White cloth is achromatic; shaded faces render around V~150-230,
+    # while walls/columns are blue-gray (higher saturation).
+    mask = cv2.inRange(hsv, np.array([0, 0, 150], dtype=np.uint8),
+                       np.array([179, 35, 255], dtype=np.uint8))
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL,
+                                   cv2.CHAIN_APPROX_SIMPLE)
+    scale_x = float(w) / float(half_w)
+    scale_y = float(h) / float(half_h)
+    out: List[Tuple[int, int, int, int, float, float]] = []
+    min_area = max(36.0, 0.0006 * w * h)
+    max_area = 0.20 * w * h
+    for cnt in contours:
+        area = float(cv2.contourArea(cnt)) * scale_x * scale_y
+        if area < min_area or area > max_area:
+            continue
+        x, y, bw, bh = cv2.boundingRect(cnt)
+        if bw <= 1 or bh <= 1:
+            continue
+        fx, fy = int(round(x * scale_x)), int(round(y * scale_y))
+        fw, fh = max(1, int(round(bw * scale_x))), max(1, int(round(bh * scale_y)))
+        aspect = float(fw) / float(max(1, fh))
+        if aspect < 0.25 or aspect > 4.2:
+            continue
+        fill = area / float(max(1.0, fw * fh))
+        if fill < 0.28:
+            continue
+        conf = _clamp(0.40 + 0.60 * fill, 0.0, 1.0)
+        out.append((fx, fy, fw, fh, area, conf))
+    return out
+
+
+def white_flag_crop_features(frame_bgr, bbox: Tuple[int, int, int, int],
+                             size: int = WHITE_FLAG_CROP):
+    """Crop around a candidate bbox and flatten to a normalized vector."""
+    if cv2 is None or frame_bgr is None:
+        return None
+    H, W = frame_bgr.shape[:2]
+    x, y, w, h = bbox
+    pad = max(2, int(0.25 * max(w, h)))
+    x0, y0 = max(0, x - pad), max(0, y - pad)
+    x1, y1 = min(W, x + w + pad), min(H, y + h + pad)
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        return None
+    crop = frame_bgr[y0:y1, x0:x1]
+    small = cv2.resize(crop, (size, size), interpolation=cv2.INTER_LINEAR)
+    arr = small.astype(np.float32) / 255.0
+    return arr.reshape(-1)
+
+
+def load_white_flag_classifier(path: Optional[str]) -> bool:
+    """Load a trained MLP white-flag classifier (numpy .npz)."""
+    global _WHITE_FLAG_MODEL
+    if not path:
+        _WHITE_FLAG_MODEL = None
+        return False
+    try:
+        data = np.load(path)
+        model = {
+            "mean": data["mean"].astype(np.float64),
+            "std": data["std"].astype(np.float64),
+            "w1": data["w1"].astype(np.float64),
+            "b1": data["b1"].astype(np.float64),
+            "w2": data["w2"].astype(np.float64),
+            "b2": float(data["b2"]),
+            "threshold": float(data["threshold"]),
+        }
+        # Sanity check shapes.
+        if model["w1"].shape[0] != model["mean"].shape[0]:
+            raise ValueError("feature size mismatch")
+        _WHITE_FLAG_MODEL = model
+        return True
+    except Exception as exc:  # pragma: no cover - defensive
+        print(f"[vision] cannot load white-flag model {path}: {exc}", flush=True)
+        _WHITE_FLAG_MODEL = None
+        return False
+
+
+def white_flag_model_loaded() -> bool:
+    return _WHITE_FLAG_MODEL is not None
+
+
+def white_flag_model_score(features) -> float:
+    m = _WHITE_FLAG_MODEL
+    if m is None or features is None:
+        return -1.0
+    x = (np.asarray(features, dtype=np.float64) - m["mean"]) / m["std"]
+    h = np.tanh(x @ m["w1"] + m["b1"])
+    logit = float(h @ m["w2"] + m["b2"])
+    return 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, logit))))
+
+
 # ------------------------------------------------------------------ filters
 class PidController:
     """PID with conditional integration, matching firmware pid_mixer.cpp."""
@@ -526,6 +634,7 @@ class VirtualDrone:
         self.training_target: Optional[Tuple[float, float, float]] = None
         self.training_chase = False
         self.training_assess = False
+        self.policy_weights = None       # learned linear defense policy (3 x 10)
         self.white_flag = WhiteFlagDetection()
 
         # Metrics.
@@ -863,9 +972,8 @@ class VirtualDrone:
         return roll_cdeg, pitch_cdeg, emergency, floor_guard
 
     # ------------------------------------------------------------- camera / CV
-    def render_fpv(self, width: int, height: int, renderer=None):
-        if cv2 is None:
-            return None
+    def fpv_view_proj(self, width: int, height: int):
+        """Return (cam_pos, view_matrix, projection_matrix) for the FPV camera."""
         self._read_pose()
         pos = self.position
         fwd, up = self.forward, self.up
@@ -878,10 +986,17 @@ class VirtualDrone:
         cos_t = math.cos(math.radians(CAMERA_TILT_DEG))
         sin_t = math.sin(math.radians(CAMERA_TILT_DEG))
         cam_dir = qrot(self.orientation, (cos_t, 0.0, sin_t))
-        target = (cam_pos[0] + cam_dir[0], cam_pos[1] + cam_dir[1], cam_pos[2] + cam_dir[2])
+        target = (cam_pos[0] + cam_dir[0], cam_pos[1] + cam_dir[1],
+                  cam_pos[2] + cam_dir[2])
         view = p.computeViewMatrix(cam_pos, target, up)
         proj = p.computeProjectionMatrixFOV(
             CAMERA_VFOV_DEG, float(width) / float(height), 0.03, 45.0)
+        return cam_pos, view, proj
+
+    def render_fpv(self, width: int, height: int, renderer=None):
+        if cv2 is None:
+            return None
+        cam_pos, view, proj = self.fpv_view_proj(width, height)
         try:
             img = p.getCameraImage(
                 width=width, height=height, viewMatrix=view,
@@ -997,7 +1112,13 @@ class VirtualDrone:
         return det
 
     def detect_white_flag(self, frame_bgr, now: float) -> WhiteFlagDetection:
-        """Onboard achromatic white-flag detector used for surrender assessment."""
+        """Onboard white-flag detector: HSV blob candidates + learned MLP.
+
+        If a trained classifier is loaded (``load_white_flag_classifier``),
+        every achromatic candidate crop is scored by the MLP and the best
+        candidate above the learned threshold is used; otherwise the
+        heuristic HSV confidence is used.
+        """
         det = WhiteFlagDetection(frame_width=0, frame_height=0, timestamp=now)
         if cv2 is None or frame_bgr is None:
             self.white_flag = det
@@ -1005,46 +1126,29 @@ class VirtualDrone:
         h, w = frame_bgr.shape[:2]
         det.frame_width = w
         det.frame_height = h
-        half_w, half_h = max(8, w // 2), max(8, h // 2)
-        small = cv2.resize(frame_bgr, (half_w, half_h),
-                           interpolation=cv2.INTER_NEAREST)
-        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
-        # White cloth is achromatic; shaded faces render around V~150-230,
-        # while walls/columns are blue-gray (higher saturation).
-        mask = cv2.inRange(hsv, np.array([0, 0, 150], dtype=np.uint8),
-                           np.array([179, 35, 255], dtype=np.uint8))
-        kernel = np.ones((3, 3), dtype=np.uint8)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL,
-                                       cv2.CHAIN_APPROX_SIMPLE)
-        scale_x = float(w) / float(half_w)
-        scale_y = float(h) / float(half_h)
+        candidates = white_flag_candidates(frame_bgr)
+        if not candidates:
+            self.white_flag = det
+            return det
         best = None
         best_score = -1.0
-        min_area = max(36.0, 0.0006 * w * h)
-        max_area = 0.20 * w * h
-        for cnt in contours:
-            area = float(cv2.contourArea(cnt)) * scale_x * scale_y
-            if area < min_area or area > max_area:
-                continue
-            x, y, bw, bh = cv2.boundingRect(cnt)
-            if bw <= 1 or bh <= 1:
-                continue
-            fx, fy = int(round(x * scale_x)), int(round(y * scale_y))
-            fw, fh = max(1, int(round(bw * scale_x))), max(1, int(round(bh * scale_y)))
-            aspect = float(fw) / float(max(1, fh))
-            if aspect < 0.25 or aspect > 4.2:
-                continue
-            fill = area / float(max(1.0, fw * fh))
-            if fill < 0.28:
-                continue
-            confidence = _clamp(0.40 + 0.60 * fill, 0.0, 1.0)
-            score = area * confidence
+        use_model = _WHITE_FLAG_MODEL is not None
+        for cand in candidates:
+            fx, fy, fw, fh, area, conf = cand
+            if use_model:
+                feats = white_flag_crop_features(frame_bgr, (fx, fy, fw, fh))
+                prob = white_flag_model_score(feats)
+                if prob < float(_WHITE_FLAG_MODEL["threshold"]):
+                    continue
+                score = prob
+                final_conf = prob
+            else:
+                score = area * conf
+                final_conf = conf
             if score <= best_score:
                 continue
             best_score = score
-            best = (fx, fy, fw, fh, area, confidence)
+            best = (fx, fy, fw, fh, area, final_conf)
         if best is None:
             self.white_flag = det
             return det
@@ -1142,6 +1246,53 @@ class VirtualDrone:
         self.nav.last_throttle += (desired - self.nav.last_throttle) * alpha
         return _clamp(self.nav.last_throttle, NAV_THROTTLE_MIN, NAV_THROTTLE_MAX)
 
+    def _policy_features(self, dx: float, dy: float, yaw_err: float):
+        fwd, left = self.forward, self.left
+        vel = self.velocity
+        v_fwd = vel[0] * fwd[0] + vel[1] * fwd[1]
+        v_right = -(vel[0] * left[0] + vel[1] * left[1])
+        t_fwd = dx * fwd[0] + dy * fwd[1]
+        t_right = -(dx * left[0] + dy * left[1])
+        front = self.tof_mm[SWARM_TOF_FRONT]
+        if front == SWARM_TOF_NONE:
+            front_block = 0.0
+        else:
+            front_block = _clamp((1200.0 - float(front)) / 1200.0, 0.0, 1.0)
+        lv = 4.0 if self.tof_mm[SWARM_TOF_LEFT] == SWARM_TOF_NONE \
+            else min(4.0, float(self.tof_mm[SWARM_TOF_LEFT]) / 1000.0)
+        rv = 4.0 if self.tof_mm[SWARM_TOF_RIGHT] == SWARM_TOF_NONE \
+            else min(4.0, float(self.tof_mm[SWARM_TOF_RIGHT]) / 1000.0)
+        side_bias = _clamp((lv - rv) / 2.0, -1.0, 1.0)
+        down = self.tof_mm[SWARM_TOF_DOWN]
+        alt_err = 0.0 if down == SWARM_TOF_NONE \
+            else _clamp((500.0 - float(down)) / 500.0, -1.0, 1.0)
+        return np.array([
+            _clamp(t_fwd / 4.0, -2.0, 2.0),
+            _clamp(t_right / 4.0, -2.0, 2.0),
+            _clamp(v_fwd / 1.5, -2.0, 2.0),
+            _clamp(v_right / 1.5, -2.0, 2.0),
+            front_block,
+            side_bias,
+            _clamp(yaw_err / 60.0, -2.0, 2.0),
+            alt_err,
+            1.0 if self.training_chase else 0.0,
+            1.0,
+        ], dtype=np.float64)
+
+    def _policy_guidance(self, dt: float, dx: float, dy: float,
+                         yaw_err: float) -> Tuple[float, float, float, float]:
+        """Learned linear defense policy: features -> velocity/yaw commands."""
+        feats = self._policy_features(dx, dy, yaw_err)
+        w = np.asarray(self.policy_weights, dtype=np.float64)
+        out = w @ feats
+        v_fwd = _clamp(float(out[0]), -1.8, 1.8)
+        v_right = _clamp(float(out[1]), -1.8, 1.8)
+        yaw_sp = _clamp(float(out[2]), -70.0, 70.0)
+        pitch_sp = _clamp(-v_fwd * 9.0, -14.0, 14.0)
+        roll_sp = _clamp(v_right * 9.0, -14.0, 14.0)
+        throttle_cmd = self._autonomous_altitude_throttle(dt, 500.0)
+        return roll_sp, pitch_sp, yaw_sp, throttle_cmd
+
     def _training_guidance(self, dt: float, target: Tuple[float, float, float]
                            ) -> Tuple[float, float, float, float]:
         """Velocity/waypoint autopilot used by the mannequin training scenario."""
@@ -1176,6 +1327,9 @@ class VirtualDrone:
                 pitch_sp = max(pitch_sp, 3.0)
             throttle_cmd = self._autonomous_altitude_throttle(dt, 520.0)
             return roll_sp, pitch_sp, yaw_sp, throttle_cmd
+
+        if self.policy_weights is not None:
+            return self._policy_guidance(dt, dx, dy, yaw_err)
 
         if self.training_chase:
             yaw_sp = _clamp(yaw_err * 2.2, -70.0, 70.0)

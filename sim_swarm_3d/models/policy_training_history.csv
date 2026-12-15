@@ -1,0 +1,6 @@
+generation,best_reward,mean_reward,best_intercepted,best_breaches,best_walls,sigma_mean,elapsed_s
+1,52.75,38.0,4,0,2,1.208,90.5
+2,48.0,39.188,4,0,0,1.938,145.2
+3,59.25,38.875,5,0,1,2.516,204.2
+4,52.25,36.312,4,0,3,2.778,264.2
+5,40.75,28.594,3,0,2,3.199,330.0

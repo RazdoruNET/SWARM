@@ -65,7 +65,13 @@ from maze_builder import Maze, MazeBuilder
 from sim_net_bridge import SwarmNetBridge
 from training_scenario import TrainingScenario
 from swarm_radio import SwarmRadio
-from virtual_drone import TargetDetection, VirtualDrone, _clamp
+from virtual_drone import (
+    TargetDetection,
+    VirtualDrone,
+    _clamp,
+    load_white_flag_classifier,
+    white_flag_model_loaded,
+)
 
 from protocol import (
     SWARM_STATE_ARMED,
@@ -151,6 +157,14 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--surrender-distance", type=float, default=2.0,
                     help="white-flag mannequin drops its weapon when the "
                          "drone is this close, 0 disables auto-surrender")
+    ap.add_argument("--vision-model", default=None,
+                    help="white-flag MLP model (.npz, trained by train_vision.py); "
+                         "default: models/white_flag_mlp.npz if present, "
+                         "'off' disables")
+    ap.add_argument("--policy", default=None,
+                    help="learned defense policy weights (.npz, trained by "
+                         "train_policy.py); default: models/defense_policy.npz "
+                         "if present, 'off' disables")
     ap.add_argument("--record", default=None,
                     help="record the observer camera view to this MP4 file")
     ap.add_argument("--record-fps", type=float, default=15.0,
@@ -386,6 +400,40 @@ def run_simulation(args: argparse.Namespace) -> int:
         for d in drones.values():
             d.mission.flags = 0
         print(f"[training] {training.status_text()}")
+
+    # ------------------------------------------------ learned models (optional)
+    vision_path = args.vision_model
+    if vision_path is None:
+        default_vision = _HERE / "models" / "white_flag_mlp.npz"
+        vision_path = str(default_vision) if default_vision.exists() else None
+    elif str(vision_path).lower() in ("off", "none", "0"):
+        vision_path = None
+    if vision_path:
+        if load_white_flag_classifier(vision_path):
+            print(f"[vision] white-flag MLP classifier loaded: {vision_path}")
+        else:
+            log.warning("white-flag model not loaded; using HSV heuristic")
+
+    policy_weights = None
+    pol_path = args.policy
+    if pol_path is None:
+        default_policy = _HERE / "models" / "defense_policy.npz"
+        pol_path = str(default_policy) if default_policy.exists() else None
+    elif str(pol_path).lower() in ("off", "none", "0"):
+        pol_path = None
+    if pol_path:
+        try:
+            data = np.load(pol_path)
+            w = np.asarray(data["weights"], dtype=np.float64)
+            if w.shape == (3, 10):
+                policy_weights = w
+                print(f"[policy] learned defense policy loaded: {pol_path}")
+            else:
+                log.warning("unexpected policy shape %s in %s", w.shape, pol_path)
+        except Exception as exc:
+            log.warning("cannot load policy %s: %s", pol_path, exc)
+    for d in drones.values():
+        d.policy_weights = None if policy_weights is None else policy_weights.copy()
 
     start_wall = time.monotonic()
     if args.standalone:

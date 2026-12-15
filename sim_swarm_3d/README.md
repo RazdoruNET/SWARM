@@ -126,6 +126,36 @@ restarts the assault waves.  The console and overlay show mode
 CSV log contains `armed_hits`, `white_flag_found`, `white_flags_recognized`,
 `surrendered`, `intercepted` and `breaches` columns.
 
+### Training pipeline: learned vision + learned defense policy
+
+Full training loop built on the simulator (numpy only, no external ML stack):
+
+1. `train_vision.py` - generates a synthetic FPV dataset from procedural scenes
+   (mannequins armed / unarmed / surrendered), projects the 3D white-flag cloth
+   into each rendered frame with the exact camera matrices and visibility
+   raycasts, labels the achromatic HSV candidates, trains a small MLP and saves
+   `models/white_flag_mlp.npz` + `models/vision_training_history.csv`.  The
+   simulator auto-loads the model (`--vision-model`, default
+   `models/white_flag_mlp.npz`) and the drone's `detect_white_flag` scores every
+   candidate crop with the learned model instead of the HSV heuristic.
+2. `train_policy.py` - learns the swarm defense autopilot with the
+   Cross-Entropy Method on fast headless assault episodes.  The policy is a
+   linear feedback controller over 10 onboard features (target vector, velocity,
+   5x ToF, yaw error, chase flag, bias) -> forward/right velocity + yaw rate;
+   reward = `12*intercepted - 20*breaches - 0.5*wall_touches`.  It starts from
+   the heuristic controller and saves `models/defense_policy.npz` +
+   `models/policy_training_history.csv`; the simulator auto-loads it
+   (`--policy`, default `models/defense_policy.npz`) and uses it in
+   `VirtualDrone._training_guidance` (white-flag assessment stays heuristic).
+
+```bash
+python train_vision.py --samples 900 --epochs 25
+python train_policy.py --generations 4 --population 10 --episode-seconds 15
+```
+
+Both flags accept `off` (e.g. `--policy off`) to disable a learned model and
+fall back to the hand-written heuristic.
+
 Headless/CI validation (no PyBullet window, runs for 20 s):
 
 ```bash
