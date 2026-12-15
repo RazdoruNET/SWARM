@@ -46,7 +46,7 @@ Standalone demo without the server (drones arm autonomously, QVGA camera):
 python sim_runner.py --drones 3 --maze labyrinth_1 --standalone
 ```
 
-### Training scenario: drone vs armed mannequins
+### Training scenario: drone vs armed mannequins + white flag
 
 One autonomous drone flies through the labyrinth, avoids walls (ToF virtual
 bumper) and rams only **armed** mannequins.  Armed mannequins are solid
@@ -54,14 +54,26 @@ bumper) and rams only **armed** mannequins.  Armed mannequins are solid
 cannot be hit.  All mannequins patrol the maze continuously along BFS paths
 between random cells.
 
+One armed mannequin is the **white-flag** mannequin: when the drone closes
+within `--surrender-distance` (default 2.0 m) it drops its weapon onto the
+floor, becomes non-collidable and raises a white flag.  The drone aborts the
+ram, holds a standoff and points its FPV camera at the mannequin; the onboard
+white-flag detector (HSV achromatic blob + shape/area filter) must recognise
+the flag.  Once recognised the mannequin is assessed as a non-threat and the
+drone switches to the next armed threat; when none remain it switches to the
+onboard `SWARM_TASK` autonomous maze exploration.  Press `W` to make the
+nearest armed mannequin surrender manually.
+
 ```bash
 python sim_runner.py --training --maze labyrinth_1 --mannequins 4 --armed-ratio 0.75
 ```
 
 Training hotkeys: `M` teleports the next mannequin to a random cell,
-`T` scatters all mannequins, `P` pauses/resumes patrol.  The console and
-overlay show `hits` (armed mannequin impacts) and wall contacts; the CSV log
-contains an `armed_hits` column.
+`T` scatters all mannequins, `P` pauses/resumes patrol, `W` triggers weapon
+drop/white flag on the nearest armed mannequin.  The console and overlay show
+mode (`HUNT`/`ASSESS`/`SWARM_TASK`), threats, `surrendered`, `flag_recognized`
+and `hits`; the CSV log contains `armed_hits`, `white_flag_found`,
+`white_flags_recognized` and `surrendered` columns.
 
 Headless/CI validation (no PyBullet window, runs for 20 s):
 
@@ -93,6 +105,7 @@ PyBullet window hotkeys:
 | `C` | Cycle the observer camera between drones |
 | `M` | Training mode: move the next mannequin to a random cell |
 | `P` | Training mode: pause/resume mannequin patrol |
+| `W` | Training mode: nearest armed mannequin drops weapon and raises a white flag |
 | `Q` / `ESC` | Quit |
 
 Server HUD hotkeys (see `server_swarm_ai/hud_dashboard.py`): `A` arm all,

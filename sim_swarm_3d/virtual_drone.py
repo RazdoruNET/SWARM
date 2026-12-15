@@ -289,6 +289,19 @@ class TargetDetection:
 
 
 @dataclass
+class WhiteFlagDetection:
+    found: bool = False
+    err_x: float = 0.0
+    err_y: float = 0.0
+    area_px: int = 0
+    confidence: float = 0.0
+    bbox: Tuple[int, int, int, int] = (0, 0, 0, 0)
+    frame_width: int = 0
+    frame_height: int = 0
+    timestamp: float = 0.0
+
+
+@dataclass
 class CamConfigState:
     target_fps: int = 7
     jpeg_quality: int = 18
@@ -512,6 +525,8 @@ class VirtualDrone:
         self.last_cam_status_bytes = b""
         self.training_target: Optional[Tuple[float, float, float]] = None
         self.training_chase = False
+        self.training_assess = False
+        self.white_flag = WhiteFlagDetection()
 
         # Metrics.
         self.wall_touches = 0
@@ -981,7 +996,72 @@ class VirtualDrone:
         self.detection = det
         return det
 
+    def detect_white_flag(self, frame_bgr, now: float) -> WhiteFlagDetection:
+        """Onboard achromatic white-flag detector used for surrender assessment."""
+        det = WhiteFlagDetection(frame_width=0, frame_height=0, timestamp=now)
+        if cv2 is None or frame_bgr is None:
+            self.white_flag = det
+            return det
+        h, w = frame_bgr.shape[:2]
+        det.frame_width = w
+        det.frame_height = h
+        half_w, half_h = max(8, w // 2), max(8, h // 2)
+        small = cv2.resize(frame_bgr, (half_w, half_h),
+                           interpolation=cv2.INTER_NEAREST)
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        # White cloth is achromatic; shaded faces render around V~150-230,
+        # while walls/columns are blue-gray (higher saturation).
+        mask = cv2.inRange(hsv, np.array([0, 0, 150], dtype=np.uint8),
+                           np.array([179, 35, 255], dtype=np.uint8))
+        kernel = np.ones((3, 3), dtype=np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL,
+                                       cv2.CHAIN_APPROX_SIMPLE)
+        scale_x = float(w) / float(half_w)
+        scale_y = float(h) / float(half_h)
+        best = None
+        best_score = -1.0
+        min_area = max(36.0, 0.0006 * w * h)
+        max_area = 0.20 * w * h
+        for cnt in contours:
+            area = float(cv2.contourArea(cnt)) * scale_x * scale_y
+            if area < min_area or area > max_area:
+                continue
+            x, y, bw, bh = cv2.boundingRect(cnt)
+            if bw <= 1 or bh <= 1:
+                continue
+            fx, fy = int(round(x * scale_x)), int(round(y * scale_y))
+            fw, fh = max(1, int(round(bw * scale_x))), max(1, int(round(bh * scale_y)))
+            aspect = float(fw) / float(max(1, fh))
+            if aspect < 0.25 or aspect > 4.2:
+                continue
+            fill = area / float(max(1.0, fw * fh))
+            if fill < 0.28:
+                continue
+            confidence = _clamp(0.40 + 0.60 * fill, 0.0, 1.0)
+            score = area * confidence
+            if score <= best_score:
+                continue
+            best_score = score
+            best = (fx, fy, fw, fh, area, confidence)
+        if best is None:
+            self.white_flag = det
+            return det
+        bx, by, bw, bh, area, confidence = best
+        cx, cy = bx + bw * 0.5, by + bh * 0.5
+        det.found = True
+        det.err_x = _clamp((cx - w * 0.5) / max(1.0, w * 0.5), -1.0, 1.0)
+        det.err_y = _clamp((cy - h * 0.5) / max(1.0, h * 0.5), -1.0, 1.0)
+        det.area_px = int(area)
+        det.confidence = confidence
+        det.bbox = (bx, by, bw, bh)
+        det.timestamp = now
+        self.white_flag = det
+        return det
+
     def process_camera_frame(self, frame_bgr, now: float) -> TargetDetection:
+        self.detect_white_flag(frame_bgr, now)
         return self.detect_target_hsv(frame_bgr, now)
 
     # -------------------------------------------------------------- camera cfg
@@ -1071,6 +1151,32 @@ class VirtualDrone:
         dist = math.hypot(dx, dy)
         yaw_des = math.degrees(math.atan2(-dy, dx))
         yaw_err = _wrap_deg(yaw_des - self.yaw_cw_deg)
+        vel = self.velocity
+
+        if self.training_assess:
+            # Abort engagement: hold a standoff distance and point the FPV
+            # camera at the mannequin so the white-flag detector can assess it.
+            standoff = 1.65
+            yaw_sp = _clamp(yaw_err * 2.4, -70.0, 70.0)
+            radial = dist - standoff
+            if abs(radial) > 0.12 and dist > 1e-4:
+                vmax = 0.9
+                speed_cmd = _clamp(radial * 1.6, -vmax, vmax)
+                vdx = dx / dist * speed_cmd
+                vdy = dy / dist * speed_cmd
+            else:
+                vdx = -0.8 * vel[0]
+                vdy = -0.8 * vel[1]
+            v_fwd = vdx * self.forward[0] + vdy * self.forward[1]
+            v_right = -(vdx * self.left[0] + vdy * self.left[1])
+            pitch_sp = _clamp(-v_fwd * 9.0, -12.0, 12.0)
+            roll_sp = _clamp(v_right * 9.0, -12.0, 12.0)
+            front = self.tof_mm[SWARM_TOF_FRONT]
+            if front != SWARM_TOF_NONE and float(front) < 330.0:
+                pitch_sp = max(pitch_sp, 3.0)
+            throttle_cmd = self._autonomous_altitude_throttle(dt, 520.0)
+            return roll_sp, pitch_sp, yaw_sp, throttle_cmd
+
         if self.training_chase:
             yaw_sp = _clamp(yaw_err * 2.2, -70.0, 70.0)
         elif dist > 0.8:
@@ -1079,7 +1185,6 @@ class VirtualDrone:
             yaw_sp = 0.0  # hold yaw and side-translate onto the waypoint
 
         # PD velocity controller in world axes, then map to body roll/pitch.
-        vel = self.velocity
         if self.training_chase:
             kp, kd, vmax = 2.8, 0.8, 1.6
         else:

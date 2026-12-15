@@ -13,6 +13,7 @@ Hotkeys (PyBullet window):
     C - cycle the observer camera between drones
     M - training mode: move next mannequin to a random cell
     P - training mode: pause/resume mannequin patrol
+    W - training mode: nearest armed mannequin drops weapon / raises white flag
     Q / ESC - quit
 
 Training scenario:
@@ -124,6 +125,9 @@ def parse_args(argv=None) -> argparse.Namespace:
                     help="fraction of mannequins that are armed (rest are decoys)")
     ap.add_argument("--mannequin-speed", type=float, default=0.55,
                     help="mannequin patrol speed in m/s")
+    ap.add_argument("--surrender-distance", type=float, default=2.0,
+                    help="white-flag mannequin drops its weapon when the "
+                         "drone is this close, 0 disables auto-surrender")
     ap.add_argument("--log-level", default="INFO")
     return ap.parse_args(argv)
 
@@ -243,6 +247,7 @@ def run_simulation(args: argparse.Namespace) -> int:
                 "ping_ms", "fps", "battery_mv", "det_found", "det_dist_mm",
                 "tof_front", "tof_left", "tof_right", "tof_rear", "tof_down",
                 "target_onboard_s", "target_server_s", "armed_hits",
+                "white_flag_found", "white_flags_recognized", "surrendered",
             ])
         except OSError as exc:
             log.warning("Cannot open CSV log %s: %s", args.csv_log, exc)
@@ -271,6 +276,7 @@ def run_simulation(args: argparse.Namespace) -> int:
             client, maze, rng=random.Random(777),
             count=args.mannequins, armed_ratio=args.armed_ratio,
             mannequin_speed=args.mannequin_speed,
+            surrender_distance=args.surrender_distance,
         )
         # The training autopilot supplies the target; disable the HSV cube
         # detector and hide the normal target cube below the floor.
@@ -352,6 +358,14 @@ def run_simulation(args: argparse.Namespace) -> int:
             training.patrol_paused = not training.patrol_paused
             print(f"[KEY P] Mannequin patrol "
                   f"{'PAUSED' if training.patrol_paused else 'RESUMED'}")
+        elif key in (ord('w'), ord('W')) and training is not None:
+            mq = training.surrender_nearest_armed(
+                drones[selected_id].position, now)
+            if mq is None:
+                print("[KEY W] No armed mannequins left to surrender")
+            else:
+                print(f"[KEY W] Mannequin #{mq.mannequin_id} drops weapon "
+                      f"and raises WHITE FLAG")
         elif key in (ord('r'), ord('R')):
             respawn_swarm(now)
             if training is not None:
@@ -459,6 +473,8 @@ def run_simulation(args: argparse.Namespace) -> int:
                     frame = drone.render_fpv(width, height, renderer=renderer)
                     if frame is not None:
                         drone.process_camera_frame(frame, now)
+                        if training is not None:
+                            training.observe_white_flag(drone, now)
                         try:
                             ok, buf = cv2.imencode(
                                 ".jpg", frame,
@@ -566,6 +582,10 @@ def run_simulation(args: argparse.Namespace) -> int:
                             tof[SWARM_TOF_REAR], tof[SWARM_TOF_DOWN],
                             ob_s, sv_s,
                             "" if training is None else training.armed_hits,
+                            int(d.white_flag.found),
+                            "" if training is None else training.white_flag_recognitions,
+                            "" if training is None else sum(
+                                1 for m in training.mannequins if m.surrendered),
                         ])
                     try:
                         csv_file.flush()
