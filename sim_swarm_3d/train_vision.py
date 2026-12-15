@@ -117,16 +117,20 @@ def collect_dataset(samples: int, seed: int, width: int, height: int):
             for _view in range(views_per_scene):
                 if len(xs) >= samples:
                     break
-                mq = rng.choice(sc.mannequins)
-                want_flag = rng.random() < 0.45
-                if want_flag and not mq.surrendered:
-                    if not sc.surrender_mannequin(mq, 0.0, "dataset"):
-                        continue
-                elif not want_flag and mq.surrendered:
-                    others = [m for m in sc.mannequins if not m.surrendered]
-                    if not others:
-                        continue
-                    mq = rng.choice(others)
+                # First half of the scene views: no white flag anywhere
+                # (pure negatives).  Second half: one mannequin surrendered
+                # and raises its flag (mostly positives + hard negatives).
+                if _view == views_per_scene // 2:
+                    sc.surrender_mannequin(rng.choice(sc.mannequins), 0.0,
+                                           "dataset")
+                surrendered = [m for m in sc.mannequins if m.surrendered]
+                if not surrendered or _view < views_per_scene // 2:
+                    pool = [m for m in sc.mannequins if not m.surrendered]
+                    mq = rng.choice(pool or sc.mannequins)
+                elif rng.random() < 0.75:
+                    mq = rng.choice(surrendered)
+                else:
+                    mq = rng.choice(sc.mannequins)
 
                 candidates_cells = list(cells)
                 rng.shuffle(candidates_cells)
