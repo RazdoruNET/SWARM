@@ -1,5 +1,7 @@
 # SWARM 3D SITL — PyBullet simulator
 
+> Project website: https://dedswarm.ru/
+
 A software-in-the-loop simulator for the SWARM micro-UAV project. It speaks
 the real binary UDP protocol from [`../shared/protocol.py`](../shared/protocol.py)
 and works with the unmodified [`../server_swarm_ai`](../server_swarm_ai) server.
