@@ -510,6 +510,8 @@ class VirtualDrone:
         # Network payload caches for relayed packets.
         self.last_telemetry_bytes = b""
         self.last_cam_status_bytes = b""
+        self.training_target: Optional[Tuple[float, float, float]] = None
+        self.training_chase = False
 
         # Metrics.
         self.wall_touches = 0
@@ -626,6 +628,12 @@ class VirtualDrone:
                 linearDamping=0.16, angularDamping=0.35,
                 physicsClientId=self.client,
             )
+        # group 4 = drones, mask 1|2|4 = maze | mannequins | drones.
+        try:
+            p.setCollisionFilterGroupMask(
+                body, -1, 4, 7, physicsClientId=self.client)
+        except Exception:
+            pass
         return body
 
     # --------------------------------------------------------------- pose
@@ -777,7 +785,8 @@ class VirtualDrone:
 
         try:
             results = p.rayTestBatch(
-                origins, ends, numThreads=0, physicsClientId=self.client)
+                origins, ends, numThreads=0, collisionFilterMask=1,
+                physicsClientId=self.client)
         except Exception:
             results = []
 
@@ -1053,6 +1062,54 @@ class VirtualDrone:
         self.nav.last_throttle += (desired - self.nav.last_throttle) * alpha
         return _clamp(self.nav.last_throttle, NAV_THROTTLE_MIN, NAV_THROTTLE_MAX)
 
+    def _training_guidance(self, dt: float, target: Tuple[float, float, float]
+                           ) -> Tuple[float, float, float, float]:
+        """Velocity/waypoint autopilot used by the mannequin training scenario."""
+        tx, ty, _tz = target
+        dx = tx - self.position[0]
+        dy = ty - self.position[1]
+        dist = math.hypot(dx, dy)
+        yaw_des = math.degrees(math.atan2(-dy, dx))
+        yaw_err = _wrap_deg(yaw_des - self.yaw_cw_deg)
+        if self.training_chase:
+            yaw_sp = _clamp(yaw_err * 2.2, -70.0, 70.0)
+        elif dist > 0.8:
+            yaw_sp = _clamp(yaw_err * 1.8, -55.0, 55.0)
+        else:
+            yaw_sp = 0.0  # hold yaw and side-translate onto the waypoint
+
+        # PD velocity controller in world axes, then map to body roll/pitch.
+        vel = self.velocity
+        if self.training_chase:
+            kp, kd, vmax = 2.8, 0.8, 1.6
+        else:
+            kp, kd, vmax = 2.2, 1.0, 1.35
+        vdx = kp * dx - kd * vel[0]
+        vdy = kp * dy - kd * vel[1]
+        spd = math.hypot(vdx, vdy)
+        if spd > vmax:
+            vdx *= vmax / spd
+            vdy *= vmax / spd
+        v_fwd = vdx * self.forward[0] + vdy * self.forward[1]
+        v_right = -(vdx * self.left[0] + vdy * self.left[1])
+        pitch_sp = _clamp(-v_fwd * 9.0, -14.0, 14.0)
+        roll_sp = _clamp(v_right * 9.0, -14.0, 14.0)
+
+        front = self.tof_mm[SWARM_TOF_FRONT]
+        left = self.tof_mm[SWARM_TOF_LEFT]
+        right = self.tof_mm[SWARM_TOF_RIGHT]
+        forward_speed = (self.velocity[0] * self.forward[0] +
+                         self.velocity[1] * self.forward[1])
+        if (front != SWARM_TOF_NONE and float(front) < 380.0 and
+                forward_speed > 0.25):
+            lv = 4000.0 if left == SWARM_TOF_NONE else float(left)
+            rv = 4000.0 if right == SWARM_TOF_NONE else float(right)
+            pitch_sp = max(pitch_sp, 4.0)  # brake
+            yaw_sp = -70.0 if lv >= rv else 70.0
+
+        throttle_cmd = self._autonomous_altitude_throttle(dt, 500.0)
+        return roll_sp, pitch_sp, yaw_sp, throttle_cmd
+
     def step_control(self, now: float, dt: float, radio=None,
                      target_pos: Optional[Tuple[float, float, float]] = None) -> None:
         self._read_pose()
@@ -1161,7 +1218,12 @@ class VirtualDrone:
                 angle_mode = True
                 det = self.detection
                 det_fresh = det.found and (now - det.timestamp) <= 0.9
-                if det_fresh:
+                training_waypoint = self.training_target
+                if training_waypoint is not None:
+                    self.local_guidance = True
+                    roll_sp, pitch_sp, yaw_sp, throttle_cmd = self._training_guidance(
+                        dt, training_waypoint)
+                elif det_fresh:
                     self.local_guidance = True
                     target_flag = True
                     err_x, err_y = det.err_x, det.err_y

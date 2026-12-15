@@ -46,6 +46,23 @@ Standalone demo without the server (drones arm autonomously, QVGA camera):
 python sim_runner.py --drones 3 --maze labyrinth_1 --standalone
 ```
 
+### Training scenario: drone vs armed mannequins
+
+One autonomous drone flies through the labyrinth, avoids walls (ToF virtual
+bumper) and rams only **armed** mannequins.  Armed mannequins are solid
+(red torso + weapon); unarmed decoys are visual-only (collision mask 0) and
+cannot be hit.  All mannequins patrol the maze continuously along BFS paths
+between random cells.
+
+```bash
+python sim_runner.py --training --maze labyrinth_1 --mannequins 4 --armed-ratio 0.75
+```
+
+Training hotkeys: `M` teleports the next mannequin to a random cell,
+`T` scatters all mannequins, `P` pauses/resumes patrol.  The console and
+overlay show `hits` (armed mannequin impacts) and wall contacts; the CSV log
+contains an `armed_hits` column.
+
 Headless/CI validation (no PyBullet window, runs for 20 s):
 
 ```bash
@@ -71,9 +88,11 @@ PyBullet window hotkeys:
 | Key | Action |
 |---|---|
 | `B` | Toggle simulated server link loss (drops incoming `ControlPacket`s, drones enter `AUTONOMOUS_SWARM` after 200 ms) |
-| `T` | Move the target cube to a random room / corridor cell |
+| `T` | Move the target cube (normal mode) / scatter all mannequins (training mode) |
 | `R` | Respawn the swarm at the launch room |
 | `C` | Cycle the observer camera between drones |
+| `M` | Training mode: move the next mannequin to a random cell |
+| `P` | Training mode: pause/resume mannequin patrol |
 | `Q` / `ESC` | Quit |
 
 Server HUD hotkeys (see `server_swarm_ai/hud_dashboard.py`): `A` arm all,

@@ -8,10 +8,15 @@ register themselves over UDP 5600/5601 and receive commands on 5602.
 
 Hotkeys (PyBullet window):
     B - toggle simulated server link loss (ControlPacket blackhole)
-    T - move the target to a random room / corridor cell
+    T - move the target (normal mode) / scatter mannequins (training mode)
     R - respawn the swarm at the launch room
     C - cycle the observer camera between drones
+    M - training mode: move next mannequin to a random cell
+    P - training mode: pause/resume mannequin patrol
     Q / ESC - quit
+
+Training scenario:
+    python sim_runner.py --training --mannequins 4 --armed-ratio 0.75
 """
 
 from __future__ import annotations
@@ -45,6 +50,7 @@ if str(_SHARED) not in sys.path:
 
 from maze_builder import Maze, MazeBuilder
 from sim_net_bridge import SwarmNetBridge
+from training_scenario import TrainingScenario
 from swarm_radio import SwarmRadio
 from virtual_drone import TargetDetection, VirtualDrone, _clamp
 
@@ -110,6 +116,14 @@ def parse_args(argv=None) -> argparse.Namespace:
                     help="optional initial target position 'x,y,z' (debug/test)")
     ap.add_argument("--csv-log", default=None,
                     help="write 1 Hz per-drone telemetry/metrics rows to CSV")
+    ap.add_argument("--training", action="store_true",
+                    help="training scenario: one drone hunts moving armed mannequins")
+    ap.add_argument("--mannequins", type=int, default=3,
+                    help="number of patrolling mannequins in --training mode")
+    ap.add_argument("--armed-ratio", type=float, default=0.67,
+                    help="fraction of mannequins that are armed (rest are decoys)")
+    ap.add_argument("--mannequin-speed", type=float, default=0.55,
+                    help="mannequin patrol speed in m/s")
     ap.add_argument("--log-level", default="INFO")
     return ap.parse_args(argv)
 
@@ -124,6 +138,11 @@ def _short_tof(drone: VirtualDrone) -> str:
 
 
 def run_simulation(args: argparse.Namespace) -> int:
+    if args.training:
+        if args.drones != 1:
+            print("[training] forcing --drones 1")
+        args.drones = 1
+        args.standalone = True
     args.drones = int(max(1, min(5, args.drones)))
     logging.basicConfig(
         level=getattr(logging, str(args.log_level).upper(), logging.INFO),
@@ -183,6 +202,18 @@ def run_simulation(args: argparse.Namespace) -> int:
                              lateralFriction=0.7, physicsClientId=client)
         except Exception:
             pass
+    # Collision groups: 1 = maze/target, 2 = mannequins, 4 = drones.
+    # ToF raycasts use mask 1, so they see walls/floor but ignore mannequins.
+    for body_id in (maze.wall_ids | maze.obstacle_ids | maze.floor_ids):
+        try:
+            p.setCollisionFilterGroupMask(body_id, -1, 1, 5, physicsClientId=client)
+        except Exception:
+            pass
+    if maze.target_id is not None:
+        try:
+            p.setCollisionFilterGroupMask(maze.target_id, -1, 1, 5, physicsClientId=client)
+        except Exception:
+            pass
 
     # ----------------------------------------------------------- networking
     drone_ids = list(range(1, args.drones + 1))
@@ -211,7 +242,7 @@ def run_simulation(args: argparse.Namespace) -> int:
                 "pitch_deg", "yaw_deg", "speed_mps", "wall_touches",
                 "ping_ms", "fps", "battery_mv", "det_found", "det_dist_mm",
                 "tof_front", "tof_left", "tof_right", "tof_rear", "tof_down",
-                "target_onboard_s", "target_server_s",
+                "target_onboard_s", "target_server_s", "armed_hits",
             ])
         except OSError as exc:
             log.warning("Cannot open CSV log %s: %s", args.csv_log, exc)
@@ -233,6 +264,20 @@ def run_simulation(args: argparse.Namespace) -> int:
         return client_net.send_raw_telemetry(data, relay=is_relay)
 
     radio = SwarmRadio(range_m=args.espnow_range, send_to_server=_send_to_server)
+
+    training: Optional[TrainingScenario] = None
+    if args.training:
+        training = TrainingScenario(
+            client, maze, rng=random.Random(777),
+            count=args.mannequins, armed_ratio=args.armed_ratio,
+            mannequin_speed=args.mannequin_speed,
+        )
+        # The training autopilot supplies the target; disable the HSV cube
+        # detector and hide the normal target cube below the floor.
+        maze.set_target_position((0.0, 0.0, -10.0))
+        for d in drones.values():
+            d.mission.flags = 0
+        print(f"[training] {training.status_text()}")
 
     start_wall = time.monotonic()
     if args.standalone:
@@ -290,11 +335,27 @@ def run_simulation(args: argparse.Namespace) -> int:
             print(f"[KEY B] Server ControlPacket link: "
                   f"{'LOST (blackhole ON)' if bridge.blackhole_control else 'ONLINE'}")
         elif key in (ord('t'), ord('T')):
-            pos = maze.move_target_random(rng)
-            reset_target_metrics()
-            print(f"[KEY T] Target moved to ({pos[0]:+.2f}, {pos[1]:+.2f}, {pos[2]:.2f})")
+            if training is not None:
+                training.scatter_all(
+                    avoid_xy=(drones[selected_id].position[0], drones[selected_id].position[1]))
+                print("[KEY T] All mannequins scattered to random cells")
+            else:
+                pos = maze.move_target_random(rng)
+                reset_target_metrics()
+                print(f"[KEY T] Target moved to ({pos[0]:+.2f}, {pos[1]:+.2f}, {pos[2]:.2f})")
+        elif key in (ord('m'), ord('M')) and training is not None:
+            mq = training.teleport_next_random(
+                avoid_xy=(drones[selected_id].position[0], drones[selected_id].position[1]))
+            print(f"[KEY M] Mannequin #{mq.mannequin_id} "
+                  f"({'ARMED' if mq.armed else 'decoy'}) moved to cell ({mq.row},{mq.col})")
+        elif key in (ord('p'), ord('P')) and training is not None:
+            training.patrol_paused = not training.patrol_paused
+            print(f"[KEY P] Mannequin patrol "
+                  f"{'PAUSED' if training.patrol_paused else 'RESUMED'}")
         elif key in (ord('r'), ord('R')):
             respawn_swarm(now)
+            if training is not None:
+                training._guidance.clear()
             print("[KEY R] Swarm respawned at launch room")
         elif key in (ord('c'), ord('C')):
             idx = drone_ids.index(selected_id)
@@ -347,9 +408,16 @@ def run_simulation(args: argparse.Namespace) -> int:
                         pass
                 sim_steps += 1
                 sim_now = start_wall + sim_steps * PHYSICS_DT
+                if training is not None:
+                    training.update_motion(sim_now, PHYSICS_DT)
+                    for did, drone in drones.items():
+                        training.guide_drone(drone, sim_now)
                 for did, drone in drones.items():
                     drone.step_control(sim_now, PHYSICS_DT, radio, target_pos)
                 p.stepSimulation(physicsClientId=client)
+                if training is not None:
+                    for did, drone in drones.items():
+                        training.check_hits(drone, sim_now)
                 radio.update(sim_now, drones, target_pos)
                 for did, drone in drones.items():
                     drone.update_contacts(maze, sim_now)
@@ -363,6 +431,8 @@ def run_simulation(args: argparse.Namespace) -> int:
                 accum = 0.0
 
             # 3. Metrics / detection tracking from the latest physics state.
+            if training is not None:
+                metrics["training_text"] = training.status_text()
             for did, drone in drones.items():
                 drone._read_pose()
                 if drone.state in (SWARM_STATE_ARMED, SWARM_STATE_AUTONOMOUS_SWARM):
@@ -495,6 +565,7 @@ def run_simulation(args: argparse.Namespace) -> int:
                             tof[SWARM_TOF_LEFT], tof[SWARM_TOF_RIGHT],
                             tof[SWARM_TOF_REAR], tof[SWARM_TOF_DOWN],
                             ob_s, sv_s,
+                            "" if training is None else training.armed_hits,
                         ])
                     try:
                         csv_file.flush()
@@ -572,6 +643,8 @@ def build_overlay(args, maze: Maze, drones: Dict[int, VirtualDrone], selected_id
         f"ESPNOW tx={radio.stats['tx_beacons']} relay={radio.stats['relay_originated']} "
         f"hops={radio.stats['relay_max_hops']}",
     ]
+    if metrics.get("training_text"):
+        lines.append(str(metrics["training_text"]))
     return "\n".join(lines)
 
 
@@ -600,6 +673,8 @@ def print_console_stats(args, maze: Maze, drones: Dict[int, VirtualDrone],
           f"espnow tx={rs['tx_beacons']} rx={rs['rx_beacons']} "
           f"relay orig={rs['relay_originated']} fwd={rs['relay_forwarded']} "
           f"max_hops={rs['relay_max_hops']}")
+    if metrics.get("training_text"):
+        print(f"  {metrics['training_text']}")
     if final:
         for did in sorted(drones):
             d = drones[did]
