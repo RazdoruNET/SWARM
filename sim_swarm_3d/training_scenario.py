@@ -68,13 +68,15 @@ class TrainingScenario:
                  count: int = 3, armed_ratio: float = 0.67,
                  mannequin_speed: float = 0.55,
                  surrender_distance: float = 2.0,
-                 assault: bool = False) -> None:
+                 assault: bool = False,
+                 assault_headstart: float = 0.35) -> None:
         self.client = client
         self.maze = maze
         self.rng = rng or random.Random(4242)
         self.mannequin_speed = float(mannequin_speed)
         self.surrender_distance = float(surrender_distance)
         self.assault = bool(assault)
+        self.assault_headstart = float(max(0.0, min(0.8, assault_headstart)))
         self.patrol_paused = False
         self.armed_hits = 0
         self.intercepted = 0
@@ -136,6 +138,7 @@ class TrainingScenario:
             self._sync_accessories(mq)
             if self.assault:
                 self._route_to_objective(mq)
+                self._apply_headstart(mq)
             self.mannequins.append(mq)
 
         if self.assault:
@@ -162,6 +165,31 @@ class TrainingScenario:
     def _route_to_objective(self, mq: Mannequin) -> None:
         path = self.bfs_path((mq.row, mq.col), self.objective_cell)
         mq.path = deque(path[1:]) if len(path) > 1 else deque()
+
+    def _apply_headstart(self, mq: Mannequin) -> None:
+        """Advance an attacker part-way along its route so the assault is
+        already in progress at simulator start (and after R reset)."""
+        if self.assault_headstart <= 0.0 or not mq.path:
+            return
+        path = list(mq.path)
+        k = int(len(path) * self.assault_headstart)
+        k = min(k, len(path) - 1)
+        if k <= 0:
+            return
+        r, c = path[k]
+        cx, cy = self.maze.cell_center(r, c)
+        mq.row, mq.col = r, c
+        mq.x, mq.y = cx, cy
+        mq.path = deque(path[k + 1:])
+        if mq.path:
+            nr, nc = mq.path[0]
+            nx, ny = self.maze.cell_center(nr, nc)
+            mq.yaw_rad = math.atan2(ny - cy, nx - cx)
+        p.resetBasePositionAndOrientation(
+            mq.body_id, (cx, cy, 0.0),
+            p.getQuaternionFromEuler((0.0, 0.0, mq.yaw_rad)),
+            physicsClientId=self.client)
+        self._sync_accessories(mq)
 
     def _create_objective_marker(self) -> None:
         cx, cy = self.objective_xy

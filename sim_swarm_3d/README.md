@@ -55,7 +55,25 @@ name followed by `:seed`) or `--maze-seed 1234`.
 
 Hotkey `C` cycles the observed unit (drone) in any camera mode.
 
-## Run server + simulator
+## Quick start: opponents scene by default
+
+Running the simulator without flags starts the **opponents scene**
+immediately: 3 drones stand on the building core, armed mannequins are already
+advancing on it (assault head-start ~35% of the route), random procedural
+scene, top-down camera with transparent ceiling and the trained models loaded:
+
+```bash
+cd sim_swarm_3d
+python sim_runner.py
+```
+
+`--assault-headstart 0.0` makes attackers start from the far perimeter again;
+`--maze apartment` / any scene name (or `scene:seed`) pins the layout.
+
+## Run server + simulator (paired SITL)
+
+Use `--server` (or `--no-opponents`) to disable the default opponents scene
+and connect to `server_swarm_ai` instead.
 
 Terminal 1 (ground station, arm with `A` in the HUD window):
 
@@ -68,13 +86,14 @@ Terminal 2 (swarm of 3 drones in `labyrinth_1`):
 
 ```bash
 cd sim_swarm_3d
-python sim_runner.py --drones 3 --maze labyrinth_1
+python sim_runner.py --server --drones 3 --maze labyrinth_1
 ```
 
-Standalone demo without the server (drones arm autonomously, QVGA camera):
+Standalone demo without the server and without opponents (drones arm
+autonomously, QVGA camera):
 
 ```bash
-python sim_runner.py --drones 3 --maze labyrinth_1 --standalone
+python sim_runner.py --no-opponents --drones 3 --maze labyrinth_1 --standalone
 ```
 
 ### Training scenarios: drone swarm vs armed mannequins + white flag
@@ -112,6 +131,7 @@ onboard `SWARM_TASK` autonomous maze exploration.  Press `W` to make the
 nearest armed mannequin surrender manually.
 
 ```bash
+python sim_runner.py                               # default: assault, attackers moving
 python sim_runner.py --training --maze labyrinth_1 --mannequins 4 --armed-ratio 0.75
 python sim_runner.py --assault --maze labyrinth_1 --mannequins 5
 ```
@@ -159,14 +179,14 @@ fall back to the hand-written heuristic.
 Headless/CI validation (no PyBullet window, runs for 20 s):
 
 ```bash
-python sim_runner.py --drones 3 --maze labyrinth_1 --headless --duration 20 --standalone
+python sim_runner.py --server --drones 3 --maze labyrinth_1 --headless --duration 20 --standalone
 ```
 
 Log 1 Hz training/benchmark metrics to CSV (detection time, wall touches,
 corridor speed, ping, battery, ToF rays):
 
 ```bash
-python sim_runner.py --drones 3 --maze labyrinth_1 --headless --duration 60 \
+python sim_runner.py --no-opponents --drones 3 --maze labyrinth_1 --headless --duration 60 \
     --csv-log metrics.csv
 ```
 

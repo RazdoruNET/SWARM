@@ -1,10 +1,18 @@
 """SWARM 3D PyBullet SITL runner.
 
 Usage:
-    python sim_runner.py --drones 3 --maze labyrinth_1
+    python sim_runner.py
 
-Run ``server_swarm_ai/main.py`` in another terminal first; virtual drones
-register themselves over UDP 5600/5601 and receive commands on 5602.
+Default startup: the opponents scene - 3 drones stand on the building core
+and armed mannequins are ALREADY advancing on it (building-assault scenario,
+standalone, random procedural scene, trained models auto-loaded).
+
+Server-paired SITL (with ``server_swarm_ai/main.py`` running):
+    python sim_runner.py --server --drones 3 --maze labyrinth_1
+
+Without ``--server``/``--no-opponents`` the swarm runs against the
+mannequin opponents; in server mode virtual drones register themselves over
+UDP 5600/5601 and receive commands on 5602.
 
 Scenes (``--maze``): labyrinth_1/2/3, testing_arena, apartment, stairwell,
 entrance, outdoor, parking, seed:N or ``random`` (default: random scene type
@@ -26,6 +34,8 @@ Recording:
     records the observer camera view (with HUD) to an MP4 file.
 
 Training scenarios (3 drones, standalone, no server):
+    # default: building assault with attackers already on the move
+    python sim_runner.py
     # armed mannequins patrol the maze, swarm hunts them
     python sim_runner.py --training --mannequins 4 --armed-ratio 0.75
     # building assault: mannequins advance on the building core, swarm defends
@@ -142,12 +152,21 @@ def parse_args(argv=None) -> argparse.Namespace:
                     help="optional initial target position 'x,y,z' (debug/test)")
     ap.add_argument("--csv-log", default=None,
                     help="write 1 Hz per-drone telemetry/metrics rows to CSV")
+    ap.add_argument("--server", action="store_true",
+                    help="paired SITL mode: connect to server_swarm_ai "
+                         "instead of the default opponents scene")
+    ap.add_argument("--no-opponents", action="store_true",
+                    help="disable the default opponents scene (plain scene "
+                         "without mannequins)")
     ap.add_argument("--training", action="store_true",
                     help="training scenario: drone swarm hunts armed mannequins")
     ap.add_argument("--assault", action="store_true",
                     help="building-assault scenario (implies --training): "
                          "mannequins advance on the building core and the "
-                         "swarm must stop the invasion")
+                         "swarm must stop the invasion (default at startup)")
+    ap.add_argument("--assault-headstart", type=float, default=0.35,
+                    help="fraction of the route attackers already advanced at "
+                         "start / after R (0 = start from the perimeter)")
     ap.add_argument("--mannequins", type=int, default=None,
                     help="number of mannequins (default 3, or 5 for --assault)")
     ap.add_argument("--armed-ratio", type=float, default=None,
@@ -211,6 +230,13 @@ def _short_tof(drone: VirtualDrone) -> str:
 
 
 def run_simulation(args: argparse.Namespace) -> int:
+    if args.server or args.no_opponents:
+        args.training = False
+        args.assault = False
+    elif not args.training:
+        # Default startup: opponents scene (building assault in progress).
+        args.assault = True
+        args.training = True
     if args.assault:
         args.training = True
     if args.training:
@@ -393,6 +419,7 @@ def run_simulation(args: argparse.Namespace) -> int:
             mannequin_speed=args.mannequin_speed,
             surrender_distance=args.surrender_distance,
             assault=args.assault,
+            assault_headstart=args.assault_headstart,
         )
         # The training autopilot supplies the target; disable the HSV cube
         # detector and hide the normal target cube below the floor.
