@@ -320,12 +320,16 @@ class LocalNavigator:
         self.turn_start_ms = 0.0
         self.turn_angle_deg = NAV_TURN_ANGLE_DEG
         self.last_throttle = NAV_HOVER_THROTTLE
+        self._last_turn_end_ms = 0.0
+        self._next_intersection_check_ms = 0.0
 
     def reset(self) -> None:
         self.state = 1
         self.turn_start_yaw = 0.0
         self.turn_start_ms = 0.0
         self.turn_angle_deg = NAV_TURN_ANGLE_DEG
+        self._last_turn_end_ms = 0.0
+        self._next_intersection_check_ms = 0.0
 
     def _state_name(self) -> str:
         return {0: "STOP", 1: "FORWARD", 2: "TURN_LEFT", 3: "TURN_RIGHT"}.get(self.state, "?")
@@ -393,6 +397,28 @@ class LocalNavigator:
                 out.state_name = self._state_name()
                 return out
 
+            # Opportunistically take open side branches at T-junctions so the
+            # 5-sensor explorer does not only turn at dead ends.
+            if now_ms >= self._next_intersection_check_ms:
+                self._next_intersection_check_ms = now_ms + 500.0
+                l_open = left != SWARM_TOF_NONE and float(left) > 2200.0
+                r_open = right != SWARM_TOF_NONE and float(right) > 2200.0
+                if (l_open or r_open) and (now_ms - self._last_turn_end_ms) > 900.0:
+                    if self.rng.random() < 0.55:
+                        if l_open and r_open:
+                            turn_left = bool(self.rng.getrandbits(1))
+                        else:
+                            turn_left = l_open
+                        self.turn_angle_deg = NAV_TURN_ANGLE_DEG
+                        self.state = 2 if turn_left else 3
+                        self.turn_start_yaw = yaw_cw_deg
+                        self.turn_start_ms = now_ms
+                        out.roll_deg = 0.0
+                        out.pitch_deg = 0.0
+                        out.yaw_rate_dps = -NAV_TURN_RATE_DPS if turn_left else NAV_TURN_RATE_DPS
+                        out.state_name = self._state_name()
+                        return out
+
             scale = 1.0
             if float(front) < NAV_FRONT_SLOW_MM:
                 scale = (float(front) - NAV_FRONT_TURN_MM) / (NAV_FRONT_SLOW_MM - NAV_FRONT_TURN_MM)
@@ -414,6 +440,7 @@ class LocalNavigator:
         timeout_limit = NAV_TURN_180_TIMEOUT_MS if self.turn_angle_deg >= 150.0 else NAV_TURN_TIMEOUT_MS
         if angle_done or (now_ms - self.turn_start_ms) > timeout_limit:
             self.state = 1
+            self._last_turn_end_ms = now_ms
             out.yaw_rate_dps = 0.0
         out.state_name = self._state_name()
         return out
