@@ -267,6 +267,47 @@ python sim_runner.py --payload pyro                  # all drones carry the char
 python sim_runner.py --payload pyro --payload-drones 1 --dead-hand
 ```
 
+**Fire-suppression evasion (`--shooters N`).** With `--shooters N` the first N
+armed mannequins open 4-round gunfire bursts (tracer lines, 0.11 s between
+shots, 1.5 s cooldown) at any drone in 14 m line of sight. The gunner model
+extrapolates from a delayed observation (0.65 s reaction delay + dispersion),
+so steady flight is led correctly while sudden acceleration breaks the aim.
+Every round is checked against the actual drone position: within 0.18 m it is
+a `[FIRE] HIT` (`gun_hits`), and within 1.6 m it is detected as suppression —
+the drone immediately starts **evasive manoeuvres** for 2.4 s: square-wave
+bank reversals ±34°, pitch/altitude jinks (0.2–0.9 m vertical swings) and
+heading whip (±140 °/s), while the ToF virtual bumper still keeps it off the
+walls. While evading the drone abandons its attack run (a deliberate
+speed/survival trade-off) and resumes after 2.4 s without fresh fire. In a
+controlled test the hit rate dropped from 36.7 % (steady flight) to 3.1 %
+(jinking target); in live assault runs the gunner's aim error doubles
+(0.09 → 0.17 m) against an evading drone. `--no-evade` disables the evasive
+reaction for comparison, hotkey `F` toggles enemy fire at runtime, and the
+status/CSV show `fire=`, `shots`, `gun_hits`, `evades`
+(`gun_shots`, `gun_hits`, `evasions`).
+
+**Air defence / ПВО (`--pvo`).** A separate scenario: an AA/SAM complex next
+to the defended core (blue marker in the launch room) detects waves of enemy
+kamikaze drones (`--pvo-enemies`, default 4; red quads with an orange charge).
+Enemy drones spawn at the far perimeter cells, follow BFS routes at 2.6–3.3
+m/s through corridors and dive onto the core at 5.2 m/s; reaching it counts as
+`IMPACT`. The PVO turret (radar + line-of-sight, `--pvo-range` default 26 m)
+continuously tracks the inbound drone closest to the asset, slews its barrel
+(220 °/s), leads the target and launches guided SAM interceptors (pure
+pursuit, 22 m/s, 260 °/s turn, 0.75 m proximity fuse, 1.0 s reload). A new
+wave spawns 3 s after the previous one is cleared. Open scenes (parking,
+outdoor) are intercepted 16/16; in indoor apartments walls break radar lock
+and some drones get through, which is realistic. Status/overlay show
+`PVO mode=ACTIVE wave=.. enemies=.. missiles=.. fired=.. intercepted=..
+impacts=..`; CSV adds `pvo_enemies`, `pvo_intercepts`, `pvo_impacts`; hotkey
+`R` restarts the waves.
+
+```bash
+python sim_runner.py --pvo --maze parking --pvo-enemies 4
+python sim_runner.py --assault --maze apartment --shooters 2
+python sim_runner.py --assault --maze apartment --shooters 2 --no-evade
+```
+
 Training hotkeys: `M` teleports the next mannequin to a random cell,
 `T` scatters all mannequins, `P` pauses/resumes patrol, `W` triggers weapon
 drop/white flag on the nearest armed mannequin, `R` respawns the swarm and
@@ -277,7 +318,8 @@ restarts the assault waves.  The console and overlay show mode
 CSV log contains `armed_hits`, `white_flag_found`, `white_flags_recognized`,
 `surrendered`, `intercepted`, `breaches`, `sprint_launches`,
 `last_hit_speed_mps`, `max_hit_speed_mps`, `pyro_launches`,
-`pyro_detonations` and `pyro_hits` columns.
+`pyro_detonations`, `pyro_hits`, `gun_shots`, `gun_hits`, `evasions`,
+`pvo_enemies`, `pvo_intercepts` and `pvo_impacts` columns.
 
 ### Training pipeline: learned vision + learned defense policy
 
@@ -341,6 +383,7 @@ PyBullet window hotkeys:
 | `M` | Training mode: move the next mannequin to a random cell |
 | `P` | Training mode: pause/resume mannequin patrol |
 | `W` | Training mode: nearest armed mannequin drops weapon and raises a white flag |
+| `F` | Training mode: toggle enemy gunfire (`--shooters`) on/off |
 | `Q` / `ESC` | Quit |
 
 Server HUD hotkeys (see `server_swarm_ai/hud_dashboard.py`): `A` arm all,
@@ -366,4 +409,5 @@ Server HUD hotkeys (see `server_swarm_ai/hud_dashboard.py`): `A` arm all,
 | `virtual_drone.py` | Rigid-body 3.5" cinewhoop twin, 5x VL53L1X raycasts, OV2640 FPV, FC/CAM firmware emulation, HSV detector, autonomous navigator |
 | `swarm_radio.py` | ESP-NOW beacon/mission exchange, RSSI by distance, mutual data, multi-hop `SwarmRelayPacket` to server |
 | `maze_builder.py` | Procedural closed mazes, rooms with columns/crates, launch room, movable target |
+| `air_defense.py` | ПВО scenario: AA/SAM turret, guided interceptors, waves of enemy kamikaze drones |
 | `sim_runner.py` | PyBullet loop, scheduling, metrics, hotkeys, debug rays/overlay |
