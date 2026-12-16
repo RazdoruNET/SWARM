@@ -78,6 +78,7 @@ from maze_builder import Maze, MazeBuilder
 from sim_net_bridge import SwarmNetBridge
 from training_scenario import TrainingScenario
 from air_defense import PvoScenario
+from viewer_wall import FpvWall
 from swarm_intellect import SwarmConfig, SwarmMind
 from swarm_radio import SwarmRadio
 from virtual_drone import (
@@ -201,6 +202,9 @@ def parse_args(argv=None) -> argparse.Namespace:
                     help="enemy kamikaze drones per wave in --pvo mode (default 4)")
     ap.add_argument("--pvo-range", type=float, default=26.0,
                     help="PVO radar / engagement range in metres (default 26)")
+    ap.add_argument("--fpv-wall", action="store_true",
+                    help="open an OpenCV window with the live FPV feed of every "
+                         "drone (toggle with hotkey N)")
     ap.add_argument("--dead-hand", action="store_true",
                     help="start with the mothership offline: the swarm fights "
                          "autonomously on ESP-NOW consensus (dead-hand mode)")
@@ -346,7 +350,7 @@ def run_simulation(args: argparse.Namespace) -> int:
             physicsClientId=client)
         if not headless:
             for flag_name, value in (
-                ("COV_ENABLE_GUI", 0),
+                ("COV_ENABLE_GUI", 1),
                 ("COV_ENABLE_KEYBOARD_SHORTCUTS", 0),
                 ("COV_ENABLE_RENDERING", 1),
             ):
@@ -686,6 +690,9 @@ def run_simulation(args: argparse.Namespace) -> int:
                 for d in drones.values():
                     d.force_dead_hand(now)
 
+    fpv_wall = FpvWall(title="SWARM FPV WALL",
+                       enabled=bool(args.fpv_wall and not headless))
+
     def handle_key(key: int, now: float) -> None:
         nonlocal selected_id, running, camera_mode
         if key in (ord('b'), ord('B')):
@@ -753,6 +760,9 @@ def run_simulation(args: argparse.Namespace) -> int:
             idx = CAMERA_MODES.index(camera_mode)
             camera_mode = CAMERA_MODES[(idx + 1) % len(CAMERA_MODES)]
             print(f"[KEY V] Camera mode -> {camera_mode.upper()}")
+        elif key in (ord('n'), ord('N')):
+            fpv_wall.set_enabled(not fpv_wall.enabled)
+            print(f"[KEY N] FPV wall {'ON' if fpv_wall.enabled else 'OFF'}")
         elif key in (ord('q'), ord('Q'), 27):
             running = False
 
@@ -768,6 +778,7 @@ def run_simulation(args: argparse.Namespace) -> int:
     # surfaces nearly black on macOS) and matches the onboard CV tuning.
     renderer = p.ER_TINY_RENDERER
     last_wall = start_wall
+    sim_now = start_wall
     accum = 0.0
     sim_steps = 0
     try:
@@ -1008,6 +1019,9 @@ def run_simulation(args: argparse.Namespace) -> int:
                             replaceItemUniqueId=overlay_id, physicsClientId=client)
                     except Exception:
                         pass
+                    if fpv_wall.enabled:
+                        fpv_wall.update(list(drones.values()),
+                                        text.split("\n")[:3])
 
             # 8b. Video recording of the observer camera view (with HUD).
             if record_writer is not None and now >= next_record:
@@ -1128,6 +1142,10 @@ def run_simulation(args: argparse.Namespace) -> int:
         print("\nInterrupted by user")
     finally:
         bridge.stop()
+        try:
+            fpv_wall.close()
+        except Exception:
+            pass
         if record_writer is not None:
             try:
                 record_writer.release()

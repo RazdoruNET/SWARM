@@ -120,19 +120,27 @@ python train_all_cycle.py --fresh              # reset cycle state and start ove
 # stop: Ctrl+C / SIGTERM / close the viewer window / kill -9 — state is on disk; rerun to resume
 ```
 
-**Live visualization (`--show`).** Opens a PyBullet 3D window with a top-down
-camera (ceiling hidden) that plays every training episode: each CEM candidate,
-then the validation run of the new policy vs the current policy, and finally
-a replay of the **generation result** (the selected/kept policy) with the
-outcome banner. A 4-line HUD overlay shows: scenario/location/generation/
-stage (CANDIDATE k/N, VALIDATE NEW/CURRENT, FINAL RESULT ACCEPTED/KEPT),
-live sim time, reward and episode counters (hits, breaches, flags, walls,
-gun hits, pyro hits, or PVO intercepts/impacts for the pvo stage), train best,
-followed by step/scenario/location indexes and the countdown to the next
-30-minute location rotation. Closing the viewer window stops the cycle safely
-and saves state; without `--show` the cycle runs headless (GUI rendering makes
-each generation ~5-6× slower than headless, which is still real-time-like to
-watch).
+**Live visualization (`--show`).** Opens two windows:
+
+* **PyBullet 3D window** — top-down camera (ceiling hidden) with the standard
+  PyBullet panels/tabs kept visible; it plays every training episode: each CEM
+  candidate, then the validation run of the new policy vs the current policy,
+  and finally a replay of the **generation result** (the selected/kept policy);
+* **`SWARM TRAIN VIEWER` (OpenCV FPV wall)** — live first-person OV2640 view
+  of *every* drone in a tile grid (each tile labelled `D<n> FPV`, speed,
+  altitude, `EVADE!` when the drone is jinking under fire) plus a 4-line HUD
+  text panel: scenario/location/generation/stage (CANDIDATE k/N, VALIDATE
+  NEW/CURRENT, FINAL RESULT ACCEPTED/KEPT), live sim time, reward and episode
+  counters (hits, breaches, flags, walls, gun hits, pyro hits, or PVO
+  intercepts/impacts for the pvo stage), train best, step/scenario/location
+  indexes and the countdown to the next 30-minute location rotation.
+
+Closing either window stops the cycle safely and saves state; without
+`--show` the cycle runs headless.  Scene construction on the GUI client is
+done with rendering disabled (~5× faster body creation), so an 8 s training
+episode plays in roughly real time; FPV tiles are rendered round-robin with
+the TinyRenderer (~33 ms per tile) and the wall refreshes ~4-5 times per
+second.
 
 Artifacts: `models/cycle/cycle_history.csv`, `cycle_state.json` (includes PID
 and current scenario/location), `checkpoint_*.npz`, `policy_*.npz`; the console
@@ -433,7 +441,8 @@ Useful debug flags: `--standalone` (no server), `--target-pos x,y,z`
 
 ## Controls
 
-PyBullet window hotkeys:
+PyBullet window hotkeys (the standard PyBullet side panel stays visible;
+`--fpv-wall` or hotkey `N` additionally opens the multi-drone FPV wall):
 
 | Key | Action |
 |---|---|
@@ -446,6 +455,7 @@ PyBullet window hotkeys:
 | `P` | Training mode: pause/resume mannequin patrol |
 | `W` | Training mode: nearest armed mannequin drops weapon and raises a white flag |
 | `F` | Training mode: toggle enemy gunfire (`--shooters`) on/off |
+| `N` | Toggle the `SWARM FPV WALL` OpenCV window (all drones first-person) |
 | `Q` / `ESC` | Quit |
 
 Server HUD hotkeys (see `server_swarm_ai/hud_dashboard.py`): `A` arm all,
@@ -473,4 +483,5 @@ Server HUD hotkeys (see `server_swarm_ai/hud_dashboard.py`): `A` arm all,
 | `maze_builder.py` | Procedural closed mazes, rooms with columns/crates, launch room, movable target |
 | `air_defense.py` | ПВО scenario: AA/SAM turret, guided interceptors, waves of enemy kamikaze drones |
 | `train_all_cycle.py` | Continuous all-scenario training cycle with 30-min location rotation and crash-safe checkpoints/history |
+| `viewer_wall.py` | OpenCV FPV wall: live first-person tiles of all drones + HUD text, used by `--show` and `sim_runner.py --fpv-wall` |
 | `sim_runner.py` | PyBullet loop, scheduling, metrics, hotkeys, debug rays/overlay |

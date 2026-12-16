@@ -56,6 +56,7 @@ if str(_SHARED) not in sys.path:
     sys.path.insert(0, str(_SHARED))
 
 from air_defense import PvoScenario
+from viewer_wall import FpvWall
 from maze_builder import MazeBuilder
 from swarm_intellect import SwarmConfig, SwarmMind
 from swarm_radio import SwarmRadio
@@ -119,6 +120,7 @@ HISTORY_FIELDS = [
 
 _STOP = False
 _VIEW_CLIENT: Optional[int] = None
+_VIEW_HUD: Optional["ShowHud"] = None
 
 
 def _on_signal(signum, _frame) -> None:
@@ -134,10 +136,14 @@ def stop_requested() -> bool:
         try:
             if not p.isConnected(physicsClientId=_VIEW_CLIENT):
                 _STOP = True
-                print("[cycle] viewer window closed: saving state and exiting",
-                      flush=True)
+                print("[cycle] PyBullet viewer window closed: saving state "
+                      "and exiting", flush=True)
         except Exception:
             _STOP = True
+    if not _STOP and _VIEW_HUD is not None and _VIEW_HUD.closed:
+        _STOP = True
+        print("[cycle] FPV wall window closed: saving state and exiting",
+              flush=True)
     return _STOP
 
 
@@ -157,90 +163,36 @@ def _vnorm(a):
 
 
 class ShowHud:
-    """Top-down viewer overlay drawn with PyBullet debug text billboards."""
+    """Training viewer: 3D scene in PyBullet + FPV wall/HUD in OpenCV."""
 
     def __init__(self, client: int) -> None:
         self.client = client
-        self.anchors: List[Tuple[float, float, float]] = []
-        self.text_ids: List[int] = []
+        self.wall = FpvWall(title="SWARM TRAIN VIEWER")
         self.last_update = 0.0
         self.lines = ["", "", "", ""]
 
+    @property
+    def closed(self) -> bool:
+        return bool(self.wall.closed)
+
     def begin(self, maze) -> None:
-        self.text_ids = []
-        self.last_update = 0.0
+        # Keep the standard PyBullet panels/tabs visible; only the ceiling is
+        # hidden for the top-down observer camera.
         try:
-            p.removeAllUserDebugItems(physicsClientId=self.client)
-        except Exception:
-            pass
-        dist = max(maze.width, maze.height) * 0.82 + 2.0
-        try:
+            dist = max(maze.width, maze.height) * 0.82 + 2.0
             p.resetDebugVisualizerCamera(dist, 0.0, -89.0, (0.0, 0.0, 0.4),
                                          physicsClientId=self.client)
-            p.configureDebugVisualizer(p.COV_ENABLE_GUI, 0,
+            p.configureDebugVisualizer(p.COV_ENABLE_GUI, 1,
                                        physicsClientId=self.client)
-            p.configureDebugVisualizer(p.COV_ENABLE_KEYBOARD_SHORTCUTS, 0,
+            p.configureDebugVisualizer(p.COV_ENABLE_KEYBOARD_SHORTCUTS, 1,
                                        physicsClientId=self.client)
             maze.set_ceiling_visible(False)
         except Exception:
             pass
-        # Camera basis for yaw=0, pitch=-89 (top-down, screen right = +x,
-        # screen up = +y).  Anchor 4 text lines at the top-left of the view.
-        yaw, pitch = 0.0, -89.0
-        rad = math.radians(pitch)
-        vdir = (0.0, math.cos(rad), math.sin(rad))
-        cam_pos = (0.0 - vdir[0] * dist, 0.0 - vdir[1] * dist,
-                   0.4 - vdir[2] * dist)
-        right = _vnorm(_vcross(vdir, (0.0, 0.0, 1.0)))
-        up = _vcross(right, vdir)
-        fov = 60.0
-        aspect = 4.0 / 3.0
-        tan_h = math.tan(math.radians(fov * 0.5))
-        depth = dist - 2.6
-        self.anchors = []
-        for i in range(4):
-            ndc_x = -0.88
-            ndc_y = 0.82 - i * 0.095
-            wx = ndc_x * depth * tan_h * aspect
-            wy = (0.4 + ndc_y * depth * tan_h)
-            # World point on a horizontal plane just above the ceiling.
-            self.anchors.append((wx, wy, 3.1))
 
-    def update(self, lines: List[str], force: bool = False) -> None:
-        now = time.time()
-        if not force and now - self.last_update < 0.10:
-            return
-        self.last_update = now
-        if not self.anchors:
-            return
-        while len(lines) < 4:
-            lines.append("")
-        self.lines = lines[:4]
-        if not self.text_ids:
-            for i, a in enumerate(self.anchors):
-                try:
-                    tid = p.addUserDebugText(
-                        self.lines[i], list(a), textColorRGB=[1.0, 0.95, 0.35],
-                        textSize=0.34, lifeTime=0.0, physicsClientId=self.client)
-                except Exception:
-                    tid = -1
-                self.text_ids.append(tid)
-        else:
-            for i, tid in enumerate(self.text_ids):
-                try:
-                    p.addUserDebugText(
-                        self.lines[i], list(self.anchors[i]),
-                        textColorRGB=[1.0, 0.95, 0.35], textSize=0.34,
-                        lifeTime=0.0, replaceItemUniqueId=tid,
-                        physicsClientId=self.client)
-                except Exception:
-                    try:
-                        self.text_ids[i] = p.addUserDebugText(
-                            self.lines[i], list(self.anchors[i]),
-                            textColorRGB=[1.0, 0.95, 0.35], textSize=0.34,
-                            lifeTime=0.0, physicsClientId=self.client)
-                    except Exception:
-                        pass
+    def update(self, drones, lines: List[str], force: bool = False) -> None:
+        self.lines = list(lines)
+        self.wall.update(drones, self.lines, force_tile=force)
 
 
 def _prepare_client(client: int) -> None:
@@ -250,6 +202,19 @@ def _prepare_client(client: int) -> None:
     p.setPhysicsEngineParameter(
         fixedTimeStep=PHYSICS_DT, numSolverIterations=50, numSubSteps=1,
         physicsClientId=client)
+
+
+def _viewer_rendering(client: int, hud: Optional[ShowHud],
+                      enabled: bool) -> None:
+    """Scene construction on the GUI client is ~5x faster with rendering off."""
+    if hud is None:
+        return
+    try:
+        p.configureDebugVisualizer(p.COV_ENABLE_RENDERING,
+                                   1 if enabled else 0,
+                                   physicsClientId=client)
+    except Exception:
+        pass
 
 
 def clip_weights(W: np.ndarray) -> np.ndarray:
@@ -334,6 +299,7 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
         client = p.connect(p.DIRECT)
     try:
         _prepare_client(client)
+        _viewer_rendering(client, hud, False)
         maze = MazeBuilder(client).build(scene, seed=seed)
         for bid in (maze.wall_ids | maze.obstacle_ids):
             try:
@@ -394,9 +360,11 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
             for d in drone_list:
                 d.force_dead_hand(0.0)
 
+        _viewer_rendering(client, hud, True)
         renderer = p.ER_TINY_RENDERER
         t = 0.0
         next_fpv = 0.0
+        frame_i = 0
         while t < duration:
             if stop_check is not None and stop_check():
                 return None
@@ -412,6 +380,7 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
                     mind.update(t, PHYSICS_DT, drones_map, radio)
             for d in drone_list:
                 d.step_control(t, PHYSICS_DT, None, (0.0, 0.0, -10.0))
+            frame_i += 1
             p.stepSimulation(physicsClientId=client)
             for d in drone_list:
                 sc.check_hits(d, t)
@@ -425,10 +394,11 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
                             d.process_camera_frame(frame, t)
                             sc.observe_white_flag(d, t)
                             next_fpv = t + 0.2
-            if hud is not None and time.time() - hud.last_update >= 0.10:
+            if hud is not None and time.time() - hud.last_update >= 0.05:
+                hud.last_update = time.time()
                 live_walls = sum(d.wall_touches for d in drone_list)
                 live_hits = sc.intercepted if spec.assault else sc.armed_hits
-                hud.update([
+                hud.update(drone_list, [
                     (hud_ctx or {}).get("title", f"TRAIN CYCLE | {spec.key}"),
                     (f"t={t:4.1f}/{duration:.1f}s | reward "
                      f"{15.0 * live_hits - 25.0 * sc.breaches - 0.3 * live_walls + 20.0 * sc.white_flag_recognitions - 0.8 * sc.gun_hits + 4.0 * sc.pyro_hits:+6.1f} | "
@@ -482,21 +452,26 @@ def run_pvo_episode(cond: dict, enemies: int, duration: float = 25.0,
         client = p.connect(p.DIRECT)
     try:
         _prepare_client(client)
+        _viewer_rendering(client, hud, False)
         maze = MazeBuilder(client).build(cond["scene"], seed=seed)
         if hud is not None:
             hud.begin(maze)
         pvo = PvoScenario(client, maze, rng=random.Random(seed * 3 + 1),
                           enemies=enemies)
+        _viewer_rendering(client, hud, True)
         t = 0.0
+        frame_i = 0
         while t < duration:
             if stop_check is not None and stop_check():
                 return None
             t += PHYSICS_DT
             pvo.update_motion(t, PHYSICS_DT)
+            frame_i += 1
             p.stepSimulation(physicsClientId=client)
-            if hud is not None and time.time() - hud.last_update >= 0.10:
+            if hud is not None and time.time() - hud.last_update >= 0.05:
+                hud.last_update = time.time()
                 alive = sum(1 for e in pvo.enemies if e.alive)
-                hud.update([
+                hud.update([], [
                     (hud_ctx or {}).get("title", "TRAIN CYCLE | pvo"),
                     (f"t={t:4.1f}/{duration:.1f}s | intercepts {pvo.intercepts} "
                      f"impacts {pvo.impacts} | wave {pvo.wave} enemies {alive} "
@@ -803,7 +778,7 @@ def parse_args(argv=None):
 
 
 def main(argv=None) -> int:
-    global _VIEW_CLIENT
+    global _VIEW_CLIENT, _VIEW_HUD
     args = parse_args(argv)
     models_dir = Path(args.models_dir)
     cycle_dir = models_dir / "cycle"
@@ -832,8 +807,10 @@ def main(argv=None) -> int:
         else:
             _VIEW_CLIENT = show_client
             hud = ShowHud(show_client)
-            print(f"[cycle] training viewer window opened (pid {os.getpid()}); "
-                  f"close the window to stop safely", flush=True)
+            _VIEW_HUD = hud
+            print(f"[cycle] training viewer windows opened (pid {os.getpid()}): "
+                  f"3D scene + SWARM TRAIN VIEWER FPV wall; close either "
+                  f"window to stop safely", flush=True)
 
     if args.fresh:
         for pth in [state_path, history_path, *ckpt_paths.values()]:
@@ -1006,6 +983,12 @@ def main(argv=None) -> int:
         save_state("stopped" if not exited_cleanly or stop_requested() else "finished")
         print(f"[cycle] stopped at step {total_steps}; artifacts: "
               f"{cycle_dir} (history={history_path.name})", flush=True)
+        if hud is not None:
+            try:
+                hud.wall.close()
+            except Exception:
+                pass
+            _VIEW_HUD = None
         if show_client is not None:
             try:
                 p.disconnect(physicsClientId=show_client)
