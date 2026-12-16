@@ -344,18 +344,21 @@ class SwarmMind:
             wx, wy = wps[idx]
             drone.training_target = (wx, wy, 0.55)
             drone.training_chase = False
-            self.scenario.update_attack_sprint(
-                drone, mq if allow_chase else None)
+            target_mq = mq if allow_chase else None
+            self.scenario.update_payload_attack(drone, target_mq, now)
+            self.scenario.update_attack_sprint(drone, target_mq)
             return False
         if mq is not None and allow_chase:
             drone.training_target = (mq.x, mq.y, 0.55)
             drone.training_chase = True
+            self.scenario.update_payload_attack(drone, mq, now)
             self.scenario.update_attack_sprint(drone, mq)
         else:
             gx, gy = self.maze.cell_center(*goal_cell)
             drone.training_target = (gx, gy, 0.55)
             drone.training_chase = False
             drone.training_sprint = False
+            self.scenario.update_payload_attack(drone, None, now)
         return True
 
     def _patrol(self, did: int, drone, now: float) -> None:
@@ -396,6 +399,7 @@ class SwarmMind:
                     drone.training_assess = True
                     drone.training_chase = False
                     drone.training_sprint = False
+                    drone.payload_run = False
                     drone.training_target = (mq.x, mq.y, 0.55)
                     drone.autonomous_role = SWARM_ROLE_AUTONOMOUS_TRACK
                     self.mode[did] = "ASSESS"

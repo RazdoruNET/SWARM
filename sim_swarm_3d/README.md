@@ -238,6 +238,35 @@ show `hit_v=<last>/<max> m/s` (`last_hit_speed_mps`, `max_hit_speed_mps`,
 line of sight breaks or the drone leaves the 0.1–1.9 m altitude band.
 `--no-ram-sprint` restores the old 1.6 m/s chase.
 
+**Pyrotechnic payload / firecracker toss (`--payload pyro`).** Only available
+when the special load is actually installed on a drone: a 60 g red cylinder is
+attached under the CG (`--payload-drones N` limits how many drones carry it,
+default all). The added mass lowers T/W from 2.0 to 1.75, so the drone flies a
+dedicated delivery run instead of ramming:
+
+1. outside a 0.6–5.5 m line of sight the normal chase is used; inside it the
+   `PYRO-RUN` autopilot approaches straight at 30° tilt with a tilt/mass-aware
+   altitude hold (≈1.1–1.3 m);
+2. at ≤2.4 m, heading error ≤15° and speed ≥1.2 m/s the drone starts the
+   **dead loop** (`PYRO-LOOP`): rate mode 700 °/s pitch loop (≈0.7 s, 350°
+   accumulated, well past the 45° ANGLE clamp, power cut while inverted);
+3. 0.22 s into the loop (≈+50° nose-up) the charge is released; its velocity
+   is the drone velocity plus the loop throw (ω × r);
+4. the charge detonates when within 0.9 m of an armed mannequin, on the
+   floor/wall or after 2.5 s; the blast (1.6 m sphere, orange flash) hits all
+   armed threats in range (`PYRO-HIT` / `PYRO-INTERCEPTED`) and the charge is
+   spent; the drone finishes the loop and resumes normal guidance.
+
+In headless verification the released charge landed 0.0–0.1 m from the target
+with the default tuning; console shows `pyro=<detonations>/<hits>` and the CSV
+adds `pyro_launches`, `pyro_detonations`, `pyro_hits`. Payload drones never use
+the ram sprint, and the mode also works in dead-hand (mothership offline).
+
+```bash
+python sim_runner.py --payload pyro                  # all drones carry the charge
+python sim_runner.py --payload pyro --payload-drones 1 --dead-hand
+```
+
 Training hotkeys: `M` teleports the next mannequin to a random cell,
 `T` scatters all mannequins, `P` pauses/resumes patrol, `W` triggers weapon
 drop/white flag on the nearest armed mannequin, `R` respawns the swarm and
@@ -247,7 +276,8 @@ restarts the assault waves.  The console and overlay show mode
 `waves` and the attackers' `threat_progress` toward the building core.  The
 CSV log contains `armed_hits`, `white_flag_found`, `white_flags_recognized`,
 `surrendered`, `intercepted`, `breaches`, `sprint_launches`,
-`last_hit_speed_mps` and `max_hit_speed_mps` columns.
+`last_hit_speed_mps`, `max_hit_speed_mps`, `pyro_launches`,
+`pyro_detonations` and `pyro_hits` columns.
 
 ### Training pipeline: learned vision + learned defense policy
 

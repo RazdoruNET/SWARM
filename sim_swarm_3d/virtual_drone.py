@@ -99,6 +99,20 @@ MAX_RATE_SETPOINT_DPS = 250.0
 # throttle.  60 deg is the level-flight ceiling for T/W = 2
 # (T_max * cos(60 deg) = mg); steeper tilts sink and lose aiming stability.
 ATTACK_SPRINT_ANGLE_DEG = 60.0
+# Special pyrotechnic payload ("firecracker"): the toss attack pulls a fast
+# pitch loop and releases the load on the way up so the loop flings it
+# forward/up onto the target.
+PAYLOAD_MASS = 0.06
+PAYLOAD_RADIUS = 0.035
+PAYLOAD_HEIGHT = 0.14
+PAYLOAD_MOUNT_Z = -0.085
+PAYLOAD_LOOP_RATE_DPS = 700.0
+PAYLOAD_LOOP_TIMEOUT_S = 1.6
+PAYLOAD_LOOP_RELEASE_DELAY_S = 0.22
+PAYLOAD_LOOP_THROTTLE = 700.0
+PAYLOAD_LOOP_INVERTED_THROTTLE = 120.0
+PAYLOAD_APPROACH_TILT_DEG = 30.0
+PAYLOAD_APPROACH_ALT_MM = 1300.0
 
 BUMPER_D0_MM = 450.0
 BUMPER_D_MIN_MM = 30.0
@@ -355,7 +369,8 @@ class PidMixer:
                yaw_cmd: float, roll_deg: float, pitch_deg: float,
                roll_rate_dps: float, pitch_rate_dps: float,
                yaw_rate_dps: float,
-               pitch_limit: float = MAX_ANGLE_SETPOINT_DEG) -> List[int]:
+               pitch_limit: float = MAX_ANGLE_SETPOINT_DEG,
+               rate_limit: float = MAX_RATE_SETPOINT_DPS) -> List[int]:
         if not motors_active:
             self.reset()
             return [0, 0, 0, 0]
@@ -368,8 +383,8 @@ class PidMixer:
         else:
             self.angle_roll.reset()
             self.angle_pitch.reset()
-            roll_rate_sp = _clamp(roll_cmd, -MAX_RATE_SETPOINT_DPS, MAX_RATE_SETPOINT_DPS)
-            pitch_rate_sp = _clamp(pitch_cmd, -MAX_RATE_SETPOINT_DPS, MAX_RATE_SETPOINT_DPS)
+            roll_rate_sp = _clamp(roll_cmd, -rate_limit, rate_limit)
+            pitch_rate_sp = _clamp(pitch_cmd, -rate_limit, rate_limit)
 
         roll_out = self.rate_roll.update(roll_rate_sp, roll_rate_dps, dt)
         pitch_out = self.rate_pitch.update(pitch_rate_sp, pitch_rate_dps, dt)
@@ -646,6 +661,17 @@ class VirtualDrone:
         self.training_chase = False
         self.training_assess = False
         self.training_sprint = False
+        # Special pyrotechnic payload (installed via --payload pyro).
+        self.payload_installed = False
+        self.payload_body_id = -1
+        self.payload_constraint_id = -1
+        self.payload_released = False
+        self.payload_detonated = False
+        self.payload_release_time = -1e9
+        self.payload_run = False
+        self.payload_loop_active = False
+        self.payload_loop_start = 0.0
+        self.payload_loop_angle = 0.0
         self.policy_weights = None       # learned linear defense policy (3 x 10)
         self.white_flag = WhiteFlagDetection()
         self.dead_hand = False
@@ -1323,6 +1349,35 @@ class VirtualDrone:
         yaw_err = _wrap_deg(yaw_des - self.yaw_cw_deg)
         vel = self.velocity
 
+        if (self.payload_run and self.payload_installed and
+                not self.payload_released and not self.training_assess and
+                not self.payload_loop_active):
+            # Pyrotechnic payload delivery run: straight approach with altitude
+            # hold until the scenario starts the toss loop.
+            inv = 1.0 / max(dist, 1e-3)
+            t_fwd = (dx * self.forward[0] + dy * self.forward[1]) * inv
+            t_right = -(dx * self.left[0] + dy * self.left[1]) * inv
+            yaw_sp = _clamp(yaw_err * 4.0, -140.0, 140.0)
+            pitch_sp = -PAYLOAD_APPROACH_TILT_DEG * _clamp(t_fwd * 2.0, 0.0, 1.0)
+            roll_sp = _clamp(t_right * 55.0, -25.0, 25.0)
+            # Tilt-aware altitude hold: the attached payload adds mass and the
+            # body-axis down ToF ray stretches by 1/cos(tilt).
+            attached = self.mass + (PAYLOAD_MASS if not self.payload_released
+                                    else 0.0)
+            mass_ratio = attached / self.mass
+            tilt_cos = max(0.35, math.cos(math.radians(abs(self.pitch_deg))))
+            desired = NAV_HOVER_THROTTLE * mass_ratio / tilt_cos
+            down = self.tof_mm[SWARM_TOF_DOWN]
+            if down != SWARM_TOF_NONE:
+                desired += (NAV_ALT_KP * mass_ratio *
+                            (PAYLOAD_APPROACH_ALT_MM / tilt_cos - float(down)))
+            desired = _clamp(desired, NAV_THROTTLE_MIN, NAV_THROTTLE_MAX)
+            alpha = _clamp(dt * 5.0, 0.0, 1.0)
+            self.nav.last_throttle += (desired - self.nav.last_throttle) * alpha
+            throttle_cmd = _clamp(self.nav.last_throttle,
+                                  NAV_THROTTLE_MIN, NAV_THROTTLE_MAX)
+            return roll_sp, pitch_sp, yaw_sp, throttle_cmd
+
         if self.training_sprint and not self.training_assess:
             # One-way ramming sprint: nose onto the target at the full 60 deg
             # attack tilt, 100 % throttle, straight at the target point.
@@ -1508,63 +1563,96 @@ class VirtualDrone:
                 self.state_enter_time = now
             else:
                 motors_active = True
-                angle_mode = True
-                det = self.detection
-                det_fresh = det.found and (now - det.timestamp) <= 0.9
-                training_waypoint = self.training_target
-                if training_waypoint is not None:
+                loop_tick = self.payload_loop_active
+                if loop_tick:
+                    t_loop = now - self.payload_loop_start
+                    if (not self.payload_released and
+                            t_loop >= PAYLOAD_LOOP_RELEASE_DELAY_S):
+                        self._release_pyro_payload(now)
+                    self.payload_loop_angle += max(0.0, self.pitch_rate_dps) * dt
+                    if (self.payload_loop_angle >= 350.0 or
+                            t_loop >= PAYLOAD_LOOP_TIMEOUT_S):
+                        self.payload_loop_active = False
+                        self.mixer.reset()
+                        loop_tick = False
+                if loop_tick:
+                    # Pyrotechnic toss: rate-mode fast pitch loop (beyond the
+                    # 45 deg ANGLE clamp by design, one-way attack).  Power is
+                    # cut while the airframe is inverted so the loop closes
+                    # above the floor.
+                    upz = self.up[2]
+                    if self.payload_released and upz < 0.35:
+                        loop_thr = PAYLOAD_LOOP_INVERTED_THROTTLE
+                    else:
+                        loop_thr = PAYLOAD_LOOP_THROTTLE
                     self.local_guidance = True
-                    roll_sp, pitch_sp, yaw_sp, throttle_cmd = self._training_guidance(
-                        dt, training_waypoint)
-                elif det_fresh:
-                    self.local_guidance = True
-                    target_flag = True
-                    err_x, err_y = det.err_x, det.err_y
-                    roll_sp = _clamp(err_x * 22.0, -15.0, 15.0)
-                    pitch_sp = _clamp(-err_y * 22.0, -15.0, 15.0)
-                    if det.dist_mm > 0:
-                        approach = -(float(det.dist_mm) - 600.0) / 1000.0 * 10.0
-                        pitch_sp = _clamp(pitch_sp + _clamp(approach, -12.0, 12.0),
-                                          -18.0, 18.0)
-                    yaw_sp = _clamp(err_x * 70.0, -80.0, 80.0)
-                    alt_target = float(self.altitude_layer_mm)
-                    throttle_cmd = self._autonomous_altitude_throttle(dt, alt_target)
+                    self.active_throttle = loop_thr
+                    motors_target = self.mixer.update(
+                        dt, True, False, loop_thr,
+                        0.0, PAYLOAD_LOOP_RATE_DPS, 0.0,
+                        self.roll_deg, self.pitch_deg,
+                        self.roll_rate_dps, self.pitch_rate_dps,
+                        self.yaw_rate_dps,
+                        rate_limit=PAYLOAD_LOOP_RATE_DPS)
                 else:
-                    self.local_guidance = False
-                    now_ms = now * 1000.0
-                    nav_out = self.nav.update(
-                        dt, now_ms, self.tof_mm, tof_all_fresh,
-                        self.yaw_cw_deg, self.altitude_layer_mm)
-                    roll_sp = nav_out.roll_deg
-                    pitch_sp = nav_out.pitch_deg
-                    yaw_sp = nav_out.yaw_rate_dps
-                    throttle_cmd = nav_out.throttle
-                    # Steer toward a target location shared by a neighbour
-                    # over ESP-NOW when the robot itself cannot see it yet.
-                    shared = getattr(self, "_shared_target", None)
-                    if shared is not None and self.nav.state == 1 and \
-                            self.tof_mm[SWARM_TOF_FRONT] != SWARM_TOF_NONE and \
-                            self.tof_mm[SWARM_TOF_FRONT] > NAV_FRONT_SLOW_MM:
-                        dx = shared[0] - self.position[0]
-                        dy = shared[1] - self.position[1]
-                        desired_yaw = math.degrees(math.atan2(-dy, dx))
-                        diff = _wrap_deg(desired_yaw - self.yaw_cw_deg)
-                        if abs(diff) > 12.0:
-                            yaw_sp = _clamp(diff * 1.5, -55.0, 55.0)
-                roll_sp, pitch_sp = add_bumper(True, roll_sp, pitch_sp)
-                if floor_guard and throttle_cmd < FLOOR_GUARD_THROTTLE:
-                    throttle_cmd = FLOOR_GUARD_THROTTLE
-                roll_sp, pitch_sp = self._apply_neighbor_avoidance(
-                    radio, now, True, roll_sp, pitch_sp,
-                    self.roll_deg, self.pitch_deg)
-                self.active_throttle = throttle_cmd
-                sprint = self.training_sprint and not self.training_assess
-                motors_target = self.mixer.update(
-                    dt, True, True, throttle_cmd, roll_sp, pitch_sp, yaw_sp,
-                    self.roll_deg, self.pitch_deg, self.roll_rate_dps,
-                    self.pitch_rate_dps, self.yaw_rate_dps,
-                    pitch_limit=(ATTACK_SPRINT_ANGLE_DEG if sprint
-                                 else MAX_ANGLE_SETPOINT_DEG))
+                    angle_mode = True
+                    det = self.detection
+                    det_fresh = det.found and (now - det.timestamp) <= 0.9
+                    training_waypoint = self.training_target
+                    if training_waypoint is not None:
+                        self.local_guidance = True
+                        roll_sp, pitch_sp, yaw_sp, throttle_cmd = self._training_guidance(
+                            dt, training_waypoint)
+                    elif det_fresh:
+                        self.local_guidance = True
+                        target_flag = True
+                        err_x, err_y = det.err_x, det.err_y
+                        roll_sp = _clamp(err_x * 22.0, -15.0, 15.0)
+                        pitch_sp = _clamp(-err_y * 22.0, -15.0, 15.0)
+                        if det.dist_mm > 0:
+                            approach = -(float(det.dist_mm) - 600.0) / 1000.0 * 10.0
+                            pitch_sp = _clamp(pitch_sp + _clamp(approach, -12.0, 12.0),
+                                              -18.0, 18.0)
+                        yaw_sp = _clamp(err_x * 70.0, -80.0, 80.0)
+                        alt_target = float(self.altitude_layer_mm)
+                        throttle_cmd = self._autonomous_altitude_throttle(dt, alt_target)
+                    else:
+                        self.local_guidance = False
+                        now_ms = now * 1000.0
+                        nav_out = self.nav.update(
+                            dt, now_ms, self.tof_mm, tof_all_fresh,
+                            self.yaw_cw_deg, self.altitude_layer_mm)
+                        roll_sp = nav_out.roll_deg
+                        pitch_sp = nav_out.pitch_deg
+                        yaw_sp = nav_out.yaw_rate_dps
+                        throttle_cmd = nav_out.throttle
+                        # Steer toward a target location shared by a neighbour
+                        # over ESP-NOW when the robot itself cannot see it yet.
+                        shared = getattr(self, "_shared_target", None)
+                        if shared is not None and self.nav.state == 1 and \
+                                self.tof_mm[SWARM_TOF_FRONT] != SWARM_TOF_NONE and \
+                                self.tof_mm[SWARM_TOF_FRONT] > NAV_FRONT_SLOW_MM:
+                            dx = shared[0] - self.position[0]
+                            dy = shared[1] - self.position[1]
+                            desired_yaw = math.degrees(math.atan2(-dy, dx))
+                            diff = _wrap_deg(desired_yaw - self.yaw_cw_deg)
+                            if abs(diff) > 12.0:
+                                yaw_sp = _clamp(diff * 1.5, -55.0, 55.0)
+                    roll_sp, pitch_sp = add_bumper(True, roll_sp, pitch_sp)
+                    if floor_guard and throttle_cmd < FLOOR_GUARD_THROTTLE:
+                        throttle_cmd = FLOOR_GUARD_THROTTLE
+                    roll_sp, pitch_sp = self._apply_neighbor_avoidance(
+                        radio, now, True, roll_sp, pitch_sp,
+                        self.roll_deg, self.pitch_deg)
+                    self.active_throttle = throttle_cmd
+                    sprint = (self.training_sprint and not self.training_assess and
+                              (not self.payload_installed or self.payload_released))
+                    motors_target = self.mixer.update(
+                        dt, True, True, throttle_cmd, roll_sp, pitch_sp, yaw_sp,
+                        self.roll_deg, self.pitch_deg, self.roll_rate_dps,
+                        self.pitch_rate_dps, self.yaw_rate_dps,
+                        pitch_limit=(ATTACK_SPRINT_ANGLE_DEG if sprint
+                                     else MAX_ANGLE_SETPOINT_DEG))
 
         elif self.state in (SWARM_STATE_EMERGENCY_LAND, SWARM_STATE_FS_DESCEND):
             motors_active = True
@@ -1809,12 +1897,124 @@ class VirtualDrone:
         self.battery_mv = self.battery_full_mv
         self.last_tof_time = -1e9
         self.last_control_latency_ms = 0.0
+        self.payload_run = False
+        self.payload_loop_active = False
+        self.payload_released = False
+        self.payload_detonated = False
+        self.payload_release_time = -1e9
         self._read_pose()
         self.update_tof(now)
+        if self.payload_installed:
+            self._remove_pyro_payload()
+            self._spawn_pyro_payload()
         if self.standalone:
             self.state = SWARM_STATE_AUTONOMOUS_SWARM
             self.nav.reset()
             self.state_enter_time = now
+
+    # ------------------------------------------------------ pyro payload
+    def install_pyro_payload(self) -> None:
+        """Install the special pyrotechnic load (enables the toss attack)."""
+        if self.payload_installed and self.payload_body_id >= 0:
+            return
+        self.payload_installed = True
+        self._spawn_pyro_payload()
+
+    def _spawn_pyro_payload(self) -> None:
+        if self.payload_body_id >= 0:
+            return
+        try:
+            col = p.createCollisionShape(
+                p.GEOM_CYLINDER, radius=PAYLOAD_RADIUS, height=PAYLOAD_HEIGHT,
+                physicsClientId=self.client)
+            vis = p.createVisualShape(
+                p.GEOM_CYLINDER, radius=PAYLOAD_RADIUS, length=PAYLOAD_HEIGHT,
+                rgbaColor=(0.86, 0.09, 0.04, 1.0), physicsClientId=self.client)
+            body = p.createMultiBody(
+                baseMass=PAYLOAD_MASS, baseCollisionShapeIndex=col,
+                baseVisualShapeIndex=vis,
+                basePosition=[self.position[0], self.position[1],
+                              self.position[2] + PAYLOAD_MOUNT_Z],
+                physicsClientId=self.client)
+            p.setCollisionFilterGroupMask(body, -1, 8, 0,
+                                          physicsClientId=self.client)
+            cid = p.createConstraint(
+                self.body_id, -1, body, -1, p.JOINT_FIXED, [0, 0, 0],
+                parentFramePosition=[0.0, 0.0, PAYLOAD_MOUNT_Z],
+                childFramePosition=[0.0, 0.0, 0.0],
+                physicsClientId=self.client)
+        except Exception:
+            return
+        self.payload_body_id = body
+        self.payload_constraint_id = cid
+        self.payload_released = False
+        self.payload_detonated = False
+        self.payload_loop_active = False
+        self.payload_loop_start = 0.0
+        self.payload_release_time = -1e9
+
+    def _remove_pyro_payload(self) -> None:
+        try:
+            if self.payload_constraint_id >= 0:
+                p.removeConstraint(self.payload_constraint_id,
+                                   physicsClientId=self.client)
+        except Exception:
+            pass
+        try:
+            if (self.payload_body_id >= 0 and
+                    p.isConnected(physicsClientId=self.client)):
+                p.removeBody(self.payload_body_id, physicsClientId=self.client)
+        except Exception:
+            pass
+        self.payload_constraint_id = -1
+        self.payload_body_id = -1
+        self.payload_loop_active = False
+
+    def start_payload_loop(self, now: float) -> None:
+        """Start the toss: fast pitch loop, payload released on the way up."""
+        if (not self.payload_installed or self.payload_released or
+                self.payload_loop_active):
+            return
+        self.payload_run = False
+        self.payload_loop_active = True
+        self.payload_loop_start = now
+        self.payload_loop_angle = 0.0
+        self.mixer.reset()
+
+    def _release_pyro_payload(self, now: float) -> None:
+        if (not self.payload_installed or self.payload_released or
+                self.payload_body_id < 0):
+            return
+        try:
+            ppos, _ = p.getBasePositionAndOrientation(
+                self.payload_body_id, physicsClientId=self.client)
+        except Exception:
+            self.payload_released = True
+            return
+        rel = (ppos[0] - self.position[0], ppos[1] - self.position[1],
+               ppos[2] - self.position[2])
+        w = self.angular_velocity
+        tang = (w[1] * rel[2] - w[2] * rel[1],
+                w[2] * rel[0] - w[0] * rel[2],
+                w[0] * rel[1] - w[1] * rel[0])
+        vel = (self.velocity[0] + tang[0], self.velocity[1] + tang[1],
+               self.velocity[2] + tang[2])
+        try:
+            if self.payload_constraint_id >= 0:
+                p.removeConstraint(self.payload_constraint_id,
+                                   physicsClientId=self.client)
+        except Exception:
+            pass
+        self.payload_constraint_id = -1
+        try:
+            p.resetBaseVelocity(self.payload_body_id, vel, (0.0, 6.0, 0.0),
+                                physicsClientId=self.client)
+            p.setCollisionFilterGroupMask(self.payload_body_id, -1, 8, 1,
+                                          physicsClientId=self.client)
+        except Exception:
+            pass
+        self.payload_released = True
+        self.payload_release_time = now
 
     def force_dead_hand(self, now: float, triggers_mothership: bool = True) -> None:
         """Latch the 'dead hand' mode: mothership offline, swarm fights on.

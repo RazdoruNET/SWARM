@@ -173,6 +173,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--no-ram-sprint", action="store_true",
                     help="disable the one-way ram sprint (60 deg tilt, 100%% "
                          "throttle on the final aimed leg, ~6.8 m/s impact)")
+    ap.add_argument("--payload", choices=("none", "pyro"), default="none",
+                    help="special payload installed on the drones: 'pyro' = "
+                         "pyrotechnic charge / firecracker delivered by a toss "
+                         "loop (enables the PYRO-RUN attack)")
+    ap.add_argument("--payload-drones", type=int, default=None,
+                    help="how many drones carry the pyro payload (default all)")
     ap.add_argument("--dead-hand", action="store_true",
                     help="start with the mothership offline: the swarm fights "
                          "autonomously on ESP-NOW consensus (dead-hand mode)")
@@ -386,6 +392,7 @@ def run_simulation(args: argparse.Namespace) -> int:
                 "white_flag_found", "white_flags_recognized", "surrendered",
                 "intercepted", "breaches", "mothership_online", "swarm_leader",
                 "sprint_launches", "last_hit_speed_mps", "max_hit_speed_mps",
+                "pyro_launches", "pyro_detonations", "pyro_hits",
             ])
         except OSError as exc:
             log.warning("Cannot open CSV log %s: %s", args.csv_log, exc)
@@ -451,6 +458,14 @@ def run_simulation(args: argparse.Namespace) -> int:
         maze.set_target_position((0.0, 0.0, -10.0))
         for d in drones.values():
             d.mission.flags = 0
+        if args.payload == "pyro":
+            carriers = sorted(drones)
+            if args.payload_drones is not None:
+                carriers = carriers[:max(0, int(args.payload_drones))]
+            for did in carriers:
+                drones[did].install_pyro_payload()
+            print(f"[payload] pyrotechnic charge installed on {len(carriers)} "
+                  f"drone(s): {carriers}")
         print(f"[training] {training.status_text()}")
 
     # ---------------------------------------- swarm intellect / dead-hand mode
@@ -765,6 +780,7 @@ def run_simulation(args: argparse.Namespace) -> int:
                     if training is not None:
                         for did, drone in drones.items():
                             training.check_hits(drone, sim_now)
+                        training.update_pyro(sim_now, drones.values())
                     radio.update(sim_now, drones, target_pos)
                     for did, drone in drones.items():
                         drone.update_contacts(maze, sim_now)
@@ -996,6 +1012,9 @@ def run_simulation(args: argparse.Namespace) -> int:
                             "" if training is None else training.sprint_launches,
                             "" if training is None else f"{training.last_hit_speed:.2f}",
                             "" if training is None else f"{training.max_hit_speed:.2f}",
+                            "" if training is None else training.pyro_launches,
+                            "" if training is None else training.pyro_detonations,
+                            "" if training is None else training.pyro_hits,
                         ])
                     try:
                         csv_file.flush()

@@ -34,6 +34,22 @@ RAM_SPRINT_KEEP_CONE_DEG = 35.0
 RAM_SPRINT_Z_MIN = 0.25
 RAM_SPRINT_Z_MAX = 1.30
 
+# Special pyrotechnic payload delivery ("firecracker" toss).  The drone only
+# uses it when the load is installed (--payload pyro).
+PYRO_LAUNCH_MIN_M = 1.0
+PYRO_LAUNCH_MAX_M = 5.5
+PYRO_LAUNCH_CONE_DEG = 30.0
+PYRO_KEEP_CONE_DEG = 45.0
+PYRO_LOOP_TRIGGER_M = 2.4
+PYRO_LOOP_TRIGGER_CONE_DEG = 15.0
+PYRO_LOOP_TRIGGER_MIN_SPEED = 1.2
+PYRO_LOOP_Z_MIN = 0.60
+PYRO_LOOP_Z_MAX = 1.70
+PYRO_DETONATE_NEAR_M = 0.9
+PYRO_DETONATE_PLANE_M = 0.12
+PYRO_FLIGHT_TIMEOUT_S = 2.5
+PYRO_BLAST_RADIUS_M = 1.6
+
 
 def _wrap_angle(angle: float) -> float:
     while angle > 180.0:
@@ -101,6 +117,10 @@ class TrainingScenario:
         self.sprint_launches = 0
         self.last_hit_speed = 0.0
         self.max_hit_speed = 0.0
+        self.pyro_launches = 0
+        self.pyro_detonations = 0
+        self.pyro_hits = 0
+        self._blasts: List[Tuple[int, float]] = []
         self.mothership_online = True
         self.patrol_paused = False
         self.armed_hits = 0
@@ -293,6 +313,15 @@ class TrainingScenario:
         self.sprint_launches = 0
         self.last_hit_speed = 0.0
         self.max_hit_speed = 0.0
+        self.pyro_launches = 0
+        self.pyro_detonations = 0
+        self.pyro_hits = 0
+        for body_id, _ in self._blasts:
+            try:
+                p.removeBody(body_id, physicsClientId=self.client)
+            except Exception:
+                pass
+        self._blasts.clear()
         self.swarm_task_active = False
         for st in self._guidance.values():
             st["replan_at"] = -1e9
@@ -734,6 +763,11 @@ class TrainingScenario:
 
     def update_attack_sprint(self, drone, mq: Optional[Mannequin]) -> None:
         """Arm the one-way ram sprint only on an aimed, unobstructed leg."""
+        if getattr(drone, "payload_installed", False):
+            # A drone carrying the pyrotechnic load uses the toss attack only,
+            # never the ram sprint (the charge is its one-way weapon).
+            drone.training_sprint = False
+            return
         if (not self.ram_sprint or mq is None or drone.training_assess or
                 not self.is_threat(mq)):
             drone.training_sprint = False
@@ -764,6 +798,129 @@ class TrainingScenario:
         self.sprint_launches += 1
         print(f"[TRAINING] RAM-SPRINT d{drone.drone_id} -> mannequin "
               f"#{mq.mannequin_id} at {dist:.1f} m", flush=True)
+
+    def update_payload_attack(self, drone, mq: Optional[Mannequin],
+                              sim_now: float) -> None:
+        """Guided delivery run for drones carrying the pyrotechnic payload."""
+        if not getattr(drone, "payload_installed", False):
+            drone.payload_run = False
+            return
+        if drone.payload_released or drone.payload_detonated:
+            drone.payload_run = False
+            return
+        if drone.payload_loop_active:
+            return
+        if mq is None or drone.training_assess or not self.is_threat(mq):
+            drone.payload_run = False
+            return
+        dx = mq.x - drone.position[0]
+        dy = mq.y - drone.position[1]
+        dist = math.hypot(dx, dy)
+        yaw_des = math.degrees(math.atan2(-dy, dx))
+        yaw_err = abs(_wrap_angle(yaw_des - drone.yaw_cw_deg))
+        if not drone.payload_run:
+            if not (PYRO_LAUNCH_MIN_M <= dist <= PYRO_LAUNCH_MAX_M):
+                return
+            if yaw_err > PYRO_LAUNCH_CONE_DEG:
+                return
+            if not (0.3 <= drone.position[2] <= 1.7):
+                return
+            if not self._clear_line(drone, mq):
+                return
+            drone.payload_run = True
+            self.pyro_launches += 1
+            print(f"[TRAINING] PYRO-RUN d{drone.drone_id} -> mannequin "
+                  f"#{mq.mannequin_id} at {dist:.1f} m", flush=True)
+        drone.training_target = (mq.x, mq.y, 0.55)
+        if (dist > PYRO_LAUNCH_MAX_M or yaw_err > PYRO_KEEP_CONE_DEG or
+                not self._clear_line(drone, mq)):
+            drone.payload_run = False
+            return
+        speed = math.hypot(drone.velocity[0], drone.velocity[1])
+        if (dist <= PYRO_LOOP_TRIGGER_M and
+                yaw_err <= PYRO_LOOP_TRIGGER_CONE_DEG and
+                speed >= PYRO_LOOP_TRIGGER_MIN_SPEED and
+                PYRO_LOOP_Z_MIN <= drone.position[2] <= PYRO_LOOP_Z_MAX):
+            drone.start_payload_loop(sim_now)
+            print(f"[TRAINING] PYRO-LOOP d{drone.drone_id} at {dist:.1f} m "
+                  f"v={speed:.1f} m/s", flush=True)
+
+    def update_pyro(self, sim_now: float, drones) -> None:
+        """Detonate released pyrotechnic payloads and expire blast visuals."""
+        if self._blasts:
+            for body_id, expire in list(self._blasts):
+                if sim_now >= expire:
+                    try:
+                        p.removeBody(body_id, physicsClientId=self.client)
+                    except Exception:
+                        pass
+                    self._blasts.remove((body_id, expire))
+        for drone in drones:
+            if (not getattr(drone, "payload_installed", False) or
+                    not drone.payload_released or drone.payload_detonated or
+                    drone.payload_body_id < 0):
+                continue
+            try:
+                ppos, _ = p.getBasePositionAndOrientation(
+                    drone.payload_body_id, physicsClientId=self.client)
+            except Exception:
+                continue
+            age = sim_now - drone.payload_release_time
+            trigger = None
+            for mq in self.mannequins:
+                if not self.is_threat(mq):
+                    continue
+                if (math.hypot(ppos[0] - mq.x, ppos[1] - mq.y) <=
+                        PYRO_DETONATE_NEAR_M and -0.1 <= ppos[2] <= 2.0):
+                    trigger = ppos
+                    break
+            if trigger is None:
+                wall_hit = False
+                try:
+                    wall_hit = bool(p.getContactPoints(
+                        bodyA=drone.payload_body_id,
+                        physicsClientId=self.client))
+                except Exception:
+                    pass
+                if (ppos[2] <= PYRO_DETONATE_PLANE_M or wall_hit or
+                        age >= PYRO_FLIGHT_TIMEOUT_S):
+                    trigger = ppos
+            if trigger is None:
+                continue
+            self._detonate_pyro(drone, trigger, sim_now)
+
+    def _detonate_pyro(self, drone, point, sim_now: float) -> None:
+        drone.payload_detonated = True
+        try:
+            p.removeBody(drone.payload_body_id, physicsClientId=self.client)
+        except Exception:
+            pass
+        drone.payload_body_id = -1
+        drone.payload_constraint_id = -1
+        drone.payload_run = False
+        self.pyro_detonations += 1
+        try:
+            vis = p.createVisualShape(
+                p.GEOM_SPHERE, radius=PYRO_BLAST_RADIUS_M,
+                rgbaColor=(1.0, 0.55, 0.05, 0.35),
+                physicsClientId=self.client)
+            body = p.createMultiBody(
+                baseMass=0, baseCollisionShapeIndex=-1,
+                baseVisualShapeIndex=vis, basePosition=list(point),
+                physicsClientId=self.client)
+            self._blasts.append((body, sim_now + 0.35))
+        except Exception:
+            pass
+        hit_count = 0
+        for mq in list(self.mannequins):
+            if not self.is_threat(mq):
+                continue
+            if math.hypot(point[0] - mq.x, point[1] - mq.y) <= PYRO_BLAST_RADIUS_M:
+                hit_count += 1
+                self._register_hit(drone, mq, sim_now, 0.0, 0.0, source="PYRO")
+        print(f"[TRAINING] PYRO-DETONATION d{drone.drone_id} at "
+              f"({point[0]:+.2f},{point[1]:+.2f},{point[2]:.2f}) "
+              f"blast={PYRO_BLAST_RADIUS_M:.1f}m hits={hit_count}", flush=True)
 
     def guide_drone(self, drone, sim_now: float) -> None:
         """Set ``drone.training_target`` to the next waypoint / mannequin."""
@@ -799,6 +956,7 @@ class TrainingScenario:
                 drone.training_assess = True
                 drone.training_chase = False
                 drone.training_sprint = False
+                drone.payload_run = False
                 drone.training_target = (current_mq.x, current_mq.y, 0.55)
                 self.swarm_task_active = False
                 return
@@ -851,6 +1009,7 @@ class TrainingScenario:
                 drone.training_assess = False
                 drone.training_chase = False
                 drone.training_sprint = False
+                drone.payload_run = False
                 state["target_id"] = None
                 state["target_cell"] = None
                 state["waypoints"] = []
@@ -883,6 +1042,7 @@ class TrainingScenario:
             drone.training_assess = False
             drone.training_chase = False
             drone.training_sprint = False
+            drone.payload_run = False
             return
 
         drone.training_assess = False
@@ -901,11 +1061,13 @@ class TrainingScenario:
             drone.training_chase = False
             # The sprint may fire from the corridor approach as soon as the
             # mannequin is close and in clear view.
+            self.update_payload_attack(drone, target_mq, sim_now)
             self.update_attack_sprint(drone, target_mq)
         else:
             # Final leg: chase the moving armed mannequin and ram it.
             drone.training_target = (target_mq.x, target_mq.y, 0.55)
             drone.training_chase = True
+            self.update_payload_attack(drone, target_mq, sim_now)
             self.update_attack_sprint(drone, target_mq)
 
     # ------------------------------------------------------------ hits/score
@@ -933,48 +1095,66 @@ class TrainingScenario:
                     hit = True
             if not hit:
                 continue
-            self.armed_hits += 1
-            mq.hits += 1
-            self.last_hit_time = sim_now
             hit_speed = math.sqrt(sum(v * v for v in drone.velocity))
-            self.last_hit_speed = hit_speed
-            self.max_hit_speed = max(self.max_hit_speed, hit_speed)
             hit_energy = 0.5 * float(getattr(drone, "mass", 0.42)) * hit_speed * hit_speed
+            self._register_hit(drone, mq, sim_now, hit_speed, hit_energy,
+                               source="RAM")
+
+    def _register_hit(self, drone, mq: Mannequin, sim_now: float,
+                      hit_speed: float, hit_energy: float,
+                      source: str = "RAM") -> None:
+        self.armed_hits += 1
+        mq.hits += 1
+        self.last_hit_time = sim_now
+        self.last_hit_speed = hit_speed
+        self.max_hit_speed = max(self.max_hit_speed, hit_speed)
+        if source == "PYRO":
+            self.pyro_hits += 1
             if self.assault:
                 self.intercepted += 1
                 self.last_hit_text = (
-                    f"INTERCEPTED attacker #{mq.mannequin_id} "
-                    f"d{drone.drone_id} v={hit_speed:.1f}m/s "
-                    f"E={hit_energy:.1f}J total={self.intercepted} "
+                    f"PYRO-INTERCEPTED attacker #{mq.mannequin_id} "
+                    f"d{drone.drone_id} total={self.intercepted} "
                     f"breaches={self.breaches}")
             else:
                 self.last_hit_text = (
-                    f"HIT armed mannequin #{mq.mannequin_id} "
-                    f"v={hit_speed:.1f}m/s E={hit_energy:.1f}J "
+                    f"PYRO-HIT mannequin #{mq.mannequin_id} "
                     f"total={self.armed_hits}")
-            print(f"[TRAINING] {self.last_hit_text}", flush=True)
-            mq.cooldown_until = sim_now + 0.6
-            if self.assault:
-                # The neutralised attacker is replaced by a new wave from the
-                # perimeter; it re-forms there for a short delay before
-                # advancing again, so the swarms sees distinct assault waves.
-                self._respawn_attacker(
-                    mq, sim_now,
-                    avoid_xy=(drone.position[0], drone.position[1]))
-                mq.down = True
-                mq.down_until = sim_now + 3.0
-            else:
-                # Respawn the struck mannequin far from the drone so the next
-                # target is a new armed mannequin.
-                cell = self._pick_cell(
-                    None, set(), 0,
-                    avoid_xy=(drone.position[0], drone.position[1]),
-                    min_dist_m=3.5,
-                )
-                self.teleport_mannequin(mq, cell)
-                # Invalidate the guidance cache so the drone picks a new target.
-                for st in self._guidance.values():
-                    st["replan_at"] = -1e9
+        elif self.assault:
+            self.intercepted += 1
+            self.last_hit_text = (
+                f"INTERCEPTED attacker #{mq.mannequin_id} "
+                f"d{drone.drone_id} v={hit_speed:.1f}m/s "
+                f"E={hit_energy:.1f}J total={self.intercepted} "
+                f"breaches={self.breaches}")
+        else:
+            self.last_hit_text = (
+                f"HIT armed mannequin #{mq.mannequin_id} "
+                f"v={hit_speed:.1f}m/s E={hit_energy:.1f}J "
+                f"total={self.armed_hits}")
+        print(f"[TRAINING] {self.last_hit_text}", flush=True)
+        mq.cooldown_until = sim_now + 0.6
+        if self.assault:
+            # The neutralised attacker is replaced by a new wave from the
+            # perimeter; it re-forms there for a short delay before
+            # advancing again, so the swarms sees distinct assault waves.
+            self._respawn_attacker(
+                mq, sim_now,
+                avoid_xy=(drone.position[0], drone.position[1]))
+            mq.down = True
+            mq.down_until = sim_now + 3.0
+        else:
+            # Respawn the struck mannequin far from the drone so the next
+            # target is a new armed mannequin.
+            cell = self._pick_cell(
+                None, set(), 0,
+                avoid_xy=(drone.position[0], drone.position[1]),
+                min_dist_m=3.5,
+            )
+            self.teleport_mannequin(mq, cell)
+            # Invalidate the guidance cache so the drone picks a new target.
+            for st in self._guidance.values():
+                st["replan_at"] = -1e9
 
     def status_text(self) -> str:
         threats = sum(1 for m in self.mannequins if self.is_threat(m))
@@ -995,7 +1175,8 @@ class TrainingScenario:
                 f"flag_recognized={recognized} hits={self.armed_hits} "
                 f"sprints={self.sprint_launches} "
                 f"hit_v={self.last_hit_speed:.1f}/"
-                f"{self.max_hit_speed:.1f}mps ")
+                f"{self.max_hit_speed:.1f}mps "
+                f"pyro={self.pyro_detonations}/{self.pyro_hits} ")
         if self.assault:
             progress = 0.0
             for m in self.mannequins:
