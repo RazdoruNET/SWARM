@@ -10,6 +10,8 @@
 | `export_to_firmware.py` | Экспорт обученных CEM-политик и настроек роя из `sim/models/` в заголовки прошивки + хостовая верификация (`--verify`). | `python3 tools/export_to_firmware.py --list` |
 | `export_cnn_to_firmware.py` | Экспорт обученной white-flag CNN из `sim/models/white_flag_cnn.npz` в `firmware/cam/include/edge_cnn_data.h` + хост-сверка C++/numpy. | `python3 tools/export_cnn_to_firmware.py` |
 | `capture_screenshots.py` | Рендер галереи скриншотов всех процедурных сцен (top/third/fpv + contact sheets). | `python3 tools/capture_screenshots.py --size 1280x720` |
+| `room_breach_video.py` | Сценарий «вторжение в охраняемое помещение»: 30 с тишины, падение дверей на 31-й с, 3 манекена; 4 отдельных видео (вид сверху + 3 POV) и контакт-лист, 1:1 скорость. | `python3 tools/room_breach_video.py --quiet 30 --breach 31 --duration 40` |
+| `swarm_battle_video.py` | Большое здание с комнатами: вход врагов на 3-й с, убегающий хозяин, стрелок + фланкер + бегун, дроны (тараны/пиро/электрошок), матка роя в дальней комнате уничтожается выстрелом; 7 видео + контакт-лист, 1:1 скорость. | `python3 tools/swarm_battle_video.py --fps 15 --panel 480x270` |
 
 По умолчанию `capture_screenshots.py` пишет в `sim/screenshots`, а
 `export_to_firmware.py` читает `sim/models` и обновляет
