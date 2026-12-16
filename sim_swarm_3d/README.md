@@ -224,6 +224,20 @@ python sim_runner.py --training --maze labyrinth_1 --mannequins 4 --armed-ratio 
 python sim_runner.py --assault --maze labyrinth_1 --mannequins 5
 ```
 
+**Ram sprint (one-way attack).** On the final straight leg the autopilot may
+leave the 45° `ANGLE`-mode limit: when an armed mannequin is 0.6–5 m away,
+inside a 15° forward cone and in clear line of sight (raycast drone nose →
+torso), the drone tilts to **60°**, runs 100 % throttle and flies straight at
+the target (`RAM-SPRINT` line in the log, `sprints=` counter). 60° is the
+level-flight ceiling for T/W = 2 (`T_max·cos60° = mg`), which yields a
+measured top impact speed of ~6.4–6.8 m/s (24.5 km/h, 9.7 J, momentum
+2.85 kg·m/s) after ~2.6 m of run; hits on shorter runs are slower (e.g.
+1.5 m → ~5.4 m/s). Every hit now logs `v=<m/s> E=<J>` and the console/CSV
+show `hit_v=<last>/<max> m/s` (`last_hit_speed_mps`, `max_hit_speed_mps`,
+`sprint_launches`). The sprint aborts if the target leaves the 35° cone, the
+line of sight breaks or the drone leaves the 0.1–1.9 m altitude band.
+`--no-ram-sprint` restores the old 1.6 m/s chase.
+
 Training hotkeys: `M` teleports the next mannequin to a random cell,
 `T` scatters all mannequins, `P` pauses/resumes patrol, `W` triggers weapon
 drop/white flag on the nearest armed mannequin, `R` respawns the swarm and
@@ -232,7 +246,8 @@ restarts the assault waves.  The console and overlay show mode
 `flag_recognized`, `hits`; in assault mode also `intercepted`, `breached`,
 `waves` and the attackers' `threat_progress` toward the building core.  The
 CSV log contains `armed_hits`, `white_flag_found`, `white_flags_recognized`,
-`surrendered`, `intercepted` and `breaches` columns.
+`surrendered`, `intercepted`, `breaches`, `sprint_launches`,
+`last_hit_speed_mps` and `max_hit_speed_mps` columns.
 
 ### Training pipeline: learned vision + learned defense policy
 

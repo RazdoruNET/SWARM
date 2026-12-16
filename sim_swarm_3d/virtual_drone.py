@@ -95,6 +95,10 @@ MOTOR_IDLE = 50
 MOTOR_MAX = 1000
 MAX_ANGLE_SETPOINT_DEG = 45.0
 MAX_RATE_SETPOINT_DPS = 250.0
+# One-way ramming attack: the final straight leg may tilt to 60 deg at full
+# throttle.  60 deg is the level-flight ceiling for T/W = 2
+# (T_max * cos(60 deg) = mg); steeper tilts sink and lose aiming stability.
+ATTACK_SPRINT_ANGLE_DEG = 60.0
 
 BUMPER_D0_MM = 450.0
 BUMPER_D_MIN_MM = 30.0
@@ -350,14 +354,15 @@ class PidMixer:
                throttle_cmd: float, roll_cmd: float, pitch_cmd: float,
                yaw_cmd: float, roll_deg: float, pitch_deg: float,
                roll_rate_dps: float, pitch_rate_dps: float,
-               yaw_rate_dps: float) -> List[int]:
+               yaw_rate_dps: float,
+               pitch_limit: float = MAX_ANGLE_SETPOINT_DEG) -> List[int]:
         if not motors_active:
             self.reset()
             return [0, 0, 0, 0]
 
         if angle_mode:
             roll_sp = _clamp(roll_cmd, -MAX_ANGLE_SETPOINT_DEG, MAX_ANGLE_SETPOINT_DEG)
-            pitch_sp = _clamp(pitch_cmd, -MAX_ANGLE_SETPOINT_DEG, MAX_ANGLE_SETPOINT_DEG)
+            pitch_sp = _clamp(pitch_cmd, -pitch_limit, pitch_limit)
             roll_rate_sp = self.angle_roll.update(roll_sp, roll_deg, dt)
             pitch_rate_sp = self.angle_pitch.update(pitch_sp, pitch_deg, dt)
         else:
@@ -640,6 +645,7 @@ class VirtualDrone:
         self.training_target: Optional[Tuple[float, float, float]] = None
         self.training_chase = False
         self.training_assess = False
+        self.training_sprint = False
         self.policy_weights = None       # learned linear defense policy (3 x 10)
         self.white_flag = WhiteFlagDetection()
         self.dead_hand = False
@@ -1317,6 +1323,17 @@ class VirtualDrone:
         yaw_err = _wrap_deg(yaw_des - self.yaw_cw_deg)
         vel = self.velocity
 
+        if self.training_sprint and not self.training_assess:
+            # One-way ramming sprint: nose onto the target at the full 60 deg
+            # attack tilt, 100 % throttle, straight at the target point.
+            inv = 1.0 / max(dist, 1e-3)
+            t_fwd = (dx * self.forward[0] + dy * self.forward[1]) * inv
+            t_right = -(dx * self.left[0] + dy * self.left[1]) * inv
+            yaw_sp = _clamp(yaw_err * 4.0, -140.0, 140.0)
+            pitch_sp = -ATTACK_SPRINT_ANGLE_DEG * _clamp(t_fwd * 2.0, 0.0, 1.0)
+            roll_sp = _clamp(t_right * 55.0, -25.0, 25.0)
+            return roll_sp, pitch_sp, yaw_sp, float(MOTOR_MAX)
+
         if self.training_assess:
             # Abort engagement: hold a standoff distance and point the FPV
             # camera at the mannequin so the white-flag detector can assess it.
@@ -1541,10 +1558,13 @@ class VirtualDrone:
                     radio, now, True, roll_sp, pitch_sp,
                     self.roll_deg, self.pitch_deg)
                 self.active_throttle = throttle_cmd
+                sprint = self.training_sprint and not self.training_assess
                 motors_target = self.mixer.update(
                     dt, True, True, throttle_cmd, roll_sp, pitch_sp, yaw_sp,
                     self.roll_deg, self.pitch_deg, self.roll_rate_dps,
-                    self.pitch_rate_dps, self.yaw_rate_dps)
+                    self.pitch_rate_dps, self.yaw_rate_dps,
+                    pitch_limit=(ATTACK_SPRINT_ANGLE_DEG if sprint
+                                 else MAX_ANGLE_SETPOINT_DEG))
 
         elif self.state in (SWARM_STATE_EMERGENCY_LAND, SWARM_STATE_FS_DESCEND):
             motors_active = True
@@ -1776,6 +1796,9 @@ class VirtualDrone:
         self.detection = TargetDetection()
         self.target_found_flag = False
         self.local_guidance = False
+        self.training_chase = False
+        self.training_assess = False
+        self.training_sprint = False
         self.dead_hand = False
         self.dead_hand_since = 0.0
         self.autonomous_role = SWARM_ROLE_AUTONOMOUS_SEARCH

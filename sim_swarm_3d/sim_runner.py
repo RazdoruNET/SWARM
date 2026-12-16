@@ -170,6 +170,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--assault-headstart", type=float, default=0.35,
                     help="fraction of the route attackers already advanced at "
                          "start / after R (0 = start from the perimeter)")
+    ap.add_argument("--no-ram-sprint", action="store_true",
+                    help="disable the one-way ram sprint (60 deg tilt, 100%% "
+                         "throttle on the final aimed leg, ~6.8 m/s impact)")
     ap.add_argument("--dead-hand", action="store_true",
                     help="start with the mothership offline: the swarm fights "
                          "autonomously on ESP-NOW consensus (dead-hand mode)")
@@ -382,6 +385,7 @@ def run_simulation(args: argparse.Namespace) -> int:
                 "target_onboard_s", "target_server_s", "armed_hits",
                 "white_flag_found", "white_flags_recognized", "surrendered",
                 "intercepted", "breaches", "mothership_online", "swarm_leader",
+                "sprint_launches", "last_hit_speed_mps", "max_hit_speed_mps",
             ])
         except OSError as exc:
             log.warning("Cannot open CSV log %s: %s", args.csv_log, exc)
@@ -440,6 +444,7 @@ def run_simulation(args: argparse.Namespace) -> int:
             surrender_distance=args.surrender_distance,
             assault=args.assault,
             assault_headstart=args.assault_headstart,
+            ram_sprint=not args.no_ram_sprint,
         )
         # The training autopilot supplies the target; disable the HSV cube
         # detector and hide the normal target cube below the floor.
@@ -469,8 +474,6 @@ def run_simulation(args: argparse.Namespace) -> int:
             training.mothership_online = False
             for d in drones.values():
                 d.force_dead_hand(time.monotonic())
-                if policy_deadhand is not None:
-                    d.policy_weights = policy_deadhand.copy()
             print("[DEAD-HAND] mothership offline from start: swarm fights "
                   "autonomously (ESP-NOW consensus, sector patrol, white flag)")
         elif swarm_cfg_path:
@@ -527,6 +530,9 @@ def run_simulation(args: argparse.Namespace) -> int:
     policy_weights = policy_online if policy_online is not None else policy_deadhand
     for d in drones.values():
         d.policy_weights = None if policy_weights is None else policy_weights.copy()
+    if training is not None and args.dead_hand and policy_deadhand is not None:
+        for d in drones.values():
+            d.policy_weights = policy_deadhand.copy()
 
     start_wall = time.monotonic()
     if args.standalone:
@@ -987,6 +993,9 @@ def run_simulation(args: argparse.Namespace) -> int:
                             ("" if (training is None or mothership_online or
                                     swarm_mind is None)
                              else swarm_mind.leader_id),
+                            "" if training is None else training.sprint_launches,
+                            "" if training is None else f"{training.last_hit_speed:.2f}",
+                            "" if training is None else f"{training.max_hit_speed:.2f}",
                         ])
                     try:
                         csv_file.flush()

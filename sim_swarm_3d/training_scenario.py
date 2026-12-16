@@ -24,6 +24,25 @@ from typing import Deque, Dict, List, Optional, Sequence, Set, Tuple
 
 import pybullet as p
 
+# One-way ramming sprint: enabled only on the short final straight leg while
+# the target is inside a narrow forward cone and line of sight is clear.
+RAM_SPRINT_MIN_M = 0.6
+RAM_SPRINT_MAX_M = 5.0
+RAM_SPRINT_KEEP_MAX_M = 6.5
+RAM_SPRINT_LAUNCH_CONE_DEG = 15.0
+RAM_SPRINT_KEEP_CONE_DEG = 35.0
+RAM_SPRINT_Z_MIN = 0.25
+RAM_SPRINT_Z_MAX = 1.30
+
+
+def _wrap_angle(angle: float) -> float:
+    while angle > 180.0:
+        angle -= 360.0
+    while angle <= -180.0:
+        angle += 360.0
+    return angle
+
+
 ARMED_TORSO_RGBA = (0.78, 0.12, 0.08, 1.0)
 ARMED_WEAPON_RGBA = (0.10, 0.10, 0.12, 1.0)
 ARMED_HEAD_RGBA = (0.72, 0.56, 0.42, 1.0)
@@ -69,7 +88,8 @@ class TrainingScenario:
                  mannequin_speed: float = 0.55,
                  surrender_distance: float = 2.0,
                  assault: bool = False,
-                 assault_headstart: float = 0.35) -> None:
+                 assault_headstart: float = 0.35,
+                 ram_sprint: bool = True) -> None:
         self.client = client
         self.maze = maze
         self.rng = rng or random.Random(4242)
@@ -77,6 +97,10 @@ class TrainingScenario:
         self.surrender_distance = float(surrender_distance)
         self.assault = bool(assault)
         self.assault_headstart = float(max(0.0, min(0.8, assault_headstart)))
+        self.ram_sprint = bool(ram_sprint)
+        self.sprint_launches = 0
+        self.last_hit_speed = 0.0
+        self.max_hit_speed = 0.0
         self.mothership_online = True
         self.patrol_paused = False
         self.armed_hits = 0
@@ -266,6 +290,9 @@ class TrainingScenario:
         self.intercepted = 0
         self.armed_hits = 0
         self.assault_waves = 0
+        self.sprint_launches = 0
+        self.last_hit_speed = 0.0
+        self.max_hit_speed = 0.0
         self.swarm_task_active = False
         for st in self._guidance.values():
             st["replan_at"] = -1e9
@@ -689,6 +716,55 @@ class TrainingScenario:
             st["replan_at"] = -1e9
         return True
 
+    def _clear_line(self, drone, mq: Mannequin) -> bool:
+        """Raycast from the drone nose to the mannequin torso."""
+        fwd = getattr(drone, "forward", (1.0, 0.0, 0.0))
+        start = (drone.position[0] + fwd[0] * 0.22,
+                 drone.position[1] + fwd[1] * 0.22,
+                 max(0.15, drone.position[2]))
+        end = (mq.x, mq.y, 1.0)
+        try:
+            res = p.rayTest(list(start), list(end), physicsClientId=self.client)
+        except Exception:
+            return True
+        if not res:
+            return True
+        hit_id = res[0][0]
+        return hit_id in (-1, mq.body_id)
+
+    def update_attack_sprint(self, drone, mq: Optional[Mannequin]) -> None:
+        """Arm the one-way ram sprint only on an aimed, unobstructed leg."""
+        if (not self.ram_sprint or mq is None or drone.training_assess or
+                not self.is_threat(mq)):
+            drone.training_sprint = False
+            return
+        dx = mq.x - drone.position[0]
+        dy = mq.y - drone.position[1]
+        dist = math.hypot(dx, dy)
+        yaw_des = math.degrees(math.atan2(-dy, dx))
+        yaw_err = abs(_wrap_angle(yaw_des - drone.yaw_cw_deg))
+        if drone.training_sprint:
+            drone.training_target = (mq.x, mq.y, 0.55)
+            if (dist > RAM_SPRINT_KEEP_MAX_M or
+                    yaw_err > RAM_SPRINT_KEEP_CONE_DEG or
+                    not (0.1 <= drone.position[2] <= 1.9) or
+                    not self._clear_line(drone, mq)):
+                drone.training_sprint = False
+            return
+        if not (RAM_SPRINT_MIN_M <= dist <= RAM_SPRINT_MAX_M):
+            return
+        if yaw_err > RAM_SPRINT_LAUNCH_CONE_DEG:
+            return
+        if not (RAM_SPRINT_Z_MIN <= drone.position[2] <= RAM_SPRINT_Z_MAX):
+            return
+        if not self._clear_line(drone, mq):
+            return
+        drone.training_sprint = True
+        drone.training_target = (mq.x, mq.y, 0.55)
+        self.sprint_launches += 1
+        print(f"[TRAINING] RAM-SPRINT d{drone.drone_id} -> mannequin "
+              f"#{mq.mannequin_id} at {dist:.1f} m", flush=True)
+
     def guide_drone(self, drone, sim_now: float) -> None:
         """Set ``drone.training_target`` to the next waypoint / mannequin."""
         did = drone.drone_id
@@ -722,6 +798,7 @@ class TrainingScenario:
                 # white flag visually before deciding mannequin is non-threat.
                 drone.training_assess = True
                 drone.training_chase = False
+                drone.training_sprint = False
                 drone.training_target = (current_mq.x, current_mq.y, 0.55)
                 self.swarm_task_active = False
                 return
@@ -773,6 +850,7 @@ class TrainingScenario:
                 drone.training_target = None
                 drone.training_assess = False
                 drone.training_chase = False
+                drone.training_sprint = False
                 state["target_id"] = None
                 state["target_cell"] = None
                 state["waypoints"] = []
@@ -804,6 +882,7 @@ class TrainingScenario:
             drone.training_target = None
             drone.training_assess = False
             drone.training_chase = False
+            drone.training_sprint = False
             return
 
         drone.training_assess = False
@@ -820,10 +899,14 @@ class TrainingScenario:
             wx, wy = waypoints[wp_index]
             drone.training_target = (wx, wy, 0.55)
             drone.training_chase = False
+            # The sprint may fire from the corridor approach as soon as the
+            # mannequin is close and in clear view.
+            self.update_attack_sprint(drone, target_mq)
         else:
             # Final leg: chase the moving armed mannequin and ram it.
             drone.training_target = (target_mq.x, target_mq.y, 0.55)
             drone.training_chase = True
+            self.update_attack_sprint(drone, target_mq)
 
     # ------------------------------------------------------------ hits/score
     def check_hits(self, drone, sim_now: float) -> None:
@@ -853,15 +936,22 @@ class TrainingScenario:
             self.armed_hits += 1
             mq.hits += 1
             self.last_hit_time = sim_now
+            hit_speed = math.sqrt(sum(v * v for v in drone.velocity))
+            self.last_hit_speed = hit_speed
+            self.max_hit_speed = max(self.max_hit_speed, hit_speed)
+            hit_energy = 0.5 * float(getattr(drone, "mass", 0.42)) * hit_speed * hit_speed
             if self.assault:
                 self.intercepted += 1
                 self.last_hit_text = (
                     f"INTERCEPTED attacker #{mq.mannequin_id} "
-                    f"d{drone.drone_id} total={self.intercepted} "
+                    f"d{drone.drone_id} v={hit_speed:.1f}m/s "
+                    f"E={hit_energy:.1f}J total={self.intercepted} "
                     f"breaches={self.breaches}")
             else:
                 self.last_hit_text = (
-                    f"HIT armed mannequin #{mq.mannequin_id} total={self.armed_hits}")
+                    f"HIT armed mannequin #{mq.mannequin_id} "
+                    f"v={hit_speed:.1f}m/s E={hit_energy:.1f}J "
+                    f"total={self.armed_hits}")
             print(f"[TRAINING] {self.last_hit_text}", flush=True)
             mq.cooldown_until = sim_now + 0.6
             if self.assault:
@@ -902,7 +992,10 @@ class TrainingScenario:
             mode = "IDLE"
         text = (f"TRAINING mode={mode} mannequins={len(self.mannequins)} "
                 f"threats={threats} surrendered={surrendered} "
-                f"flag_recognized={recognized} hits={self.armed_hits} ")
+                f"flag_recognized={recognized} hits={self.armed_hits} "
+                f"sprints={self.sprint_launches} "
+                f"hit_v={self.last_hit_speed:.1f}/"
+                f"{self.max_hit_speed:.1f}mps ")
         if self.assault:
             progress = 0.0
             for m in self.mannequins:
