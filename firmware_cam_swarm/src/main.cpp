@@ -667,14 +667,25 @@ static SwarmLocalState buildSwarmLocalState(bool server_fresh, bool autonomous,
     }
     const SharedDetection det = getDetection();
     const bool det_fresh = det.found && (uint32_t)(now - det.ms) <= 300u;
+    MissionTargetPacket mission_cfg;
+    const bool have_mission_cfg = getMissionTarget(mission_cfg);
+    const bool mapping_phase =
+        have_mission_cfg && (mission_cfg.flags & TARGET_CFG_FLAG_MAPPING) != 0;
+    const bool lost_neighbor = swarm.anyNeighborLost();
 
     s.role = SWARM_ROLE_SEARCH;
     if (emergency) {
         s.role = SWARM_ROLE_EMERGENCY_LAND;
         s.beacon_flags |= BEACON_FLAG_EMERGENCY_LAND;
     } else if (autonomous) {
-        s.role = det_fresh ? SWARM_ROLE_AUTONOMOUS_TRACK
-                           : SWARM_ROLE_AUTONOMOUS_SEARCH;
+        if (!det_fresh && mapping_phase) {
+            s.role = SWARM_ROLE_AUTONOMOUS_MAPPING;
+        } else if (!det_fresh && lost_neighbor) {
+            s.role = SWARM_ROLE_AUTONOMOUS_RECON;
+        } else {
+            s.role = det_fresh ? SWARM_ROLE_AUTONOMOUS_TRACK
+                               : SWARM_ROLE_AUTONOMOUS_SEARCH;
+        }
         s.beacon_flags |= BEACON_FLAG_AUTONOMOUS;
     } else {
         s.role = det_fresh ? SWARM_ROLE_TRACK : SWARM_ROLE_SEARCH;
@@ -709,7 +720,13 @@ static SwarmLocalState buildSwarmLocalState(bool server_fresh, bool autonomous,
     if (emergency) {
         mode_bits = SWARM_MISSION_MODE_EMERGENCY;
     } else if (autonomous) {
-        mode_bits = SWARM_MISSION_MODE_AUTONOMOUS;
+        if (!det_fresh && mapping_phase) {
+            mode_bits = SWARM_MISSION_MODE_MAPPING;
+        } else if (!det_fresh && lost_neighbor) {
+            mode_bits = SWARM_MISSION_MODE_RECON;
+        } else {
+            mode_bits = SWARM_MISSION_MODE_AUTONOMOUS;
+        }
     }
     s.mission_mode_flags = mode_bits;
     if (det_fresh) {

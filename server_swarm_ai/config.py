@@ -30,6 +30,7 @@ from protocol import (
     TARGET_TYPE_HSV_COLOR,
     TARGET_TYPE_ARUCO,
     TARGET_CFG_FLAG_ENABLED,
+    TARGET_CFG_FLAG_MAPPING,
 )
 
 
@@ -179,6 +180,15 @@ class Config:
     mission_sync_period_s: float = _env_float("SWARM_MISSION_PERIOD", 2.0)
     drone_offline_timeout_s: float = _env_float("SWARM_OFFLINE_TIMEOUT", 5.0)
 
+    # ------------------------------------------------------------ mapping map
+    # Global occupancy map fused from telemetry ToF + dead reckoning.
+    map_enabled: bool = os.environ.get("SWARM_MAP", "1") != "0"
+    map_cell_m: float = _env_float("SWARM_MAP_CELL_M", 0.5)
+    map_range_m: float = _env_float("SWARM_MAP_RANGE_M", 4.0)
+    # When set, drones are told to run the pre-deployment mapping sweep
+    # (TARGET_CFG_FLAG_MAPPING in MissionTargetPacket).
+    mapping_mode: bool = os.environ.get("SWARM_MAPPING", "0") == "1"
+
     # ------------------------------------------------------------------- HUD
     hud_enabled: bool = os.environ.get("SWARM_HUD", "1") != "0"
     hud_fps: float = _env_float("SWARM_HUD_FPS", 20.0)
@@ -187,10 +197,13 @@ class Config:
     hud_max_drones: int = _env_int("SWARM_HUD_MAX_DRONES", 5)
 
     def build_mission_target(self, drone_id: int = SWARM_DRONE_ID_BROADCAST) -> MissionTargetPacket:
+        flags = TARGET_CFG_FLAG_ENABLED
+        if self.mapping_mode:
+            flags |= TARGET_CFG_FLAG_MAPPING
         return MissionTargetPacket(
             drone_id=drone_id,
             target_type=self.target_type,
-            flags=TARGET_CFG_FLAG_ENABLED,
+            flags=flags,
             h_min=self.h_min,
             h_max=self.h_max,
             s_min=self.s_min,

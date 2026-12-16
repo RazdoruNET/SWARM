@@ -207,12 +207,14 @@ class SwarmServerApp:
             now = time.monotonic()
             self.assembler.expire(now)
             self.coordinator.expire_detections(now)
+            self.coordinator.expire_links(now)
             if now >= next_log:
                 next_log = now + 5.0
                 st = self.assembler.stats()
+                mp = self.coordinator.map_summary()
                 log.info(
                     "drones=%d active=%s frames=%d drop_to=%d drop_ovl=%d chunks_bad=%d "
-                    "pending=%d fps=%.1f",
+                    "pending=%d fps=%.1f map_cells=%d map_m2=%.1f lost=%d recon=%d",
                     len(self.coordinator.drones),
                     self.coordinator.active_tracker_id,
                     st["frames_completed"],
@@ -222,6 +224,10 @@ class SwarmServerApp:
                     st["pending"],
                     self.coordinator.drones[self.coordinator.active_tracker_id].video_fps
                     if self.coordinator.active_tracker_id in self.coordinator.drones else 0.0,
+                    mp.get("known_cells", 0),
+                    mp.get("known_area_m2", 0.0),
+                    len(self.coordinator.lost_drones),
+                    len(self.coordinator.recon_requests),
                 )
             await self._sleep_or_stop(0.1)
 

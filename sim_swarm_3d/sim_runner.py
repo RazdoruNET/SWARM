@@ -217,6 +217,15 @@ def parse_args(argv=None) -> argparse.Namespace:
                          "present, 'off' disables")
     ap.add_argument("--swarm-sensor-range", type=float, default=None,
                     help="override onboard threat-detection range (m)")
+    ap.add_argument("--mapping", action="store_true",
+                    help="pre-deployment mapping phase: the autonomous swarm "
+                         "sweeps sectors to build a shared map before engaging")
+    ap.add_argument("--mapping-timeout", type=float, default=None,
+                    help="max mapping phase duration in seconds")
+    ap.add_argument("--mapping-coverage", type=float, default=None,
+                    help="fraction of reachable cells to map before engaging")
+    ap.add_argument("--recon-timeout", type=float, default=None,
+                    help="max duration of a recon task after a drone is lost")
     ap.add_argument("--mannequins", type=int, default=None,
                     help="number of mannequins (default 3, or 5 for --assault)")
     ap.add_argument("--armed-ratio", type=float, default=None,
@@ -525,12 +534,24 @@ def run_simulation(args: argparse.Namespace) -> int:
     swarm_cfg = SwarmConfig.load(swarm_cfg_path)
     if args.swarm_sensor_range is not None:
         swarm_cfg.sensor_range_m = float(args.swarm_sensor_range)
+    if args.mapping:
+        swarm_cfg.mapping_enabled = True
+    if args.mapping_timeout is not None:
+        swarm_cfg.mapping_timeout_s = float(args.mapping_timeout)
+    if args.mapping_coverage is not None:
+        swarm_cfg.mapping_target_coverage = float(args.mapping_coverage)
+    if args.recon_timeout is not None:
+        swarm_cfg.recon_timeout_s = float(args.recon_timeout)
     swarm_mind: Optional[SwarmMind] = None
     mothership_online = True
     if training is not None:
         swarm_mind = SwarmMind(
             maze, training, drone_ids, launch_xy=maze.start_center,
             config=swarm_cfg)
+        if swarm_cfg.mapping_enabled:
+            print(f"[MAPPING] pre-deployment sweep enabled: "
+                  f"coverage>={swarm_cfg.mapping_target_coverage:.0%}, "
+                  f"timeout={swarm_cfg.mapping_timeout_s:.0f}s")
         if args.dead_hand:
             mothership_online = False
             training.mothership_online = False

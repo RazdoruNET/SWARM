@@ -11,8 +11,10 @@ from typing import Callable, Deque, Dict, List, Optional, Tuple
 
 try:
     from . import config as _config_module
+    from .occupancy_map import OccupancyMap
 except ImportError:
     import config as _config_module
+    from occupancy_map import OccupancyMap
 
 from protocol import (
     CamConfigPacket,
@@ -178,6 +180,14 @@ class SwarmCoordinator:
         self.shared_contact_time = 0.0
         self.shared_contact_source: Optional[int] = None
         self.shared_contact_ttl_s = 0.75
+        # Global map fused from telemetry ToF rays + dead reckoning.
+        self.map: Optional[OccupancyMap] = None
+        if getattr(cfg, "map_enabled", True):
+            self.map = OccupancyMap(cell_m=getattr(cfg, "map_cell_m", 0.5),
+                                    max_range_m=getattr(cfg, "map_range_m", 4.0))
+        # Link watchdog: lost drones and pending recon requests.
+        self.lost_drones: Dict[int, dict] = {}
+        self.recon_requests: List[dict] = []
 
     # -------------------------------------------------------------- registry
     def _ensure_drone(self, drone_id: int, ip: str = "") -> DroneState:
@@ -211,6 +221,9 @@ class SwarmCoordinator:
         if d is None:
             return None
         d.telemetry = pkt
+        if self.map is not None:
+            self.map.update(pkt.drone_id, now, pkt.yaw_deg,
+                            pkt.flow_vx_mps, pkt.flow_vy_mps, pkt.dist_mm)
         d.last_packet_time = now
         d.last_telemetry_time = now
         d.state = pkt.state
@@ -348,6 +361,47 @@ class SwarmCoordinator:
             d for d in self.drones.values()
             if d.last_packet_time and (now - d.last_packet_time) <= timeout
         ]
+
+    def expire_links(self, now: Optional[float] = None) -> None:
+        """Link watchdog: flag lost drones and raise a recon request."""
+        if now is None:
+            now = time.monotonic()
+        timeout = self.cfg.drone_offline_timeout_s
+        for did, d in list(self.drones.items()):
+            if not d.last_packet_time:
+                continue
+            age = now - d.last_packet_time
+            if age > timeout and did not in self.lost_drones:
+                was_source = self.shared_contact_source == did
+                pose = self.map.pose(did) if self.map is not None else (0.0, 0.0)
+                entry = {
+                    "drone_id": did,
+                    "lost_at": now,
+                    "was_shared_source": was_source,
+                    "x": round(pose[0], 2),
+                    "y": round(pose[1], 2),
+                }
+                self.lost_drones[did] = entry
+                if was_source or self.shared_contact_active(now):
+                    self.recon_requests.append({
+                        "drone_id": did,
+                        "time": now,
+                        "x": round(pose[0], 2),
+                        "y": round(pose[1], 2),
+                        "reason": "lost_contact_witness" if was_source
+                                  else "lost_while_contact_active",
+                    })
+                log.info("Drone %d link lost (>%.1fs); recon request=%s",
+                         did, timeout, was_source or self.shared_contact_active(now))
+            elif age <= timeout and did in self.lost_drones:
+                self.lost_drones.pop(did, None)
+                log.info("Drone %d link recovered", did)
+
+    def map_summary(self) -> dict:
+        return self.map.summary() if self.map is not None else {}
+
+    def recon_summary(self) -> List[dict]:
+        return [dict(r) for r in self.recon_requests]
 
     def drone_ids(self) -> List[int]:
         return sorted(self.drones.keys())
@@ -785,5 +839,6 @@ class SwarmCoordinator:
                 "shared_contact_source": (
                     self.shared_contact_active(now) and
                     self.shared_contact_source == did),
+                "link_lost": did in self.lost_drones,
             }
         return out

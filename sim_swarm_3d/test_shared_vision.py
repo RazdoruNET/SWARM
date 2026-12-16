@@ -14,6 +14,10 @@ for _p in (str(_ROOT), str(_SHARED)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from protocol import (  # noqa: E402
+    SWARM_ROLE_AUTONOMOUS_MAPPING,
+    SWARM_ROLE_AUTONOMOUS_RECON,
+)
 from swarm_intellect import SwarmConfig, SwarmMind  # noqa: E402
 from swarm_vision import (  # noqa: E402
     SharedVisibility,
@@ -61,6 +65,7 @@ class FakeScenario:
     def __init__(self, maze, mannequins):
         self.maze = maze
         self.mannequins = list(mannequins)
+        self.objective_xy = maze.start_center
         self.reachable_cells = {
             (r, c) for r in range(maze.rows) for c in range(maze.cols)}
 
@@ -68,7 +73,44 @@ class FakeScenario:
         return not mq.surrendered
 
     def bfs_path(self, a, b):
-        return [a] if a == b else [a, b]
+        if a == b:
+            return [a]
+        from collections import deque
+        queue = deque([a])
+        parent = {a: None}
+        while queue:
+            cell = queue.popleft()
+            if cell == b:
+                break
+            r, c = cell
+            nbrs = []
+            if c + 1 < self.maze.cols and self.maze.open_east[r][c]:
+                nbrs.append((r, c + 1))
+            if c - 1 >= 0 and self.maze.open_east[r][c - 1]:
+                nbrs.append((r, c - 1))
+            if r + 1 < self.maze.rows and self.maze.open_north[r][c]:
+                nbrs.append((r + 1, c))
+            if r - 1 >= 0 and self.maze.open_north[r - 1][c]:
+                nbrs.append((r - 1, c))
+            for nb in nbrs:
+                if nb not in parent:
+                    parent[nb] = cell
+                    queue.append(nb)
+        if b not in parent:
+            return []
+        path = []
+        cur = b
+        while cur is not None:
+            path.append(cur)
+            cur = parent[cur]
+        path.reverse()
+        return path
+
+    def update_payload_attack(self, drone, mq, now):
+        pass
+
+    def update_attack_sprint(self, drone, mq):
+        pass
 
 
 class FakeDrone:
@@ -78,6 +120,11 @@ class FakeDrone:
         self.yaw_cw_deg = yaw_cw_deg
         self.battery_mv = 8000
         self.dead_hand = True
+        self.autonomous_role = 0
+        self.training_assess = False
+        self.training_chase = False
+        self.training_sprint = False
+        self.payload_run = False
 
 
 def _mind(maze, mannequins, drone_ids=(1, 2), **cfg):
@@ -176,6 +223,71 @@ class SharedVisionTests(unittest.TestCase):
         self.assertEqual(vis.observers((0, 0), 0.6), [])
         self.assertEqual(vis.observers((0, 1), 0.6), [2])
         self.assertEqual(vis.coverage(2.0), 0)
+
+
+class MappingPhaseTests(unittest.TestCase):
+    def test_mapping_sweep_runs_before_patrol_and_times_out(self):
+        maze = FakeMaze()
+        mind = _mind(maze, [], drone_ids=(1,), mapping_enabled=True,
+                     mapping_timeout_s=2.0, mapping_target_coverage=0.99)
+        drone = FakeDrone(1, *maze.cell_center(1, 1)[:2], yaw_cw_deg=0.0)
+        mind.update(1.0, 0.1, {1: drone}, None)
+        self.assertFalse(mind.mapping_done)
+        self.assertEqual(mind.mode[1], "MAP")
+        self.assertEqual(drone.autonomous_role, SWARM_ROLE_AUTONOMOUS_MAPPING)
+        mind.update(4.0, 0.1, {1: drone}, None)
+        self.assertTrue(mind.mapping_done)
+        self.assertNotEqual(mind.mode[1], "MAP")
+
+    def test_mapping_exits_early_when_contact_seen(self):
+        maze = FakeMaze()
+        mq = FakeMannequin(1, *maze.cell_center(1, 2))
+        mind = _mind(maze, [mq], drone_ids=(1,), mapping_enabled=True,
+                     mapping_timeout_s=100.0, mapping_target_coverage=1.0)
+        drone = FakeDrone(1, *maze.cell_center(1, 1)[:2], yaw_cw_deg=0.0)
+        mind.update(1.0, 0.1, {1: drone}, None)
+        self.assertTrue(mind.mapping_done)
+        self.assertIn(1, mind.contacts)
+        self.assertEqual(mind.mode[1], "ENGAGE")
+
+
+class ReconTests(unittest.TestCase):
+    def test_lost_drone_dispatches_recon_to_last_position(self):
+        maze = FakeMaze()
+        mind = _mind(maze, [], drone_ids=(1, 2), drone_timeout_s=1.0)
+        d1 = FakeDrone(1, *maze.cell_center(1, 0)[:2], yaw_cw_deg=0.0)
+        d2 = FakeDrone(2, *maze.cell_center(1, 2)[:2], yaw_cw_deg=0.0)
+        mind.update(1.0, 0.1, {1: d1, 2: d2}, None)
+        mind.update(2.5, 0.1, {2: d2}, None)
+
+        self.assertIn(1, mind._lost)
+        self.assertEqual(mind.stats["lost_drones"], 1)
+        self.assertEqual(len(mind.recon_tasks), 1)
+        task = mind.recon_tasks[0]
+        self.assertEqual(task["assigned"], 2)
+        self.assertEqual(mind.mode[2], "RECON")
+        self.assertEqual(d2.autonomous_role, SWARM_ROLE_AUTONOMOUS_RECON)
+
+        mind.update(3.0, 0.1, {1: d1, 2: d2}, None)
+        self.assertNotIn(1, mind._lost)
+        self.assertTrue(task["done"])
+
+    def test_lost_witness_recon_targets_last_contact(self):
+        maze = FakeMaze()
+        mq = FakeMannequin(7, *maze.cell_center(1, 2))
+        mind = _mind(maze, [mq], drone_ids=(1, 2), drone_timeout_s=1.0)
+        watcher = FakeDrone(1, *maze.cell_center(1, 1)[:2], yaw_cw_deg=0.0)
+        away = FakeDrone(2, *maze.cell_center(0, 0)[:2], yaw_cw_deg=0.0)
+        mind.update(1.0, 0.1, {1: watcher, 2: away}, None)
+        self.assertIn(7, mind.contacts)
+
+        mind.update(2.5, 0.1, {2: away}, None)
+        task = mind.recon_tasks[0]
+        self.assertEqual(task["contact_id"], 7)
+        self.assertAlmostEqual(task["x"], mq.x)
+        self.assertAlmostEqual(task["y"], mq.y)
+        self.assertEqual(task["assigned"], 2)
+        self.assertEqual(mind.mode[2], "RECON")
 
 
 if __name__ == "__main__":

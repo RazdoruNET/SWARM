@@ -1,0 +1,117 @@
+"""Global occupancy map fused on the server from telemetry.
+
+Hardware has no absolute localisation, so the map is maintained in a shared
+dead-reckoned frame: each drone's horizontal body velocity (``flow_v*_mps``)
+is rotated by its yaw and integrated into a relative pose, and the four
+horizontal ToF channels (front/left/right/rear) mark free space and wall cells.
+Coordinates are relative to the launch area and are only as accurate as the
+integrated velocity estimate; the map is a coarse response aid, not a metric
+survey.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Dict, List, Sequence, Set, Tuple
+
+Cell = Tuple[int, int]
+SWARM_TOF_NONE_VALUE = 0xFFFF
+
+# Horizontal ToF channels: front, left, right, rear (down is index 0).
+_TOF_CHANNELS = (1, 2, 3, 4)
+
+
+class OccupancyMap:
+    def __init__(self, cell_m: float = 0.5, max_range_m: float = 4.0,
+                 min_hit_mm: int = 60, max_hit_mm: int = 4000) -> None:
+        self.cell_m = float(cell_m)
+        self.max_range_m = float(max_range_m)
+        self.min_hit_mm = int(min_hit_mm)
+        self.max_hit_mm = int(max_hit_mm)
+        self.free_cells: Set[Cell] = set()
+        self.wall_cells: Set[Cell] = set()
+        self._pose: Dict[int, Tuple[float, float]] = {}
+        self._last_t: Dict[int, float] = {}
+
+    def reset(self) -> None:
+        self.free_cells.clear()
+        self.wall_cells.clear()
+        self._pose.clear()
+        self._last_t.clear()
+
+    def pose(self, drone_id: int) -> Tuple[float, float]:
+        return self._pose.get(drone_id, (0.0, 0.0))
+
+    def _cell(self, x: float, y: float) -> Cell:
+        return (int(math.floor(x / self.cell_m)),
+                int(math.floor(y / self.cell_m)))
+
+    def update(self, drone_id: int, now: float, yaw_deg: float,
+               body_vx_mps: float, body_vy_mps: float,
+               dist_mm: Sequence[int]) -> None:
+        x, y = self._pose.get(drone_id, (0.0, 0.0))
+        last_t = self._last_t.get(drone_id)
+        if last_t is not None and now > last_t:
+            dt = min(0.5, now - last_t)
+            psi = math.radians(yaw_deg)
+            wvx = body_vx_mps * math.cos(psi) + body_vy_mps * math.sin(psi)
+            wvy = -body_vx_mps * math.sin(psi) + body_vy_mps * math.cos(psi)
+            x += wvx * dt
+            y += wvy * dt
+        self._pose[drone_id] = (x, y)
+        self._last_t[drone_id] = now
+        self.free_cells.add(self._cell(x, y))
+
+        psi = math.radians(yaw_deg)
+        fwd = (math.cos(psi), -math.sin(psi))
+        left = (math.sin(psi), math.cos(psi))
+        dirs = {
+            1: fwd,
+            2: left,
+            3: (-left[0], -left[1]),
+            4: (-fwd[0], -fwd[1]),
+        }
+        for ch in _TOF_CHANNELS:
+            if ch >= len(dist_mm):
+                continue
+            dmm = int(dist_mm[ch])
+            if dmm == SWARM_TOF_NONE_VALUE or dmm < self.min_hit_mm:
+                continue
+            hit = dmm <= self.max_hit_mm
+            dist = min(dmm / 1000.0, self.max_range_m)
+            dx, dy = dirs[ch]
+            self._mark_ray(x, y, dx, dy, dist, hit)
+
+    def _mark_ray(self, x0: float, y0: float, dx: float, dy: float,
+                  dist: float, hit: bool) -> None:
+        steps = max(1, int(math.ceil(dist / (self.cell_m * 0.5))))
+        last_cell = self._cell(x0, y0)
+        for i in range(1, steps + 1):
+            t = dist * i / steps
+            cell = self._cell(x0 + dx * t, y0 + dy * t)
+            if cell == last_cell:
+                continue
+            if hit and i == steps:
+                self.wall_cells.add(cell)
+                self.free_cells.discard(cell)
+            elif cell not in self.wall_cells:
+                self.free_cells.add(cell)
+            last_cell = cell
+
+    def summary(self) -> dict:
+        known = len(self.free_cells) + len(self.wall_cells)
+        return {
+            "known_cells": known,
+            "free_cells": len(self.free_cells),
+            "wall_cells": len(self.wall_cells),
+            "known_area_m2": round(known * self.cell_m * self.cell_m, 2),
+            "drones_mapped": len(self._pose),
+            "cell_m": self.cell_m,
+        }
+
+    def snapshot(self) -> List[dict]:
+        """Compact cell list for HUD/API consumers."""
+        return ([{"x": c[0] * self.cell_m, "y": c[1] * self.cell_m,
+                  "kind": "free"} for c in sorted(self.free_cells)] +
+                [{"x": c[0] * self.cell_m, "y": c[1] * self.cell_m,
+                  "kind": "wall"} for c in sorted(self.wall_cells)])

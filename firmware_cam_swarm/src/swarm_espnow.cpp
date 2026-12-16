@@ -590,6 +590,24 @@ bool SwarmEspNow::anyNeighborTargetFound() const {
     return found;
 }
 
+bool SwarmEspNow::anyNeighborLost() const {
+    const uint32_t now = millis();
+    bool lost = false;
+    portENTER_CRITICAL(&mux_);
+    for (int i = 0; i < kMaxNeighbors; ++i) {
+        if (!neighbors_[i].used) {
+            continue;
+        }
+        const uint32_t age = (uint32_t)(now - neighbors_[i].last_seen_ms);
+        if (age > kNeighborFreshMs && age <= 10000u) {
+            lost = true;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&mux_);
+    return lost;
+}
+
 bool SwarmEspNow::bestNeighborSharedTarget(SharedTarget &out,
                                             SwarmMissionPacket *mission_out) const {
     const uint32_t now = millis();

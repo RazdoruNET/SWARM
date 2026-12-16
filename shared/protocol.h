@@ -88,6 +88,8 @@ extern "C" {
 #define SWARM_ROLE_EMERGENCY_LAND     6u
 #define SWARM_ROLE_AUTONOMOUS_PATROL  7u
 #define SWARM_ROLE_AUTONOMOUS_RTB     8u
+#define SWARM_ROLE_AUTONOMOUS_MAPPING 9u
+#define SWARM_ROLE_AUTONOMOUS_RECON   10u
 
 /* SwarmBeaconPacket autonomous flags */
 #define BEACON_FLAG_AUTONOMOUS        0x01u
@@ -111,6 +113,8 @@ extern "C" {
 #define SWARM_MISSION_MODE_IDLE       0u
 #define SWARM_MISSION_MODE_AUTONOMOUS 1u
 #define SWARM_MISSION_MODE_EMERGENCY  2u
+#define SWARM_MISSION_MODE_MAPPING    3u
+#define SWARM_MISSION_MODE_RECON      4u
 
 /* SwarmRelayPacket kinds */
 #define SWARM_RELAY_KIND_TELEMETRY    1u
@@ -145,6 +149,8 @@ extern "C" {
 
 #define TARGET_CFG_FLAG_ENABLED       0x01u
 #define TARGET_CFG_FLAG_GRID_SEARCH   0x02u
+#define TARGET_CFG_FLAG_MAPPING       0x04u  /* pre-deployment mapping sweep */
+#define TARGET_CFG_FLAG_RECON         0x08u  /* recon-request phase */
 
 /* UART framing: 0xAA 0x55 | type(1) | len(2 LE) | payload | crc16(2 LE) */
 #define SWARM_UART_SYNC0              0xAAu

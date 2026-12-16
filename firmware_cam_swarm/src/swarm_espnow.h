@@ -85,6 +85,9 @@ public:
     int8_t bestRssi() const;
     bool anyNeighborTargetFound() const;
 
+    /* True when a previously seen neighbour went stale (link lost). */
+    bool anyNeighborLost() const;
+
     /* Freshest direct-witness neighbour contact (beacon without
      * BEACON_FLAG_SHARED_VISION) in the neighbour's body frame. */
     bool bestNeighborSharedTarget(SharedTarget &out,

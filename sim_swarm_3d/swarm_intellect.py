@@ -16,6 +16,12 @@ radio.  No central planner is involved:
   and has a clear line of sight (walls block it), while ``SharedVisibility``
   fuses the cell views of every member into one common coverage map - a
   contact behind one drone still enters the picture through a neighbour;
+* pre-deployment mapping: with ``mapping_enabled`` the swarm first sweeps
+  unseen sectors to build the common map and exits early if a threat appears;
+* link watchdog: a member missing from the swarm longer than
+  ``drone_timeout_s`` is flagged lost; a free drone is dispatched to recon its
+  last position (or the last contact it witnessed) until it returns or the
+  task times out;
 * armed mannequins are assigned by a deterministic distributed auction run on
   every drone's merged inbox: each drone bids its BFS path length to the
   threat (with urgency bonus for attackers close to the building core and
@@ -34,12 +40,14 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
 from protocol import (
+    SWARM_ROLE_AUTONOMOUS_MAPPING,
     SWARM_ROLE_AUTONOMOUS_PATROL,
+    SWARM_ROLE_AUTONOMOUS_RECON,
     SWARM_ROLE_AUTONOMOUS_RTB,
     SWARM_ROLE_AUTONOMOUS_SEARCH,
     SWARM_ROLE_AUTONOMOUS_TRACK,
@@ -64,6 +72,15 @@ class SwarmConfig:
     urgency_w: float = 0.55
     hysteresis: float = 1.4
     rtb_battery_mv: float = 7250.0
+    # Pre-deployment reconnaissance: sweep the area and build the shared map
+    # before engaging; exit early as soon as a threat is actually seen.
+    mapping_enabled: bool = False
+    mapping_target_coverage: float = 0.85
+    mapping_timeout_s: float = 20.0
+    # Link watchdog + recon dispatch for a lost swarm member.
+    drone_timeout_s: float = 1.0
+    recon_timeout_s: float = 15.0
+    recon_arrive_m: float = 0.6
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -126,6 +143,15 @@ class SwarmMind:
         self._next_vision = -1e9
         self._last_now = 0.0
         self.visibility = SharedVisibility(ttl_s=self.cfg.visibility_ttl_s)
+        self.mapping_done = not self.cfg.mapping_enabled
+        self.mapping_start = 0.0
+        self._map_seen: Set[Tuple[int, int]] = set()
+        self._drone_last_seen: Dict[int, float] = {}
+        self._drone_last_pos: Dict[int, Tuple[float, float]] = {}
+        self._lost: Dict[int, dict] = {}
+        self.recon_tasks: List[dict] = []
+        self._recon_by_drone: Dict[int, int] = {}
+        self._next_recon_id = 1
         self._current_assignment: Dict[int, Optional[int]] = {
             d: None for d in self.drone_ids}
         self._len_cache: Dict[Tuple[Tuple[int, int], Tuple[int, int]], int] = {}
@@ -140,6 +166,10 @@ class SwarmMind:
             "patrol_cycles": 0,
             "rtb": 0,
             "shared_vision_cells": 0,
+            "mapping_cycles": 0,
+            "lost_drones": 0,
+            "recon_dispatched": 0,
+            "recon_completed": 0,
         }
         self._last_assignment: Dict[int, Optional[int]] = {}
 
@@ -161,6 +191,15 @@ class SwarmMind:
         self._next_vision = -1e9
         self._last_now = 0.0
         self.visibility.reset()
+        self.mapping_done = not self.cfg.mapping_enabled
+        self.mapping_start = 0.0
+        self._map_seen.clear()
+        self._drone_last_seen.clear()
+        self._drone_last_pos.clear()
+        self._lost.clear()
+        self.recon_tasks.clear()
+        self._recon_by_drone.clear()
+        self._next_recon_id = 1
         self._current_assignment = {d: None for d in self.drone_ids}
 
     def _clamp_cell(self, cell: Tuple[int, int]) -> Tuple[int, int]:
@@ -228,6 +267,7 @@ class SwarmMind:
                 if self._can_see(drone, cx, cy, 0.55):
                     observed.append(cell)
             self.visibility.update(did, observed, now)
+            self._map_seen.update(observed)
         self.visibility.prune(now)
         self.stats["shared_vision_cells"] = self.visibility.coverage(now)
 
@@ -334,7 +374,8 @@ class SwarmMind:
     def _elect_leader(self, drones: Dict[int, object], now: float) -> None:
         alive = []
         for did in self.drone_ids:
-            peer = self._peer_msgs[did].get(did)
+            if did not in drones:
+                continue
             own_dead = bool(getattr(drones[did], "dead_hand", False))
             peers_dead = [
                 pid for pid, msg in self._peer_msgs[did].items()
@@ -343,7 +384,7 @@ class SwarmMind:
             if own_dead or peers_dead:
                 alive.append(did)
         if not alive:
-            alive = list(self.drone_ids)
+            alive = [d for d in self.drone_ids if d in drones] or list(self.drone_ids)
         leader = min(alive)
         if leader != self.leader_id:
             self.stats["leader_changes"] += 1
@@ -370,11 +411,13 @@ class SwarmMind:
         candidates.sort(key=lambda item: (item[2], item[0]))
 
         assignment: Dict[int, Optional[int]] = {d: None for d in self.drone_ids}
-        free = set(self.drone_ids)
+        active_ids = [d for d in self.drone_ids
+                      if d in drones and d not in self._recon_by_drone]
+        free = set(active_ids)
         drone_cells = {
             d: self._clamp_cell(self.maze.point_to_cell(
                 drones[d].position[0], drones[d].position[1]))
-            for d in self.drone_ids
+            for d in active_ids
         }
         for mqid, cell, urgency_cells in candidates:
             if not free:
@@ -461,9 +504,129 @@ class SwarmMind:
             self._patrol_idx[did] = (idx + 1) % len(cells)
             self.stats["patrol_cycles"] += 1
 
+    # ------------------------------------------------------ mapping / recon
+    def mapping_progress(self) -> float:
+        total = max(1, len(self.scenario.reachable_cells))
+        return min(1.0, len(self._map_seen) / float(total))
+
+    def _mapping_should_finish(self, now: float) -> bool:
+        return (self.mapping_progress() >= self.cfg.mapping_target_coverage or
+                (now - self.mapping_start) >= self.cfg.mapping_timeout_s or
+                bool(self.contacts))
+
+    def _mapping_patrol(self, did: int, drone, now: float) -> None:
+        unknown = sorted(self.scenario.reachable_cells - self._map_seen)
+        if not unknown:
+            unknown = sorted(self._sector_cells(did))
+        if not unknown:
+            unknown = sorted(self.scenario.reachable_cells) or [(0, 0)]
+        own = set(self._sector_cells(did))
+        pool = [c for c in unknown if c in own] or unknown
+        cur = self._clamp_cell(self.maze.point_to_cell(
+            drone.position[0], drone.position[1]))
+        goal = min(pool, key=lambda c: (self._path_len(cur, c), c))
+        st = self._routes.setdefault(did, {})
+        reached = self._navigate(did, drone, goal, None, now, allow_chase=False)
+        if reached and st.get("arrived_goal") != goal:
+            st["arrived_goal"] = goal
+            self.stats["mapping_cycles"] += 1
+        drone.training_assess = False
+        drone.autonomous_role = SWARM_ROLE_AUTONOMOUS_MAPPING
+        self.mode[did] = "MAP"
+
+    def _update_link_watchdog(self, drones: Dict[int, object], now: float) -> None:
+        for did in self.drone_ids:
+            if did in drones:
+                self._drone_last_seen[did] = now
+                self._drone_last_pos[did] = (
+                    float(drones[did].position[0]),
+                    float(drones[did].position[1]))
+                if did in self._lost:
+                    self._on_drone_recovered(did, now)
+        for did in self.drone_ids:
+            if did in drones or did in self._lost:
+                continue
+            last = self._drone_last_seen.get(did)
+            if last is None:
+                self._drone_last_seen[did] = now
+                continue
+            if now - last > self.cfg.drone_timeout_s:
+                self._on_drone_lost(did, now)
+        for task in self.recon_tasks:
+            if not task["done"] and now - task["created"] > self.cfg.recon_timeout_s:
+                task["done"] = True
+                assigned = task.get("assigned")
+                if assigned is not None:
+                    self._recon_by_drone.pop(assigned, None)
+
+    def _on_drone_lost(self, did: int, now: float) -> None:
+        pos = self._drone_last_pos.get(did, self.launch_xy)
+        target = None
+        for mqid, c in self.contacts.items():
+            witnesses = c.get("witnesses", {})
+            if did in witnesses or self.claims.get(did) == mqid:
+                target = (float(c["x"]), float(c["y"]), mqid)
+                break
+        if target is None:
+            target = (pos[0], pos[1], None)
+        self._lost[did] = {
+            "drone_id": did, "time": now, "x": pos[0], "y": pos[1],
+        }
+        self.recon_tasks.append({
+            "id": self._next_recon_id, "x": target[0], "y": target[1],
+            "contact_id": target[2], "source_drone": did, "created": now,
+            "assigned": None, "done": False,
+        })
+        self._next_recon_id += 1
+        self.stats["lost_drones"] += 1
+        self.claims[did] = None
+
+    def _on_drone_recovered(self, did: int, now: float) -> None:
+        self._lost.pop(did, None)
+        for task in self.recon_tasks:
+            if task.get("source_drone") == did and not task["done"]:
+                task["done"] = True
+                assigned = task.get("assigned")
+                if assigned is not None:
+                    self._recon_by_drone.pop(assigned, None)
+
+    def _assign_recon(self, drones: Dict[int, object], now: float) -> None:
+        active = [d for d in self.drone_ids if d in drones]
+        for task in self.recon_tasks:
+            if task["done"] or task.get("assigned") is not None:
+                continue
+            candidates = [d for d in active if d not in self._recon_by_drone]
+            if not candidates:
+                return
+            unclaimed = [d for d in candidates if self.claims.get(d) is None]
+            free = unclaimed or candidates  # recon preempts a normal claim
+            goal_cell = self._clamp_cell(
+                self.maze.point_to_cell(task["x"], task["y"]))
+            cells = {
+                d: self._clamp_cell(self.maze.point_to_cell(
+                    drones[d].position[0], drones[d].position[1]))
+                for d in free
+            }
+            best = min(free, key=lambda d: (self._path_len(cells[d], goal_cell), d))
+            task["assigned"] = best
+            self._recon_by_drone[best] = task["id"]
+            self.stats["recon_dispatched"] += 1
+
+    def _recon_task_for(self, did: int) -> Optional[dict]:
+        task_id = self._recon_by_drone.get(did)
+        if task_id is None:
+            return None
+        for task in self.recon_tasks:
+            if task["id"] == task_id:
+                return task
+        return None
+
     def update(self, now: float, dt: float, drones: Dict[int, object], radio) -> None:
         """One control tick of the autonomous swarm (mothership offline)."""
         self._last_now = now
+        if self.mapping_start == 0.0:
+            self.mapping_start = now
+        self._update_link_watchdog(drones, now)
         self._local_detect(drones, now)
         self._update_visibility(drones, now)
         self._exchange(drones, radio, now)
@@ -477,6 +640,16 @@ class SwarmMind:
             if now - c["ts"] > self.cfg.contact_ttl_s:
                 self.contacts.pop(mqid, None)
         self._elect_leader(drones, now)
+
+        if not self.mapping_done:
+            if self._mapping_should_finish(now):
+                self.mapping_done = True
+            else:
+                for did, drone in drones.items():
+                    self._mapping_patrol(did, drone, now)
+                return
+
+        self._assign_recon(drones, now)
         if now >= self._next_assign:
             self._current_assignment = self._assign(drones, now)
             self._next_assign = now + self.cfg.msg_period_s
@@ -486,6 +659,25 @@ class SwarmMind:
             self.maze.point_to_cell(self.launch_xy[0], self.launch_xy[1]))
 
         for did, drone in drones.items():
+            recon_task = self._recon_task_for(did)
+            if recon_task is not None:
+                if recon_task["done"]:
+                    self._recon_by_drone.pop(did, None)
+                else:
+                    goal_cell = self._clamp_cell(self.maze.point_to_cell(
+                        recon_task["x"], recon_task["y"]))
+                    drone.training_assess = False
+                    drone.autonomous_role = SWARM_ROLE_AUTONOMOUS_RECON
+                    self.mode[did] = "RECON"
+                    self._navigate(did, drone, goal_cell, None, now,
+                                   allow_chase=False)
+                    dist = math.hypot(drone.position[0] - recon_task["x"],
+                                      drone.position[1] - recon_task["y"])
+                    if dist <= self.cfg.recon_arrive_m:
+                        recon_task["done"] = True
+                        self._recon_by_drone.pop(did, None)
+                        self.stats["recon_completed"] += 1
+                    continue
             mqid = assignment.get(did)
             if mqid is not None:
                 mq = self._mq_by_id.get(mqid)
@@ -532,8 +724,13 @@ class SwarmMind:
             1 for c in self.contacts.values()
             if any(now - ts <= 1.0 for ts in c.get("witnesses", {}).values()))
         vis_cells = self.visibility.coverage(now) if now > 0.0 else 0
+        phase = "MAP" if not self.mapping_done else "RUN"
+        map_pct = int(round(self.mapping_progress() * 100.0))
+        recon = sum(1 for t in self.recon_tasks if not t["done"])
         return (f"SWARM-MIND mode=DEAD_HAND leader=d{self.leader_id} "
-                f"links={self._last_links} contacts={len(self.contacts)} "
+                f"phase={phase} map={map_pct}% lost={len(self._lost)} "
+                f"recon={recon} links={self._last_links} "
+                f"contacts={len(self.contacts)} "
                 f"seen={seen} vis_cells={vis_cells} "
                 f"engaged={engaged} patrol={patrol} rtb={rtb} "
                 f"msg tx={self.stats['tx_messages']} rx={self.stats['rx_messages']} "

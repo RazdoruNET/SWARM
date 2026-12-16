@@ -21,6 +21,7 @@ from protocol import (  # noqa: E402
     ControlPacket,
 )
 from swarm_coordinator import SwarmCoordinator  # noqa: E402
+from occupancy_map import OccupancyMap  # noqa: E402
 from vision_engine import TargetDetection  # noqa: E402
 
 
@@ -77,6 +78,59 @@ class SharedContactTests(unittest.TestCase):
         coord.expire_detections(now + 1.5)
         self.assertFalse(coord.shared_contact_active(now + 1.5))
         self.assertIsNone(coord.shared_contact_source)
+
+
+class OccupancyMapTests(unittest.TestCase):
+    def test_tof_rays_mark_free_space_and_wall(self):
+        omap = OccupancyMap(cell_m=0.5, max_range_m=4.0)
+        tof = [0xFFFF, 1500, 0xFFFF, 0xFFFF, 0xFFFF]  # front 1.5 m
+        omap.update(1, 0.0, 0.0, 0.0, 0.0, tof)
+        # Grid cells are (x_cell, y_cell); yaw 0 points along +X.
+        self.assertIn((0, 0), omap.free_cells)
+        self.assertIn((1, 0), omap.free_cells)
+        self.assertIn((2, 0), omap.free_cells)
+        self.assertIn((3, 0), omap.wall_cells)
+        self.assertNotIn((3, 0), omap.free_cells)
+        summary = omap.summary()
+        self.assertGreaterEqual(summary["free_cells"], 3)
+        self.assertEqual(summary["wall_cells"], 1)
+
+    def test_dead_reckoning_integrates_body_velocity(self):
+        omap = OccupancyMap(cell_m=0.5)
+        empty = [0xFFFF] * 5
+        for i, t in enumerate((0.0, 0.25, 0.5, 0.75, 1.0)):
+            omap.update(1, t, 0.0, 1.0, 0.0, empty if i >= 0 else empty)
+        x, y = omap.pose(1)
+        self.assertAlmostEqual(x, 1.0, places=6)
+        self.assertAlmostEqual(y, 0.0, places=6)
+
+
+class LinkWatchdogTests(unittest.TestCase):
+    def test_lost_witness_raises_recon_request(self):
+        now = time.monotonic()
+        cfg = config_module.Config()
+        coord = SwarmCoordinator(cfg)
+        coord.send_datagram = lambda ip, data: None
+        for did, ip in ((1, "10.0.0.11"), (2, "10.0.0.12")):
+            d = coord._ensure_drone(did, ip)
+            d.ip = ip
+            d.last_packet_time = now
+        coord.update_detection(
+            1, TargetDetection(found=True, confidence=0.8), now)
+        self.assertEqual(coord.shared_contact_source, 1)
+
+        coord.drones[1].last_packet_time = now - 60.0
+        coord.expire_links(now)
+        self.assertIn(1, coord.lost_drones)
+        self.assertEqual(len(coord.recon_requests), 1)
+        self.assertEqual(coord.recon_requests[0]["drone_id"], 1)
+        self.assertEqual(coord.recon_requests[0]["reason"],
+                         "lost_contact_witness")
+        self.assertTrue(coord.status_summary(now)[1]["link_lost"])
+
+        coord.drones[1].last_packet_time = now
+        coord.expire_links(now + 0.1)
+        self.assertNotIn(1, coord.lost_drones)
 
 
 if __name__ == "__main__":
