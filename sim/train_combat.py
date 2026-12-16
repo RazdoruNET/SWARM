@@ -60,13 +60,13 @@ PHYSICS_DT = 0.01
 SCENES = ["apartment", "stairwell", "entrance", "outdoor", "parking", "labyrinth_1"]
 
 # Vector encoding of the SwarmConfig for CEM: [sensor_range, cost_w,
-# urgency_w, hysteresis, rtb_battery_kv].
+# urgency_w, hysteresis, critical_battery_kv].
 PARAM_BOUNDS = [
     (2.0, 6.0),      # sensor_range_m
     (0.3, 2.5),      # cost_w
     (0.0, 2.0),      # urgency_w
     (0.0, 4.0),      # hysteresis
-    (6.80, 7.60),    # rtb_battery (kV)
+    (6.80, 7.60),    # critical/last-pass battery (kV)
 ]
 
 

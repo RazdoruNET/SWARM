@@ -31,8 +31,11 @@ radio.  No central planner is involved:
 * a leader (lowest id among connected armed drones) is elected and reported;
 * with no known threats the swarm keeps a combat air patrol: every drone
   sweeps its own maze sector, routing with the onboard 5x ToF navigator;
-* battery-aware RTB: below ``rtb_battery_mv`` the drone returns to the launch
-  pad;
+* attack-first resilience (``resilient_tasking`` layer): a per-drone
+  ``MissionLease`` (epoch/sector/altitude/TTL), hysteresis degradation levels
+  D0..D4, lost-target search and ring sector takeover.  Low battery is a
+  "last pass" state - only a physically incapable airframe stops attacking
+  (safe landing), there is no combat RTB;
 * white-flag protocol: an assigned attacker that surrenders is inspected from
   standoff distance and, once the flag is recognised, released from the claims.
 """
@@ -53,6 +56,21 @@ from protocol import (
     SWARM_ROLE_AUTONOMOUS_RTB,
     SWARM_ROLE_AUTONOMOUS_SEARCH,
     SWARM_ROLE_AUTONOMOUS_TRACK,
+    SWARM_STATE_EMERGENCY_LAND,
+    SWARM_STATE_ERROR,
+    SWARM_STATE_FS_DESCEND,
+    SWARM_STATE_FS_DISARM,
+    SWARM_TOF_NONE,
+)
+from resilient_tasking import (
+    DegradationLevel,
+    FSM_ENGAGE,
+    FSM_EVADE,
+    FSM_EXECUTE,
+    FSM_LAND,
+    FSM_SEARCH,
+    MissionLease,
+    ResilientTasking,
 )
 from swarm_vision import (
     DEFAULT_HALF_FOV_DEG,
@@ -73,7 +91,7 @@ class SwarmConfig:
     cost_w: float = 1.0
     urgency_w: float = 0.55
     hysteresis: float = 1.4
-    rtb_battery_mv: float = 7250.0
+    rtb_battery_mv: float = 7250.0  # combat last-pass / critical level threshold
     # Optional one-time pre-deployment map setup (separate from combat).
     map_setup_target_coverage: float = 0.85
     map_setup_timeout_s: float = 60.0
@@ -81,6 +99,12 @@ class SwarmConfig:
     drone_timeout_s: float = 1.0
     recon_timeout_s: float = 15.0
     recon_arrive_m: float = 0.6
+    # Attack-first resilience (DRT) layer.
+    lease_ttl_s: float = 0.0          # 0 = lease valid for the whole sortie
+    degrade_hold_s: float = 0.5
+    recover_hold_s: float = 3.0
+    search_timeout_s: float = 5.0
+    evade_hold_s: float = 1.5
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -175,6 +199,16 @@ class SwarmMind:
             "recon_completed": 0,
         }
         self._last_assignment: Dict[int, Optional[int]] = {}
+        self._takeover: Dict[int, List[int]] = {}
+        self.resilience = ResilientTasking(
+            self.drone_ids,
+            degrade_hold_s=self.cfg.degrade_hold_s,
+            recover_hold_s=self.cfg.recover_hold_s,
+            search_timeout_s=self.cfg.search_timeout_s,
+            evade_hold_s=self.cfg.evade_hold_s,
+            critical_battery_mv=self.cfg.rtb_battery_mv,
+        )
+        self._issue_default_leases()
 
     # ------------------------------------------------------------- helpers
     def reset(self) -> None:
@@ -206,6 +240,47 @@ class SwarmMind:
         self._recon_by_drone.clear()
         self._next_recon_id = 1
         self._current_assignment = {d: None for d in self.drone_ids}
+        self._takeover = {}
+        self.resilience = ResilientTasking(
+            self.drone_ids,
+            degrade_hold_s=self.cfg.degrade_hold_s,
+            recover_hold_s=self.cfg.recover_hold_s,
+            search_timeout_s=self.cfg.search_timeout_s,
+            evade_hold_s=self.cfg.evade_hold_s,
+            critical_battery_mv=self.cfg.rtb_battery_mv,
+        )
+        self._issue_default_leases()
+
+    # ------------------------------------------------------------ leases
+    def _issue_default_leases(self) -> None:
+        mission_id = str(getattr(self.scenario, "mission_id", "sortie"))
+        task_type = str(getattr(self.scenario, "task_type", "assault"))
+        n = max(1, len(self.drone_ids))
+        for i, did in enumerate(self.drone_ids):
+            lease = MissionLease(
+                mission_id=mission_id,
+                epoch=1,
+                task_type=task_type,
+                drone_id=did,
+                sector_id=i,
+                backup_sector_id=(i + 1) % n,
+                altitude_layer_mm=350 + (did % 3) * 150,
+                time_slot=i,
+                attack_only=True,
+                lease_ttl_s=self.cfg.lease_ttl_s,
+                issued_at=self._last_now,
+            )
+            self.resilience.issue_lease(lease, self._last_now)
+
+    def accept_lease(self, lease: MissionLease, now: float) -> bool:
+        """Apply a newer MissionLease (epoch monotonic; stale leases ignored)."""
+        return self.resilience.issue_lease(lease, now)
+
+    def degradation_level(self, drone_id: int) -> DegradationLevel:
+        return self.resilience.level(drone_id)
+
+    def fsm_state(self, drone_id: int) -> str:
+        return self.resilience.fsm(drone_id)
 
     def _clamp_cell(self, cell: Tuple[int, int]) -> Tuple[int, int]:
         r = max(0, min(self.maze.rows - 1, int(cell[0])))
@@ -223,7 +298,10 @@ class SwarmMind:
                 end = ((i + 1) * k) // n
                 block = cells[start:end]
                 self._sectors[d] = block or list(cells)
-        return self._sectors.get(did, [])
+        cells_out = list(self._sectors.get(did, []))
+        for taken in self._takeover.get(did, []):
+            cells_out.extend(self._sectors.get(taken, []))
+        return cells_out
 
     def _path_len(self, a: Tuple[int, int], b: Tuple[int, int]) -> int:
         key = (a, b)
@@ -324,6 +402,9 @@ class SwarmMind:
             "contacts": contacts,
             "claim": self.claims.get(did),
             "mode": self.mode.get(did, "PATROL"),
+            "fsm": self.resilience.fsm(did),
+            "degrade": int(self.resilience.level(did)),
+            "lease_epoch": self.resilience.lease_epoch(did),
         }
 
     def _exchange(self, drones: Dict[int, object], radio, now: float) -> None:
@@ -338,7 +419,11 @@ class SwarmMind:
                     continue
                 if radio is not None:
                     try:
-                        ok = radio.link_ok(sdrone.position, ddrone.position)
+                        fn = getattr(radio, "resilient_link_ok", None)
+                        if fn is not None:
+                            ok = fn(sdrone.position, ddrone.position, now)
+                        else:
+                            ok = radio.link_ok(sdrone.position, ddrone.position)
                     except Exception:
                         ok = False
                 else:
@@ -708,6 +793,70 @@ class SwarmMind:
                 return task
         return None
 
+    def _update_resilience(self, drones: Dict[int, object], radio,
+                           now: float) -> None:
+        """Evaluate degradation levels, leases and sector takeover (1 tick)."""
+        jammed = False
+        if radio is not None and hasattr(radio, "rf_jammed"):
+            try:
+                jammed = bool(radio.rf_jammed(now))
+            except Exception:
+                jammed = False
+        physical_ids: List[int] = []
+        for did, drone in drones.items():
+            state = getattr(drone, "state", None)
+            physical_ok = state not in (
+                SWARM_STATE_EMERGENCY_LAND, SWARM_STATE_FS_DESCEND,
+                SWARM_STATE_FS_DISARM, SWARM_STATE_ERROR)
+            if int(getattr(drone, "battery_mv", 0) or 0) <= 0:
+                physical_ok = False
+            if physical_ok:
+                physical_ids.append(did)
+        for did, drone in drones.items():
+            physical_ok = did in physical_ids
+            rf_link = False
+            ir_link = bool(getattr(drone, "ir_fallback_active", False))
+            if radio is not None:
+                try:
+                    if not jammed:
+                        rf_link = bool(radio.neighbors_of(did, now, max_age=1.0))
+                    if hasattr(radio, "ir_active"):
+                        ir_link = ir_link or bool(radio.ir_active(did))
+                except Exception:
+                    pass
+            else:
+                rf_link = self._last_links > 0 and not jammed
+            mothership_online = (
+                bool(getattr(drone, "have_server", False)) and
+                not bool(getattr(drone, "dead_hand", True)) and
+                float(getattr(drone, "_server_age_s", 1e9)) <= 1.0)
+            battery = int(getattr(drone, "battery_mv", 0) or 0)
+            sensors_ok: Dict[str, bool] = {}
+            tof = getattr(drone, "tof_mm", None)
+            if tof is not None:
+                try:
+                    sensors_ok["tof"] = any(v != SWARM_TOF_NONE for v in tof)
+                except TypeError:
+                    sensors_ok["tof"] = True
+            self.resilience.evaluate(
+                did, now,
+                mothership_online=mothership_online,
+                rf_link=rf_link,
+                ir_link=ir_link,
+                battery_mv=battery,
+                sensors_ok=sensors_ok,
+                physical_ok=physical_ok,
+                active_swarm=len(physical_ids),
+                total_swarm=len(self.drone_ids),
+            )
+        active_ids = [d for d in self.drone_ids
+                      if d in physical_ids and d not in self._lost]
+        self._takeover = self.resilience.sector_takeover(active_ids)
+        for did, drone in drones.items():
+            lease = self.resilience.lease_for(did)
+            if lease is not None and hasattr(drone, "altitude_layer_mm"):
+                drone.altitude_layer_mm = lease.altitude_layer_mm
+
     def update(self, now: float, dt: float, drones: Dict[int, object], radio) -> None:
         """One control tick of the autonomous swarm (mothership offline)."""
         self._last_now = now
@@ -725,6 +874,7 @@ class SwarmMind:
             if now - c["ts"] > self.cfg.contact_ttl_s:
                 self.contacts.pop(mqid, None)
         self._elect_leader(drones, now)
+        self._update_resilience(drones, radio, now)
 
         self._assign_recon(drones, now)
         if now >= self._next_assign:
@@ -770,10 +920,29 @@ class SwarmMind:
                     drone.autonomous_role = SWARM_ROLE_AUTONOMOUS_PATROL
                     self._patrol(did, drone, now)
                 continue
+
             mqid = assignment.get(did)
-            if mqid is not None:
-                mq = self._mq_by_id.get(mqid)
-                if mq is not None and mq.surrendered and not mq.recognized:
+            mq = self._mq_by_id.get(mqid) if mqid is not None else None
+            target_available = mq is not None and (
+                self.scenario.is_threat(mq) or
+                (mq.surrendered and not mq.recognized))
+            if target_available and mq is not None:
+                self.resilience.note_target(did, now, mq.x, mq.y)
+            under_fire = now < float(getattr(drone, "evading_until", -1e9))
+            fsm = self.resilience.update_fsm(
+                did, now, target_visible=bool(target_available),
+                under_fire=under_fire)
+            evading = fsm == FSM_EVADE
+            if fsm == FSM_LAND:
+                # Airframe physically unable to fly: let the FC failsafe land.
+                drone.training_assess = False
+                drone.training_chase = False
+                drone.training_sprint = False
+                self.mode[did] = "LAND"
+                continue
+
+            if mq is not None:
+                if mq.surrendered and not mq.recognized:
                     # Abort engagement, hold standoff and inspect the flag.
                     drone.training_assess = True
                     drone.training_chase = False
@@ -783,28 +952,35 @@ class SwarmMind:
                     drone.autonomous_role = SWARM_ROLE_AUTONOMOUS_TRACK
                     self.mode[did] = "ASSESS"
                     continue
-                if mq is not None and self.scenario.is_threat(mq):
+                if self.scenario.is_threat(mq):
                     drone.training_assess = False
                     drone.autonomous_role = SWARM_ROLE_AUTONOMOUS_TRACK
-                    self.mode[did] = "ENGAGE"
+                    self.mode[did] = "EVADE" if evading else "ENGAGE"
                     cell = self._clamp_cell(self.maze.point_to_cell(mq.x, mq.y))
                     self._navigate(did, drone, cell, mq, now, allow_chase=True)
                     continue
                 # Threat neutralised permanently (recognised white flag / down).
                 self.claims[did] = None
-            # No target: RTB on low battery, otherwise sector combat air patrol.
-            battery = int(getattr(drone, "battery_mv", 0))
-            if battery > 0 and battery <= self.cfg.rtb_battery_mv:
-                drone.training_assess = False
-                drone.autonomous_role = SWARM_ROLE_AUTONOMOUS_RTB
-                self.mode[did] = "RTB"
-                self.stats["rtb"] += 1
-                self._navigate(did, drone, launch_cell, None, now, allow_chase=False)
-            else:
-                drone.training_assess = False
-                drone.autonomous_role = SWARM_ROLE_AUTONOMOUS_PATROL
-                self.mode[did] = "PATROL"
-                self._patrol(did, drone, now)
+
+            if fsm == FSM_SEARCH:
+                xy = self.resilience.search_target(did)
+                if xy is not None:
+                    cell = self._clamp_cell(
+                        self.maze.point_to_cell(xy[0], xy[1]))
+                    drone.training_assess = False
+                    drone.training_chase = False
+                    drone.autonomous_role = SWARM_ROLE_AUTONOMOUS_SEARCH
+                    self.mode[did] = "EVADE" if evading else "SEARCH"
+                    self._navigate(did, drone, cell, None, now,
+                                   allow_chase=False)
+                    continue
+
+            # Attack-first: low battery is a "last pass", never a combat RTB;
+            # keep pressing the sector until the mission is complete.
+            drone.training_assess = False
+            drone.autonomous_role = SWARM_ROLE_AUTONOMOUS_PATROL
+            self.mode[did] = "EVADE" if evading else "PATROL"
+            self._patrol(did, drone, now)
 
     # ------------------------------------------------------------- status
     def status_text(self) -> str:
@@ -820,11 +996,30 @@ class SwarmMind:
         map_pct = int(round(self.mapping_progress() * 100.0))
         premap = 1 if self.map_loaded else 0
         recon = sum(1 for t in self.recon_tasks if not t["done"])
+        deg = "".join(str(int(self.resilience.level(d)))
+                      for d in self.drone_ids)
+        fsm_counts = {
+            FSM_SEARCH: sum(1 for s in self.resilience.drones.values()
+                            if s.fsm == FSM_SEARCH),
+            FSM_EVADE: sum(1 for s in self.resilience.drones.values()
+                           if s.fsm == FSM_EVADE),
+            FSM_LAND: sum(1 for s in self.resilience.drones.values()
+                          if s.fsm == FSM_LAND),
+            FSM_ENGAGE: sum(1 for s in self.resilience.drones.values()
+                            if s.fsm == FSM_ENGAGE),
+            FSM_EXECUTE: sum(1 for s in self.resilience.drones.values()
+                             if s.fsm == FSM_EXECUTE),
+        }
         return (f"SWARM-MIND mode=DEAD_HAND leader=d{self.leader_id} "
                 f"phase={phase} map={map_pct}% premap={premap} lost={len(self._lost)} "
                 f"recon={recon} links={self._last_links} "
                 f"contacts={len(self.contacts)} "
                 f"seen={seen} vis_cells={vis_cells} "
                 f"engaged={engaged} patrol={patrol} rtb={rtb} "
+                f"deg={deg} fsm[exec={fsm_counts[FSM_EXECUTE]} "
+                f"eng={fsm_counts[FSM_ENGAGE]} "
+                f"search={fsm_counts[FSM_SEARCH]} "
+                f"evade={fsm_counts[FSM_EVADE]} "
+                f"land={fsm_counts[FSM_LAND]}] "
                 f"msg tx={self.stats['tx_messages']} rx={self.stats['rx_messages']} "
                 f"relay={self.stats['relayed_contacts']}")

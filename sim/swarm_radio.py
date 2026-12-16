@@ -206,6 +206,19 @@ class SwarmRadio:
         """Public ESP-NOW reachability check between two world positions."""
         return self._link_ok(a, b)[0]
 
+    def resilient_link_ok(self, a: Tuple[float, float, float],
+                          b: Tuple[float, float, float],
+                          now: Optional[float] = None) -> bool:
+        """RF link, or IR line-of-sight fallback while the band is jammed."""
+        if self._link_ok(a, b)[0]:
+            return True
+        if not self.ir_enabled:
+            return False
+        t = self._now if now is None else float(now)
+        if self.rf_jammed(t):
+            return self._ir_link_ok(a, b)
+        return False
+
     def _ensure_drone_state(self, did: int, now: float) -> None:
         if did not in self._rf_last_rx:
             self._rf_last_rx[did] = now

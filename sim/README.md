@@ -167,7 +167,14 @@ no central guidance, using only onboard sensors and ESP-NOW:
     and conflict resolution;
   - sector combat air patrol when no threats are known (each drone sweeps its
     own maze sector with the onboard 5x ToF navigator);
-  - battery-aware RTB to the launch pad (`rtb_battery_mv`);
+  - **attack-first DRT layer** (`resilient_tasking.py`): per-drone signed
+    `MissionLease` (epoch/sector/backup sector/altitude layer/TTL), hysteresis
+    degradation levels `D0..D4`, FSM `EXECUTE_TASK → ENGAGE →
+    SEARCH_LOST_TARGET` with `EVADE` overlay.  Low battery is a "last pass"
+    (`D3`) and never a combat RTB; only a physically incapable airframe (`D4`)
+    lands.  When the 2.4 GHz band is jammed, `SwarmRadio.resilient_link_ok`
+    falls back to IR line-of-sight for swarm messages; the sector of a lost
+    drone is taken over by the next healthy drone in a deterministic ring;
   - white-flag protocol: a surrendered attacker is inspected from standoff
     distance with the onboard MLP detector, then released from the claims.
 
@@ -516,7 +523,8 @@ Server HUD hotkeys (see `server/hud_dashboard.py`): `A` arm all,
 |---|---|
 | `sim_net_bridge.py` | UDP router on 5602 + per-drone UDP clients, JPEG chunking, packet validation |
 | `virtual_drone.py` | Rigid-body 3.5" cinewhoop twin, 5x VL53L1X raycasts, OV2640 FPV, FC/CAM firmware emulation, HSV detector, autonomous navigator |
-| `swarm_radio.py` | ESP-NOW beacon/mission exchange, RSSI by distance, mutual data, multi-hop `SwarmRelayPacket` to server |
+| `swarm_radio.py` | ESP-NOW beacon/mission exchange, RSSI by distance, IR fallback, mutual data, multi-hop `SwarmRelayPacket` to server |
+| `resilient_tasking.py` | Attack-first DRT layer: `MissionLease` epochs, degradation levels `D0..D4`, FSM with lost-target search/evade overlay, ring sector takeover |
 | `maze_builder.py` | Procedural closed mazes, rooms with columns/crates, launch room, movable target |
 | `air_defense.py` | ПВО scenario: AA/SAM turret, guided interceptors, waves of enemy kamikaze drones |
 | `train_all_cycle.py` | Continuous all-scenario training cycle with 30-min location rotation and crash-safe checkpoints/history |
