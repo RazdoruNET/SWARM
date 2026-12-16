@@ -6,7 +6,7 @@ mapping used by the virtual drone.
 
 ``virtual_drone.py`` flies this policy in the simulator, while
 ``export_to_firmware.py`` reuses the very same functions to verify that the
-C++ implementation in ``firmware_fc/src/trained_policy.cpp`` produces
+C++ implementation in ``firmware/fc/src/trained_policy.cpp`` produces
 comparable outputs before the weights are flashed onto a real board.
 """
 from __future__ import annotations
@@ -22,7 +22,7 @@ FEATURE_NAMES = (
     "side_bias", "yaw_err", "alt_err", "chase", "bias",
 )
 
-# Output clamps — mirrored by firmware_fc/src/trained_policy.cpp.
+# Output clamps — mirrored by firmware/fc/src/trained_policy.cpp.
 V_MAX_MPS = 1.8
 YAW_MAX_DPS = 70.0
 TILT_GAIN_DEG_PER_MPS = 9.0

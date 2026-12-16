@@ -1,19 +1,19 @@
 # SWARM Cinewhoop — Симуляция, обучение и перенос на реальное железо (SITL & Sim-to-Real)
 
 > **Статус документа:** Simulation, Training & Sim-to-Real Specification v1.0  
-> **Область применения:** роевая симуляция PyBullet (`sim_swarm_3d/`), калибровка и обучение систем зрения (`server_swarm_ai/`, `firmware_cam_swarm/`), стендовые испытания роя и регламент переноса параметров на реальный борт.  
-> **Смежные документы:** [README.md](./README.md) — архитектура и протоколы; [HARDWARE_AND_SCHEMATICS.md](./HARDWARE_AND_SCHEMATICS.md) — силовая часть, питание 4S, распиновка; [sim_swarm_3d/README.md](./sim_swarm_3d/README.md) — запуск симулятора.  
+> **Область применения:** роевая симуляция PyBullet (`sim/`), калибровка и обучение систем зрения (`server/`, `firmware/cam/`), стендовые испытания роя и регламент переноса параметров на реальный борт.  
+> **Смежные документы:** [README.md](../README.md) — архитектура и протоколы; [HARDWARE_AND_SCHEMATICS.md](./HARDWARE_AND_SCHEMATICS.md) — силовая часть, питание 4S, распиновка; [sim/README.md](../sim/README.md) — запуск симулятора.  
 > **Лицензия:** [LICENSE](./LICENSE) — только самооборона и личное некоммерческое использование; коммерческое и военное применение запрещены.
 
 ---
 
 ## 0. Назначение и границы контура SITL
 
-Симулятор `sim_swarm_3d/` — это **software-in-the-loop (SITL) цифровой двойник роя**:
+Симулятор `sim/` — это **software-in-the-loop (SITL) цифровой двойник роя**:
 
 - говорит **реальным бинарным UDP-протоколом** `shared/protocol.py` (и `shared/protocol.h` на борту), без каких-либо «симуляторных» шорткатов в сервере;
-- эмулирует **полётный контроллер** (`firmware_fc`: PID/mixer, virtual bumper, failsafe FSM, autonomous_nav) и **ESP32-CAM** (`firmware_cam_swarm`: camera policy, JPEG chunking, onboard HSV detector, ESP-NOW beacons/relay);
-- **не меняет** `server_swarm_ai/`: сервер видит виртуальные борта как обычные UDP-клиенты.
+- эмулирует **полётный контроллер** (`firmware/fc`: PID/mixer, virtual bumper, failsafe FSM, autonomous_nav) и **ESP32-CAM** (`firmware/cam`: camera policy, JPEG chunking, onboard HSV detector, ESP-NOW beacons/relay);
+- **не меняет** `server/`: сервер видит виртуальные борта как обычные UDP-клиенты.
 
 Ключевой принцип отладки: **логика прошивки и координатора проверяется в симляторе, а физика, вибрации и задержки — параметризуются для последующей стендовой донастройки**.
 
@@ -25,7 +25,7 @@
 
 ```mermaid
 flowchart LR
-    subgraph SIM["sim_swarm_3d/ — цифровой двойник роя"]
+    subgraph SIM["sim/ — цифровой двойник роя"]
         RUN["sim_runner.py<br/>цикл 100 Гц, HUD, клавиши B/T/R/C, метрики CSV"]
         VD["virtual_drone.py<br/>VirtualDrone × N<br/>PyBullet rigid body + PID/mixer<br/>5×VL53L1X rayTestBatch<br/>OV2640 render_fpv + HSV detector"]
         RAD["swarm_radio.py<br/>ESP-NOW 15 Гц, RSSI path-loss<br/>Mission/Beacon/Relay TTL=2"]
@@ -37,7 +37,7 @@ flowchart LR
         PROTO["protocol.py / protocol.h<br/>единый бинарный контракт<br/>magic, CRC16-CCITT, struct"]
     end
 
-    subgraph SRV["server_swarm_ai/"]
+    subgraph SRV["server/"]
         NET["net_udp.py<br/>UDP 5600/5601/5602"]
         ASM["frame_assembler.py<br/>сборка JPEG"]
         VIS["vision_engine.py<br/>classic HSV/ArUco или YOLO"]
@@ -135,7 +135,7 @@ flowchart LR
 #### 1.4.1 Установка (macOS)
 
 ```bash
-cd sim_swarm_3d
+cd sim
 python3 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip setuptools wheel
@@ -147,7 +147,7 @@ pip install -r requirements.txt
 Если sdist PyBullet падает на новых Xcode SDK (`zutil.c: fdopen`), используйте автоматический обход:
 
 ```bash
-chmod +x install_macos.sh && ./install_macos.sh
+chmod +x ../tools/install_macos.sh && ../tools/install_macos.sh
 ```
 
 Проверка, что PyBullet собран с NumPy-буферами:
@@ -159,7 +159,7 @@ python -c "import pybullet as p; c=p.connect(p.DIRECT); print('NumPyEnabled:', p
 Сервер (второй терминал):
 
 ```bash
-cd server_swarm_ai
+cd server
 pip install -r requirements.txt   # numpy, opencv-python, ultralytics (для YOLO)
 python main.py                    # classic HSV по умолчанию; HUD включается, если есть GUI
 ```
@@ -168,10 +168,10 @@ python main.py                    # classic HSV по умолчанию; HUD в�
 
 ```bash
 # Терминал 1
-cd server_swarm_ai && python main.py
+cd server && python main.py
 
 # Терминал 2
-cd sim_swarm_3d && source .venv/bin/activate
+cd sim && source .venv/bin/activate
 python sim_runner.py --drones 1 --maze testing_arena
 ```
 
@@ -254,12 +254,12 @@ python sim_runner.py --drones 3 --maze labyrinth_1 --headless --duration 60 \
 
 Система зрения двухуровневая:
 
-1. **Сервер (`server_swarm_ai/vision_engine.py`)** — основной трекер: `classic` (HSV/ArUco) или `yolo` (YOLOv8n / YOLO11n); получает VGA/JPEG, отдаёт `err_x/err_y`, bbox, confidence, distance.
-2. **Борт (`firmware_cam_swarm/src/edge_cv.cpp`)** — резервный детектор на ESP32-CAM по `MissionTargetPacket`; работает на QVGA RGB565 в PSRAM, нужен при обрыве связи с сервером.
+1. **Сервер (`server/vision_engine.py`)** — основной трекер: `classic` (HSV/ArUco) или `yolo` (YOLOv8n / YOLO11n); получает VGA/JPEG, отдаёт `err_x/err_y`, bbox, confidence, distance.
+2. **Борт (`firmware/cam/src/edge_cv.cpp`)** — резервный детектор на ESP32-CAM по `MissionTargetPacket`; работает на QVGA RGB565 в PSRAM, нужен при обрыве связи с сервером.
 
 ### 2.1 Сбор синтетического датасета из 3D-сцен
 
-Встроенный рендер `sim_swarm_3d` уже даёт всё для автоматической разметки: сцену лабиринта, RGB-кадр `getCameraImage`, матрицы `view/projection` и `maze.target_id` (тело цели).
+Встроенный рендер `sim` уже даёт всё для автоматической разметки: сцену лабиринта, RGB-кадр `getCameraImage`, матрицы `view/projection` и `maze.target_id` (тело цели).
 
 **Идея:** прогонять сцену headless, рендерить кадр с случайной позы дрона и вычислять bbox цели двумя способами:
 
@@ -269,7 +269,7 @@ python sim_runner.py --drones 3 --maze labyrinth_1 --headless --duration 60 \
 Ниже — компактный генератор (сохраните, например, в `tools/gen_synthetic_dataset.py`). Он использует те же константы камеры, что `virtual_drone.py` (`15°` наклон, `52°` VFOV), и варьирует освещение/наклон:
 
 ```python
-"""Генератор YOLO-датасета из сцен sim_swarm_3d (headless)."""
+"""Генератор YOLO-датасета из сцен sim (headless)."""
 import math, random, sys
 from pathlib import Path
 import numpy as np
@@ -277,7 +277,7 @@ import pybullet as p
 import cv2
 
 ROOT = Path(__file__).resolve().parents[1]
-for path in (ROOT / "sim_swarm_3d", ROOT / "shared"):
+for path in (ROOT / "sim", ROOT / "shared"):
     sys.path.insert(0, str(path))
 from maze_builder import MazeBuilder
 from virtual_drone import VirtualDrone, qrot
@@ -418,13 +418,13 @@ names:
   0: target
 ```
 
-### 2.2 Дообучение YOLO для `server_swarm_ai`
+### 2.2 Дообучение YOLO для `server`
 
 Целевая модель — лёгкая nano-версия (**YOLOv8n** или **YOLO11n**), вход 640 (можно 320 для ускорения), класс 0 — цель.
 
 #### Шаги
 
-1. Установите зависимости (уже в `server_swarm_ai/requirements.txt`):
+1. Установите зависимости (уже в `server/requirements.txt`):
 
 ```bash
 pip install "ultralytics>=8.2.0"
@@ -478,7 +478,7 @@ python main.py
 python main.py --mode yolo
 ```
 
-Полезные env-переменные (`server_swarm_ai/config.py`):
+Полезные env-переменные (`server/config.py`):
 
 | Переменная | Значение по умолчанию | Назначение |
 |---|---|---|
@@ -547,7 +547,7 @@ PY
 
 #### Методика подбора HSV в симуляторе
 
-Сцена `sim_swarm_3d` рендерит цель `TARGET_RGBA = (1.0, 0.07, 0.03)` — насыщенный красно-оранжевый куб, но под разным светом его HSV в OpenCV-шкале смещается. Рекомендуемый процесс:
+Сцена `sim` рендерит цель `TARGET_RGBA = (1.0, 0.07, 0.03)` — насыщенный красно-оранжевый куб, но под разным светом его HSV в OpenCV-шкале смещается. Рекомендуемый процесс:
 
 1. **Снять распределение цвета.** Запустите симулятор в `--standalone --no-video` нельзя (нужен рендер для детектора), поэтому используйте обычный запуск одиночного дрона с целью в поле зрения:
 
@@ -571,7 +571,7 @@ SWARM_TARGET_H_MIN=0 SWARM_TARGET_H_MAX=12 \
 SWARM_TARGET_S_MIN=110 SWARM_TARGET_V_MIN=70 \
 SWARM_TARGET_MIN_AREA=40 SWARM_TARGET_MAX_AREA=30720 \
 SWARM_TARGET_MIN_CONF=30 \
-python server_swarm_ai/main.py
+python server/main.py
 ```
 
 4. **Подбор площади и confidence на QVGA.** При 320×240 цель 100 мм на дистанции:
@@ -799,7 +799,7 @@ PY
 - **Предварительная разведка:** `--mapping` включает фазу MAPPING до первого назначения целей (`--mapping-timeout`, `--mapping-coverage`); в сводке видно `phase=MAP map=NN%`, после завершения — `phase=RUN`. При обнаружении контакта фаза завершается досрочно и рой сразу реагирует.
 - **Потеря борта и recon:** при исчезновении борта из обмена дольше `drone_timeout_s` (1 с) свободный борт получает режим `RECON`; в сводке растут `lost=`/`recon=`, `--recon-timeout` ограничивает длительность задачи. Проверяйте также сценарий с одним бортом, выключенным/выведенным из строя (см. `ReconTests`).
 
-Юнит-тесты модели видимости: `python3 -m unittest discover -s sim_swarm_3d -p 'test_shared_vision.py'`; серверного фьюжна и карты: `python3 -m unittest discover -s server_swarm_ai -p 'test_shared_vision.py'`.
+Юнит-тесты (из корня репозитория): `python3 -m unittest discover -s tests -p 'test_*.py'` (симуляция: `tests/sim`, сервер: `tests/server`).
 
 ---
 
@@ -814,7 +814,7 @@ PY
 | HSV-диапазоны (`h_min..v_max`), `min_area`, `max_area`, `min_confidence`, `target_width_mm` | `config.py` → `MissionTargetPacket` → `edge_cv.cpp` | **Да (стартовые значения)** | Перекалибровать под реальное освещение, объектив OV2640 и JPEG-артефакты | В симуляторе рендер идеализированный, на ESP32 — Bayer/JPEG/шумы и автоэкспозиция |
 | Логика `autonomous_nav` (состояния FORWARD/TURN, `NAV_FRONT_SLOW_MM=700`, `FRONT_TURN=450`, `TURN_ANGLE=75°`, `TURN_RATE=60°/с`, таймауты 1400/3200 мс) | `autonomous_nav.h/.cpp`, `virtual_drone.py` | **Да** (алгоритм и пороги) | Проверить на реальных оборотах/инерции; при необходимости изменить скорость доворота и таймауты | Логика отвязана от физики, но реальная инерция и задержка управления меняют «перелёт» угла |
 | Обученная CEM-политика `3×10` (веса из `train_all_cycle.py`) в `AUTONOMOUS_SWARM` | `trained_policy_data.h/.cpp`, `policy_runtime.py`, `export_to_firmware.py` | **Да** (веса и нормализация — 1-в-1, проверяется `--verify`) | Стендовая обкатка на привязи; скорость/цель на борту пока не оцениваются (нули) | См. §4.5: политика обучена на синтетической динамике; нужны оценка скорости и дообучение после калибровки |
-| Тайминги Failsafe: `SERVER_LOSS_AUTONOMY_MS=200`, `FULL_LOSS_EMERGENCY_MS=2000`, `ARM_PACKETS_REQUIRED=10` | `firmware_fc/main.cpp`, `virtual_drone.py` | **Да** | Проверить реальную задержку Wi-Fi/ESP-NOW и потерю пакетов; при необходимости увеличить окна | В симуляторе сеть идеальна; в реальности возможны всплески потерь |
+| Тайминги Failsafe: `SERVER_LOSS_AUTONOMY_MS=200`, `FULL_LOSS_EMERGENCY_MS=2000`, `ARM_PACKETS_REQUIRED=10` | `firmware/fc/main.cpp`, `virtual_drone.py` | **Да** | Проверить реальную задержку Wi-Fi/ESP-NOW и потерю пакетов; при необходимости увеличить окна | В симуляторе сеть идеальна; в реальности возможны всплески потерь |
 | Altitude layers `350 + (id%3)*150`, `NAV_ALT_KP=0.5`, `NAV_HOVER_THROTTLE=500`, `NAV_THROTTLE_MIN/MAX=280/820` | `autonomous_nav.h`, `swarm_coordinator.py` | **Частично** | **Hover throttle и пределы тяги — стендовая настройка**; `KP/PID` — по логам реального висения | Реальная тяга, масса и просадка 4S меняют «500 = висение» |
 | Каскадные PID углов/скоростей: `angle 6.0`, `rate roll/pitch 1.4/0.04/0.006`, `yaw 2.0/0.05/0` | `pid_mixer.cpp` | **Нет (только как старт)** | **Обязательно** перетюнить на реальных моторах/раме с MPU-6050: вибрации, задержка IMU, Looptime | Вибрации и шум гироскопа увеличивают D-составляющую и могут вызвать автоколебания; в симуляторе IMU идеален |
 | Внешние PID сервера: `outer_roll/pitch_kp=22`, `outer_yaw_kp=140/kd=15`, `inner 4.0/0.15` | `config.py`, `swarm_coordinator.py` | **Частично** | Проверить на реальной задержке видео и динамике; при задержке >100 мс снижать kp | Петля «камера→UDP→сервер→UDP→FC» на железе имеет задержку |
@@ -824,15 +824,15 @@ PY
 | Тяга/моторы: `T = mg · motor/2000`, `τ=0.05 с` | `virtual_drone.py` | **Нет** | Снять тягу на стенде (thrust stand), задать кривую тяги и инерцию винтов, проверить DShot/PWM | Реальные моторы имеют нелинейную кривую тяги и задержку ESC |
 | ESP-NOW: `range=8 м`, `n=2.2`, порог −92 дБм, 15 Гц beacon, 5 Гц mission/relay, TTL 2 | `swarm_radio.py`, `protocol.h` | **Частично** | Замерить реальный RSSI в помещении, подобрать TTL/периоды/порог | Стены, люди и антенны меняют затухание; симулятор использует log-distance модель |
 | CRC16-CCITT, структуры пакетов, magic, порты 5600/5601/5602 | `shared/protocol.py/.h` | **Да, байт-в-байт** | Ничего | Это единый контракт, проверяется идентичностью struct |
-| Команды/флаги состояний FSM, `CTRL_FLAG_*`, `SWARM_STATE_*`, роли | `protocol.py/.h`, `firmware_fc/main.cpp` | **Да** | — | Логика уже общая |
+| Команды/флаги состояний FSM, `CTRL_FLAG_*`, `SWARM_STATE_*`, роли | `protocol.py/.h`, `firmware/fc/main.cpp` | **Да** | — | Логика уже общая |
 | `CAMERA_TILT_DEG=15°`, `VFOV=52°`, фокус 250/500 px | `virtual_drone.py`, `edge_cv.cpp` | **Нет (геометрия)** | Замерить фактический наклон кронштейна и FOV объектива OV2640; пересчитать фокус | Иное поле зрения меняет `dist_mm` и `err_x/err_y` |
 
 ### 4.2 Порядок донастройки на стенде
 
 1. **Электрика и логика без винтов («холодный» тест).**
    - Проверить питание 4S → BEC 5 В → LDO 3.3 В, токи, TVS, полярность.
-   - Пустить `pio run -e ... --target upload` для `firmware_fc` и `firmware_cam_swarm`; проверить `Serial` логи: I2C-скан (MPU-6050 `0x68`, VL53L1X `0x30–0x34` после XSHUT-инициализации), `edge_cv.begin()`, Wi-Fi/UDP-регистрацию на сервере.
-   - Убедиться, что `server_swarm_ai` видит борт в HUD, телеметрия 50 Гц, `CamStatus` 1 Гц.
+   - Пустить `pio run -e ... --target upload` для `firmware/fc` и `firmware/cam`; проверить `Serial` логи: I2C-скан (MPU-6050 `0x68`, VL53L1X `0x30–0x34` после XSHUT-инициализации), `edge_cv.begin()`, Wi-Fi/UDP-регистрацию на сервере.
+   - Убедиться, что `server` видит борт в HUD, телеметрия 50 Гц, `CamStatus` 1 Гц.
 2. **MPU-6050: калибровка и фильтр.**
    - Выполнить калибровку покоя (`imu.calibrate(2000,3)`), проверить уровень шума гироскопа/акселерометра; при вибрации от моторов — механическая виброразвязка TPU, программный LPF.
    - Начать с консервативных rate-PID (P меньше, D=0 или малый), затем повышать P и добавлять D по тесту «ступенька» на стенде.
@@ -857,7 +857,7 @@ PY
 
 **Этап A — стенд без винтов («холодный» тест):**
 
-- [ ] Прошивки `firmware_fc` и `firmware_cam_swarm` собраны и залиты; логи `Serial` без ошибок.
+- [ ] Прошивки `firmware/fc` и `firmware/cam` собраны и залиты; логи `Serial` без ошибок.
 - [ ] I2C-устройства найдены: `MPU-6050 0x68`, `5× VL53L1X 0x30–0x34`; все 5 ToF дают адекватные дистанции.
 - [ ] ESP32-CAM инициализирует OV2640, `edge_cv.begin()` успешен (PSRAM ок), JPEG-поток доходит до сервера, HUD показывает кадр и телеметрию.
 - [ ] Проверены направления моторов (без винтов), ESC инициализирован, PWM/DShot корректен, `MOTOR_IDLE` безопасен.
@@ -897,28 +897,27 @@ PY
 ### 4.5 Перенос обученных политик в прошивку (`export_to_firmware.py`)
 
 Обучение (`train_all_cycle.py`, CEM) оставляет по каждому сценарию линейную
-политику `3×10` в `sim_swarm_3d/models/cycle/policy_<scenario>.npz` и
+политику `3×10` в `sim/models/cycle/policy_<scenario>.npz` и
 `models/policy_{guided,autonomous}.npz`; параметры роевой координации — в
-`models/swarm_mind.npz`. Скрипт `sim_swarm_3d/export_to_firmware.py`
+`models/swarm_mind.npz`. Скрипт `tools/export_to_firmware.py`
 превращает эти артефакты в исходники прошивки:
 
 ```bash
-cd sim_swarm_3d
-python export_to_firmware.py --list        # что доступно: сценарий/поколение/val_reward
-python export_to_firmware.py               # экспорт + верификация
-python export_to_firmware.py --only assault_autonomous,hunt_autonomous
+python3 tools/export_to_firmware.py --list        # что доступно: сценарий/поколение/val_reward
+python3 tools/export_to_firmware.py               # экспорт + верификация
+python3 tools/export_to_firmware.py --only assault_autonomous,hunt_autonomous
 ```
 
 Что генерируется / используется:
 
 | Артефакт | Назначение |
 |---|---|
-| `firmware_fc/src/trained_policy_data.h` | **генерируется**: веса всех обученных политик, метаданные (сценарий, режим, поколение CEM, `val_reward`, локация) и контрольная сумма FNV-1a матрицы весов |
-| `firmware_fc/src/trained_policy.h/.cpp` | рантайм: `trainedPolicyFeatures()` (нормализация 10 признаков) + `TrainedPolicy::apply()` (выходы `v_fwd`, `v_right`, `yaw_rate` и наклоны `pitch/roll`); **зеркало** `sim_swarm_3d/policy_runtime.py` |
-| `firmware_fc/src/autonomous_nav.h/.cpp` | `AutonomousNav::enableTrainedPolicy()/setTrainedPolicy(name)`: в `AUTONOMOUS_SWARM` вместо ручного wall-follower используется обученная политика; газ (высота) и виртуальный бампер — те же, что в симуляторе |
-| `firmware_fc/src/main.cpp` | на старте выбирается политика по умолчанию (`assault_autonomous`) и печатается в `Serial`; макросы `FC_USE_TRAINED_POLICY=0` (отключить) и `FC_TRAINED_POLICY_SCENARIO="hunt_autonomous"` (другая политика) |
-| `firmware_cam_swarm/include/swarm_tuned_params.h` | **генерируется**: `swarm_mind.npz` → `SWARM_TUNED_*` (радиус сенсора, период сообщений, TTL контактов, веса стоимости/срочности, гистерезис, RTB-порог) + пересчёт порогов на 4S (`…_MV_4S`, 14500/14000/13200 мВ) |
-| `sim_swarm_3d/models/export/deploy_manifest.json` | **не в git**: провенанс экспорта — откуда взяты веса, поколение, val_reward, контрольные суммы |
+| `firmware/fc/src/trained_policy_data.h` | **генерируется**: веса всех обученных политик, метаданные (сценарий, режим, поколение CEM, `val_reward`, локация) и контрольная сумма FNV-1a матрицы весов |
+| `firmware/fc/src/trained_policy.h/.cpp` | рантайм: `trainedPolicyFeatures()` (нормализация 10 признаков) + `TrainedPolicy::apply()` (выходы `v_fwd`, `v_right`, `yaw_rate` и наклоны `pitch/roll`); **зеркало** `sim/policy_runtime.py` |
+| `firmware/fc/src/autonomous_nav.h/.cpp` | `AutonomousNav::enableTrainedPolicy()/setTrainedPolicy(name)`: в `AUTONOMOUS_SWARM` вместо ручного wall-follower используется обученная политика; газ (высота) и виртуальный бампер — те же, что в симуляторе |
+| `firmware/fc/src/main.cpp` | на старте выбирается политика по умолчанию (`assault_autonomous`) и печатается в `Serial`; макросы `FC_USE_TRAINED_POLICY=0` (отключить) и `FC_TRAINED_POLICY_SCENARIO="hunt_autonomous"` (другая политика) |
+| `firmware/cam/include/swarm_tuned_params.h` | **генерируется**: `swarm_mind.npz` → `SWARM_TUNED_*` (радиус сенсора, период сообщений, TTL контактов, веса стоимости/срочности, гистерезис, RTB-порог) + пересчёт порогов на 4S (`…_MV_4S`, 14500/14000/13200 мВ) |
+| `sim/models/export/deploy_manifest.json` | **не в git**: провенанс экспорта — откуда взяты веса, поколение, val_reward, контрольные суммы |
 
 Признаки политики (общие для симулятора и прошивки, `FEATURE_NAMES`):
 `t_fwd`, `t_right` (вектор цели в связанных осях / 4 м), `v_fwd`, `v_right`
@@ -937,8 +936,8 @@ python export_to_firmware.py --only assault_autonomous,hunt_autonomous
 **Прошивка и проверка на реальном борту (проверено на ESP32-WROOM, CP2102):**
 
 ```bash
-pio run -d firmware_fc                                       # сборка (включая trained_policy.cpp)
-pio run -d firmware_fc -t upload --upload-port /dev/cu.usbserial-0001
+pio run -d firmware/fc                                       # сборка (включая trained_policy.cpp)
+pio run -d firmware/fc -t upload --upload-port /dev/cu.usbserial-0001
 pio device monitor -p /dev/cu.usbserial-0001 -b 115200       # или любой serial-терминал
 ```
 
@@ -960,7 +959,7 @@ pio device monitor -p /dev/cu.usbserial-0001 -b 115200       # или любой
 это штатно; отправка `HELP` в терминал проверяет UART-парсер команд стенда
 (`[CMD] BENCH ON | BENCH OFF | MOTOR ...`). При обрыве/шуме на 921600 baud
 повторите upload (ошибка `Invalid head of packet` в конце — транзиентная,
-образ уже записан) или снизьте `upload_speed` в `firmware_fc/platformio.ini`.
+образ уже записан) или снизьте `upload_speed` в `firmware/fc/platformio.ini`.
 
 **Ограничения переноса (важно при первом запуске на железе):**
 
@@ -983,23 +982,23 @@ pio device monitor -p /dev/cu.usbserial-0001 -b 115200       # или любой
 
 ```bash
 # Проверка симулятора без сервера (headless CI)
-cd sim_swarm_3d && source .venv/bin/activate
+cd sim && source .venv/bin/activate
 python sim_runner.py --drones 3 --maze labyrinth_1 --headless --duration 20 --standalone
 
 # Полный стенд: сервер classic + 3 дрона
 # Терминал 1
-cd server_swarm_ai && python main.py
+cd server && python main.py
 # Терминал 2
-cd sim_swarm_3d && source .venv/bin/activate
+cd sim && source .venv/bin/activate
 python sim_runner.py --drones 3 --maze labyrinth_1
 
 # Полный стенд с YOLO
-cd server_swarm_ai
+cd server
 SWARM_VISION_MODE=yolo SWARM_YOLO_MODEL=models/target_yolov8n.pt \
 SWARM_YOLO_CONF=0.35 SWARM_YOLO_IMGSZ=640 python main.py
 
 # Стресс blackout + строгий failsafe (5 дронов)
-cd sim_swarm_3d
+cd sim
 python sim_runner.py --drones 5 --maze labyrinth_2 --espnow-range 5.0 \
     --strict-failsafe --csv-log blackout.csv
 
@@ -1010,4 +1009,4 @@ python sim_runner.py --drones 3 --maze labyrinth_1 --headless --duration 90 \
 
 ---
 
-*Документ синхронизирован с текущими константами `sim_swarm_3d/virtual_drone.py`, `swarm_radio.py`, `maze_builder.py`, `firmware_fc/src/{autonomous_nav,tof_array,pid_mixer}.{h,cpp}`, `firmware_cam_swarm/src/edge_cv.{h,cpp}` и `server_swarm_ai/{config,vision_engine,swarm_coordinator}.py`. При изменении этих констант обновляйте соответствующие таблицы раздела 4.*
+*Документ синхронизирован с текущими константами `sim/virtual_drone.py`, `swarm_radio.py`, `maze_builder.py`, `firmware/fc/src/{autonomous_nav,tof_array,pid_mixer}.{h,cpp}`, `firmware/cam/src/edge_cv.{h,cpp}` и `server/{config,vision_engine,swarm_coordinator}.py`. При изменении этих констант обновляйте соответствующие таблицы раздела 4.*

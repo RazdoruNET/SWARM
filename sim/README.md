@@ -4,12 +4,12 @@
 
 A software-in-the-loop simulator for the SWARM micro-UAV project. It speaks
 the real binary UDP protocol from [`../shared/protocol.py`](../shared/protocol.py)
-and works with the unmodified [`../server_swarm_ai`](../server_swarm_ai) server.
+and works with the unmodified [`../server`](../server) server.
 
 ## Install
 
 ```bash
-cd sim_swarm_3d
+cd sim
 python3 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip setuptools wheel
@@ -24,7 +24,7 @@ pip install -r requirements.txt
 > Remove the `#define fdopen(fd, mode) NULL` block from `zutil.h` in the
 > unpacked sdist (macOS libc provides `fdopen`) and run
 > `pip install . --no-build-isolation` from that directory. The helper
-> `install_macos.sh` automates this workaround.
+> [`tools/install_macos.sh`](../tools/install_macos.sh) automates this workaround.
 
 ## Procedural scenes
 
@@ -189,12 +189,12 @@ the best configuration is saved to `models/swarm_mind.npz`
 
 ## Screenshots gallery
 
-`capture_screenshots.py` runs the assault scenario in every procedural scene and
+`tools/capture_screenshots.py` runs the assault scenario in every procedural scene and
 renders 1280x720 captures: operator top view (transparent ceiling),
 third-person chase and onboard FPV; plus contact sheets:
 
 ```bash
-python capture_screenshots.py --size 1280x720 --out-dir screenshots
+python ../tools/capture_screenshots.py --size 1280x720 --out-dir screenshots
 ```
 
 Outputs in `screenshots/`: `<scene>_{top,third,fpv}.png` for `apartment`,
@@ -221,7 +221,7 @@ advancing on it (assault head-start ~35% of the route), random procedural
 scene, top-down camera with transparent ceiling and the trained models loaded:
 
 ```bash
-cd sim_swarm_3d
+cd sim
 python sim_runner.py
 ```
 
@@ -231,19 +231,19 @@ python sim_runner.py
 ## Run server + simulator (paired SITL)
 
 Use `--server` (or `--no-opponents`) to disable the default opponents scene
-and connect to `server_swarm_ai` instead.
+and connect to `server` instead.
 
 Terminal 1 (ground station, arm with `A` in the HUD window):
 
 ```bash
-cd server_swarm_ai
+cd server
 python main.py
 ```
 
 Terminal 2 (swarm of 3 drones in `labyrinth_1`):
 
 ```bash
-cd sim_swarm_3d
+cd sim
 python sim_runner.py --server --drones 3 --maze labyrinth_1
 ```
 
@@ -458,7 +458,7 @@ PyBullet window hotkeys (the standard PyBullet side panel stays visible;
 | `N` | Toggle the `SWARM FPV WALL` OpenCV window (all drones first-person) |
 | `Q` / `ESC` | Quit |
 
-Server HUD hotkeys (see `server_swarm_ai/hud_dashboard.py`): `A` arm all,
+Server HUD hotkeys (see `server/hud_dashboard.py`): `A` arm all,
 `D` disarm all, `S` toggle selected, `SPACE` E-stop, `R` force autonomous,
 `L` land, `N` cycle selected drone, `1..9` select drone, `Q` quit.
 
@@ -486,15 +486,15 @@ Server HUD hotkeys (see `server_swarm_ai/hud_dashboard.py`): `A` arm all,
 | `viewer_wall.py` | OpenCV FPV wall: live first-person tiles of all drones + HUD text, used by `--show` and `sim_runner.py --fpv-wall` |
 | `sim_runner.py` | PyBullet loop, scheduling, metrics, hotkeys, debug rays/overlay |
 | `policy_runtime.py` | Shared linear-policy runtime (10 features → v_fwd/v_right/yaw + tilt); single source of truth for the simulator and the firmware export |
-| `export_to_firmware.py` | Sim-to-real exporter: trained CEM policies → `firmware_fc/src/trained_policy_data.h`, swarm tuning → `firmware_cam_swarm/include/swarm_tuned_params.h`, plus host cross-check (`--verify`) |
+| `../tools/export_to_firmware.py` | Sim-to-real exporter (in `tools/`): trained CEM policies → `firmware/fc/src/trained_policy_data.h`, swarm tuning → `firmware/cam/include/swarm_tuned_params.h`, plus host cross-check (`--verify`) |
 
 ## Sim-to-real: export trained policies to the real FC
 
 Training artifacts (from `train_all_cycle.py`) are exported to C++ headers and
-run on the flight controller by `firmware_fc/src/trained_policy.cpp`:
+run on the flight controller by `firmware/fc/src/trained_policy.cpp`:
 
 ```bash
-cd sim_swarm_3d
+cd tools
 python export_to_firmware.py --list        # scenarios / generations / val_reward
 python export_to_firmware.py               # writes headers + manifest, verifies
 ```
@@ -502,9 +502,9 @@ python export_to_firmware.py               # writes headers + manifest, verifies
 - `--verify` compiles `trained_policy.cpp` (and `autonomous_nav.cpp`) for the
   host and checks 240 input sweeps against `policy_runtime.py` (features ≤3e-7,
   outputs ≤3e-5) plus the FNV-1a checksums stored in the generated header.
-- `firmware_fc/src/main.cpp` enables the default policy (`assault_autonomous`)
+- `firmware/fc/src/main.cpp` enables the default policy (`assault_autonomous`)
   for `SWARM_STATE_AUTONOMOUS_SWARM`; override with
   `-DFC_TRAINED_POLICY_SCENARIO="hunt_autonomous"` or disable with
   `-DFC_USE_TRAINED_POLICY=0`.
-- Manifest: `sim_swarm_3d/models/export/deploy_manifest.json` (git-ignored).
-- Details, feature table and transfer caveats: see `SIMULATION_AND_TRAINING.md` §4.5.
+- Manifest: `sim/models/export/deploy_manifest.json` (git-ignored).
+- Details, feature table and transfer caveats: see [`docs/SIMULATION_AND_TRAINING.md`](../docs/SIMULATION_AND_TRAINING.md) §4.5.

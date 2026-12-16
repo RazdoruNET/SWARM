@@ -176,7 +176,7 @@ M4 (RL, CW)  = T + roll + pitch - yaw
 
 Порты UDP задаются в одном месте (общий заголовок `swarm_protocol.h`): `5600/5601/5602`. Сервер слушает 5600/5601 и шлёт на 5602. IP бортов назначаются DHCP с резервированием по MAC; IP сервера фиксирован `192.168.0.216`.
 
-**Безопасность канала управления.** Все пакеты сервер → борт (`ControlPacket`, `CamConfigPacket`, `MissionTargetPacket`) дополняются 16-байтовым тегом HMAC-SHA256; тот же ключ (`SWARM_AUTH_KEY` на сервере, `CAM_AUTH_KEY` в прошивке) подписывает кадры ESP-NOW (beacon/mission/relay) и резервные кадры ИК-канала (`SwarmIrFrame`, payload 32 Б + 16 Б тег). CAM принимает UDP-команды только с IP сервера (`CAM_SERVER_IP`), проверяет `drone_id` и монотонный `seq` (защита от повтора). Wi-Fi-учётные данные, IP сервера и ключ хранятся в git-ignored `firmware_cam_swarm/include/swarm_secrets.h` (шаблон — `swarm_secrets.example.h`). Сервер по умолчанию слушает только `127.0.0.1`; для реального стенда задайте `SWARM_HOST=0.0.0.0` (или адрес интерфейса), `SWARM_AUTH_KEY` и, при необходимости, `SWARM_ALLOWED_DRONE_IPS`. SoftAP на CAM по умолчанию выключен (`CAM_ENABLE_SOFTAP=0`).
+**Безопасность канала управления.** Все пакеты сервер → борт (`ControlPacket`, `CamConfigPacket`, `MissionTargetPacket`) дополняются 16-байтовым тегом HMAC-SHA256; тот же ключ (`SWARM_AUTH_KEY` на сервере, `CAM_AUTH_KEY` в прошивке) подписывает кадры ESP-NOW (beacon/mission/relay) и резервные кадры ИК-канала (`SwarmIrFrame`, payload 32 Б + 16 Б тег). CAM принимает UDP-команды только с IP сервера (`CAM_SERVER_IP`), проверяет `drone_id` и монотонный `seq` (защита от повтора). Wi-Fi-учётные данные, IP сервера и ключ хранятся в git-ignored `firmware/cam/include/swarm_secrets.h` (шаблон — `swarm_secrets.example.h`). Сервер по умолчанию слушает только `127.0.0.1`; для реального стенда задайте `SWARM_HOST=0.0.0.0` (или адрес интерфейса), `SWARM_AUTH_KEY` и, при необходимости, `SWARM_ALLOWED_DRONE_IPS`. SoftAP на CAM по умолчанию выключен (`CAM_ENABLE_SOFTAP=0`).
 
 ### 3.3 Бинарный протокол UDP и UART
 
@@ -220,7 +220,7 @@ M4 (RL, CW)  = T + roll + pitch - yaw
 #### 3.4.3 Предварительная разведка/карта и recon при потере борта
 
 - **Фаза MAPPING (до развёртывания):** в автономном рое (`SwarmConfig.mapping_enabled`, CLI `--mapping`) борта сначала облетают ещё не просмотренные клетки (`SWARM_ROLE_AUTONOMOUS_MAPPING` / `SWARM_MISSION_MODE_MAPPING`), накапливая общую карту покрытия (`map=%` в сводке). Фаза завершается при достижении `mapping_target_coverage`, по `mapping_timeout_s` или досрочно, если контакт уже обнаружен (тогда рой сразу переходит к реакции).
-- **Серверная карта:** `OccupancyMap` (`server_swarm_ai/occupancy_map.py`) фьюзит телеметрию всех бортов: горизонтальные ToF-лучи (front/left/right/rear) отмечают свободные клетки и стены, а поза считается dead-reckoning интегрированием `flow_v*_mps` с поворотом по `yaw_deg` (грубая оценка в системе старта — не метрическая карта). Включается `SWARM_MAP=1` (по умолчанию), шаг `SWARM_MAP_CELL_M=0.5`; `SWARM_MAPPING=1` добавляет `TARGET_CFG_FLAG_MAPPING` в `MissionTargetPacket`, CAM транслирует роль/режим MAPPING в маяк/миссию.
+- **Серверная карта:** `OccupancyMap` (`server/occupancy_map.py`) фьюзит телеметрию всех бортов: горизонтальные ToF-лучи (front/left/right/rear) отмечают свободные клетки и стены, а поза считается dead-reckoning интегрированием `flow_v*_mps` с поворотом по `yaw_deg` (грубая оценка в системе старта — не метрическая карта). Включается `SWARM_MAP=1` (по умолчанию), шаг `SWARM_MAP_CELL_M=0.5`; `SWARM_MAPPING=1` добавляет `TARGET_CFG_FLAG_MAPPING` в `MissionTargetPacket`, CAM транслирует роль/режим MAPPING в маяк/миссию.
 - **Watchdog потери борта:** в рое борт, пропавший из обмена дольше `drone_timeout_s`, помечается потерянным; свободный борт (с приоритетом над обычным claim) получает задачу `RECON` (`SWARM_ROLE_AUTONOMOUS_RECON` / `SWARM_MISSION_MODE_RECON`) — к последней позиции потерянного борта либо к последнему контакту, свидетелем которого он был. Задача снимается при возврате борта или по `recon_timeout_s`. На сервере `expire_links()` фиксирует потерянные борта и при потере свидетеля общего контакта создаёт `recon_request` с последней оценённой позицией (видно в логе `lost=/recon=`).
 - **Прошивка:** CAM выставляет роль/режим MAPPING/RECON по флагу `MissionTargetPacket` и по `SwarmEspNow::anyNeighborLost()` (сосед пропал дольше 2 с), распространяя состояние через beacon/mission; выбор конкретной точки разведки и детальный маршрут карты остаются за симулятором/серверной картой, а полёт выполняет штатный контур `AutonomousNav`.
 
@@ -333,31 +333,58 @@ Failsafe — **latching**: автоматического возврата в `A
 ```text
 /SWARM
 ├── README.md                      # этот документ (SSOT)
-├── /protocol                      # общий бинарный протокол (C header + Python-модуль)
-│   ├── swarm_protocol.h           # структуры, CRC16, UART-парсер, порты, magic
-│   └── swarm_protocol.py          # struct-форматы, сборка/разбор, VideoReassembler
-├── /firmware_fc                   # ESP32-WROOM-DA (PlatformIO, Arduino/ESP-IDF + FreeRTOS)
-│   ├── platformio.ini
-│   ├── /src                       # esp32fc.ino: задачи Core 0/Core 1, PID, микшер, failsafe
-│   └── /lib
-│       ├── /mpu6050               # лёгкий I2C burst-драйвер, DLPF/диапазоны, калибровка
-│       ├── /vl53l1x               # драйвер 5× датчиков, XSHUT-инициализация, асинхронный опрос
-│       └── /swarm_protocol        # ссылка/синхронизация с /protocol
-├── /firmware_cam_swarm            # ESP32-CAM (PlatformIO, Arduino)
-│   ├── platformio.ini
-│   └── /src                       # захват OV2640, фрагментация JPEG, UDP↔UART мост, CamConfig
-├── /server_swarm_ai               # «компьютер-матка» (Python 3)
+├── LICENSE
+├── /docs                          # проектная документация
+│   ├── HARDWARE_AND_SCHEMATICS.md # аппаратная часть, питание, распиновка, CNC
+│   └── SIMULATION_AND_TRAINING.md # симулятор, обучение, стенд, sim-to-real
+├── /shared                        # единый бинарный протокол (C header + Python)
+│   ├── protocol.h                 # структуры, CRC16, валидаторы, порты, флаги
+│   └── protocol.py                # struct-форматы, сборка/разбор, auth-тег
+├── /firmware
+│   ├── /fc                        # ESP32-WROOM-DA (PlatformIO, Arduino/FreeRTOS)
+│   │   ├── platformio.ini
+│   │   └── /src                   # задачи Core 0/1, PID, микшер, failsafe, nav, policy
+│   └── /cam                       # ESP32-CAM (PlatformIO, Arduino)
+│       ├── platformio.ini
+│       ├── /include               # секреты (git-ignored), тюнинг, конфиг камеры
+│       └── /src                   # OV2640/JPEG, UDP↔UART мост, ESP-NOW, ИК, edge CV
+├── /server                        # «компьютер-матка» (Python 3)
 │   ├── requirements.txt
-│   ├── /swarm_server              # UDP-приём видео/телеметрии, реконструкция JPEG, трекер, детектор
-│   │                              # (YOLOv8/v11 nano/small, ArUco/классическое CV), планировщик роя,
-│   │                              # контроллер PID-наведения, карта коридоров (2D occupancy), диспетчер целей
-│   └── /configs                   # калибровки камер, порты, IP, веса моделей
-├── /hardware_cnc_3d               # аппаратная часть
-│   ├── /pcb                       # KiCad/герберы PDB, схема BEC/делителя/разъёмов
-│   ├── /cnc                       # G-code фрезеровки FR4 и карбона (CNC 3020)
-│   ├── /stl                       # дакты, демпферы, крепления (TPU)
-│   └── /bom                       # BOM.csv, паспорта датчиков, чертежи рамы
-└── /tools                         # стендовые утилиты: тесты протокола, генераторы, логгеры
+│   ├── main.py                    # asyncio-ядро: UDP, vision, control, HUD
+│   ├── config.py                  # env-настройки и сборка пакетов
+│   ├── net_udp.py                 # приём видео/телеметрии, отправка команд
+│   ├── frame_assembler.py         # сборка фрагментированных JPEG
+│   ├── vision_engine.py           # classic HSV/ArUco и YOLO-детектор
+│   ├── swarm_coordinator.py       # реестр бортов, PID-наведение, общий контакт, watchdog
+│   ├── occupancy_map.py           # глобальная карта из ToF + dead reckoning
+│   └── hud_dashboard.py           # операторский HUD: плитки, телеметрия, карта, видео
+├── /sim                           # цифровой двойник роя (PyBullet SITL)
+│   ├── README.md                  # запуск, сцены, модули симулятора
+│   ├── requirements.txt
+│   ├── sim_runner.py              # цикл PyBullet, метрики, запись видео
+│   ├── virtual_drone.py           # модель борта, сенсоры, FPV, прошивочная логика
+│   ├── maze_builder.py            # процедурные сцены и лабиринты
+│   ├── training_scenario.py       # сценарии, цели, стрельба, white flag
+│   ├── swarm_intellect.py         # рой: контакты, аукцион, MAPPING, RECON
+│   ├── swarm_vision.py            # FOV/LOS и общая карта видимости
+│   ├── swarm_radio.py             # ESP-NOW/ИК модель, relay, shared target
+│   ├── sim_net_bridge.py          # UDP-мост SITL ↔ сервер
+│   ├── air_defense.py             # сценарий ПВО
+│   ├── policy_runtime.py          # рантайм линейных политик (общий с прошивкой)
+│   ├── train_*.py                 # обучение политик/зрения/режимов/цикл
+│   ├── viewer_wall.py             # FPV-стена OpenCV
+│   ├── /models                    # обученные веса и история обучения
+│   ├── /screenshots               # галерея кадров сцен
+│   ├── /recordings, /artifacts    # демо-видео и артефакты запусков (git-ignored)
+├── /tests                         # юнит-тесты (unittest)
+│   ├── /sim/test_shared_vision.py
+│   └── /server/test_shared_vision.py
+├── /tools                         # утилиты сопровождения/экспорта
+│   ├── README.md
+│   ├── install_macos.sh           # сборка PyBullet/OpenCV на macOS
+│   ├── export_to_firmware.py      # экспорт обученных политик в прошивку + verify
+│   └── capture_screenshots.py     # генерация галереи скриншотов
+└── /3d_models                     # STL/описания рамы Demeter Cinewhoop
 ```
 
 ### 5.2 Дорожная карта (этапы и критерии готовности)

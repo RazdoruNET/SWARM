@@ -8,7 +8,7 @@ from typing import Dict, Optional, Tuple
 
 try:
     from . import config as _config_module
-except ImportError:  # script mode: python server_swarm_ai/main.py
+except ImportError:  # script mode: python server/main.py
     import config as _config_module
 
 from protocol import (

@@ -5,9 +5,9 @@ Implements:
   motor spin-up inertia, elastic wall bounces, battery discharge);
 * 5x VL53L1X rangefinders via ``pybullet.rayTestBatch`` with Gaussian noise;
 * OV2640 FPV rendering through ``pybullet.getCameraImage``;
-* full emulation of ``firmware_fc`` (PID rate/angle mixer, virtual bumper,
+* full emulation of ``firmware/fc`` (PID rate/angle mixer, virtual bumper,
   arming sequence, 200 ms server-loss timeout, autonomous swarm fallback,
-  failsafe / emergency landing) and ``firmware_cam_swarm`` (JPEG camera
+  failsafe / emergency landing) and ``firmware/cam`` (JPEG camera
   policy, onboard HSV target detector, local guidance);
 * ESP-NOW neighbour avoidance, shared target vectors and multi-hop relay are
   driven by :class:`swarm_radio.SwarmRadio`.
@@ -144,7 +144,7 @@ TOF_UPDATE_PERIOD_S = 0.02      # VL53L1X timing budget 20 ms
 CAMERA_TILT_DEG = 15.0
 CAMERA_VFOV_DEG = 52.0
 
-# Autonomous navigation (mirrors firmware_fc/src/autonomous_nav.h)
+# Autonomous navigation (mirrors firmware/fc/src/autonomous_nav.h)
 NAV_FRONT_SLOW_MM = 700.0
 NAV_FRONT_TURN_MM = 450.0
 NAV_SIDE_WALL_MM = 450.0
@@ -624,7 +624,7 @@ class VirtualDrone:
         self.body_id = self._create_body()
         self.home_pos = self.start_pos
 
-        # Flight state (firmware_fc emulation).
+        # Flight state (firmware/fc emulation).
         self.state = SWARM_STATE_DISARMED
         self.server_ctrl = ControlPacket()
         self.have_server = False
@@ -1498,7 +1498,7 @@ class VirtualDrone:
             self.update_tof(now)
         self._read_pose()
 
-        # Link ages (firmware_fc/main.cpp logic).
+        # Link ages (firmware/fc/main.cpp logic).
         server_age_ms = (now - self.last_server_time) * 1000.0 if self.have_server else 1e9
         self._server_age_s = server_age_ms / 1000.0
         server_fresh = server_age_ms <= SERVER_LOSS_AUTONOMY_MS

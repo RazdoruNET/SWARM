@@ -101,7 +101,7 @@ NavOutput AutonomousNav::update(float dt, uint32_t now_ms,
 
     if (use_policy_ && policy_.hasSelection()) {
         /* Learned policy path — same features/clamps as the simulator
-         * (sim_swarm_3d/policy_runtime.py).  The ToF bumper in main.cpp is
+         * (sim/policy_runtime.py).  The ToF bumper in main.cpp is
          * applied on top exactly as the virtual bumper is in the simulator. */
         TrainedPolicyInputs pin{};
         if (policy_in != nullptr) {

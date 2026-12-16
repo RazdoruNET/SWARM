@@ -7,7 +7,7 @@ Default startup: the opponents scene - 3 drones stand on the building core
 and armed mannequins are ALREADY advancing on it (building-assault scenario,
 standalone, random procedural scene, trained models auto-loaded).
 
-Server-paired SITL (with ``server_swarm_ai/main.py`` running):
+Server-paired SITL (with ``server/main.py`` running):
     python sim_runner.py --server --drones 3 --maze labyrinth_1
 
 Without ``--server``/``--no-opponents`` the swarm runs against the
@@ -167,7 +167,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--csv-log", default=None,
                     help="write 1 Hz per-drone telemetry/metrics rows to CSV")
     ap.add_argument("--server", action="store_true",
-                    help="paired SITL mode: connect to server_swarm_ai "
+                    help="paired SITL mode: connect to server "
                          "instead of the default opponents scene")
     ap.add_argument("--no-opponents", action="store_true",
                     help="disable the default opponents scene (plain scene "

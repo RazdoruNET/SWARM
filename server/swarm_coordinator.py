@@ -42,7 +42,10 @@ from protocol import (
     CTRL_FLAG_TARGET_FOUND,
 )
 
-from vision_engine import TargetDetection
+try:
+    from .vision_engine import TargetDetection
+except ImportError:
+    from vision_engine import TargetDetection
 
 log = logging.getLogger("coordinator")
 

@@ -41,7 +41,7 @@ public:
     void setTargetAltitude(uint16_t mm) { target_altitude_mm_ = mm; }
     uint16_t targetAltitude() const { return target_altitude_mm_; }
 
-    /* Trained CEM policy (sim_swarm_3d → firmware_fc).  When enabled and a
+    /* Trained CEM policy (sim → firmware/fc).  When enabled and a
      * policy is selected, update() computes roll/pitch/yaw with the learned
      * linear controller instead of the hand-written wall-follower state
      * machine.  Throttle (altitude hold) and the ToF bumper stay identical. */

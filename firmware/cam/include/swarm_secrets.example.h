@@ -6,7 +6,7 @@
 #define CAM_STA_SSID        "YOUR_SWARM_WIFI_SSID"
 #define CAM_STA_PASS        "YOUR_STRONG_WIFI_PASSWORD"
 
-/* Fixed IP of the server_swarm_ai host. Only datagrams from this address are
+/* Fixed IP of the server host. Only datagrams from this address are
  * accepted on the control UDP port. */
 #define CAM_SERVER_IP       "192.168.0.216"
 

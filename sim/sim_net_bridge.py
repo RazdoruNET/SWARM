@@ -2,7 +2,7 @@
 
 Topology
 --------
-* ``server_swarm_ai`` binds video 5600 and telemetry 5601 and sends all
+* ``server`` binds video 5600 and telemetry 5601 and sends all
   commands (``ControlPacket``, ``CamConfigPacket``, ``MissionTargetPacket``)
   back to ``<source_ip>:5602``.  Because all simulated drones share
   ``127.0.0.1`` (macOS does not route 127.0.0.0/8 aliases by default), a
@@ -77,7 +77,7 @@ _SERVER_PACKET_LENGTHS = {
 
 
 def _parse_server_packet(data: bytes):
-    """Decode a datagram received from server_swarm_ai; returns (kind, pkt)."""
+    """Decode a datagram received from server; returns (kind, pkt)."""
     if len(data) < 20 + SWARM_AUTH_TAG_LEN:
         return None
     magic = struct.unpack_from("<I", data, 0)[0]

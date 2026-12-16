@@ -5,14 +5,14 @@
 #include "protocol.h"
 #include "trained_policy_data.h"
 
-/* Runtime for the linear policies trained in sim_swarm_3d/ (CEM).
+/* Runtime for the linear policies trained in sim/ (CEM).
  *
- * Mirrors sim_swarm_3d/policy_runtime.py one-to-one:
+ * Mirrors sim/policy_runtime.py one-to-one:
  *   features = trainedPolicyFeatures(inputs, tof)   (10 normalised values)
  *   out      = policy.apply(features)               (v_fwd, v_right, yaw, tilt)
  *
  * The weights live in trained_policy_data.h and are produced by
- * `python3 sim_swarm_3d/export_to_firmware.py`. */
+ * `python3 tools/export_to_firmware.py`. */
 
 struct TrainedPolicyInputs {
     float t_fwd_m = 0.0f;     /* target/waypoint vector, body axes (m) */
@@ -32,7 +32,7 @@ struct TrainedPolicyOut {
     float roll_deg = 0.0f;
 };
 
-/* Output clamps — must match sim_swarm_3d/policy_runtime.py. */
+/* Output clamps — must match sim/policy_runtime.py. */
 #define TRAINED_POLICY_V_MAX       1.8f
 #define TRAINED_POLICY_YAW_MAX     70.0f
 #define TRAINED_POLICY_TILT_GAIN   9.0f

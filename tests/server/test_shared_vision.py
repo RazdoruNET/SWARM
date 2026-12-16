@@ -7,9 +7,10 @@ import time
 import unittest
 from pathlib import Path
 
-_ROOT = Path(__file__).resolve().parent
-_SHARED = _ROOT.parent / "shared"
-for _p in (str(_ROOT), str(_SHARED)):
+_ROOT = Path(__file__).resolve().parents[2]
+_SERVER = _ROOT / "server"
+_SHARED = _ROOT / "shared"
+for _p in (str(_SERVER), str(_SHARED)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 

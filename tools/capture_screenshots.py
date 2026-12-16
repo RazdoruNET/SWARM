@@ -33,11 +33,12 @@ import numpy as np
 import pybullet as p
 
 _HERE = Path(__file__).resolve().parent
-if str(_HERE) not in sys.path:
-    sys.path.insert(0, str(_HERE))
-_SHARED = _HERE.parent / "shared"
-if str(_SHARED) not in sys.path:
-    sys.path.insert(0, str(_SHARED))
+_ROOT = _HERE.parent
+_SIM = _ROOT / "sim"
+_SHARED = _ROOT / "shared"
+for _p in (str(_SIM), str(_SHARED)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from maze_builder import MazeBuilder
 from sim_runner import _camera_pose
@@ -262,7 +263,7 @@ def build_overview(out_dir: Path, scenes: List[str], kind: str,
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="Capture training-process screenshots")
     ap.add_argument("--size", default="1280x720", help="frame size WxH")
-    ap.add_argument("--out-dir", default=str(_HERE / "screenshots"))
+    ap.add_argument("--out-dir", default=str(_SIM / "screenshots"))
     ap.add_argument("--scenes", default=",".join(s for s, _ in SCENES),
                     help="comma-separated scene names")
     return ap.parse_args(argv)
@@ -276,7 +277,7 @@ def main(argv=None) -> int:
         width, height = 1280, 720
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    model = _HERE / "models" / "white_flag_mlp.npz"
+    model = _SIM / "models" / "white_flag_mlp.npz"
     if model.exists():
         load_white_flag_classifier(str(model))
 
