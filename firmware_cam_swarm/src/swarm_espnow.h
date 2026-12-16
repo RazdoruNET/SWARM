@@ -36,6 +36,20 @@ struct SwarmNeighbor {
     bool has_beacon = false;
     bool via_ir = false;
     SwarmBeaconPacket beacon{};
+    SwarmMissionPacket mission{};
+    bool has_mission = false;
+    uint32_t mission_ms = 0;
+};
+
+/* Contact fused from a neighbour's direct camera view (shared vision). */
+struct SharedTarget {
+    bool valid = false;
+    uint8_t source_id = 0;
+    int16_t source_yaw_cdeg = 0;
+    int8_t source_rssi = -100;
+    int16_t rel_cm[3] = {0, 0, 0};
+    uint16_t dist_mm = SWARM_TARGET_NONE;
+    uint8_t confidence = 0;
 };
 
 class SwarmEspNow {
@@ -70,6 +84,11 @@ public:
     bool nearestNeighbor(SwarmNeighbor &out) const;
     int8_t bestRssi() const;
     bool anyNeighborTargetFound() const;
+
+    /* Freshest direct-witness neighbour contact (beacon without
+     * BEACON_FLAG_SHARED_VISION) in the neighbour's body frame. */
+    bool bestNeighborSharedTarget(SharedTarget &out,
+                                  SwarmMissionPacket *mission_out = nullptr) const;
 
     bool lastNeighborMission(SwarmMissionPacket &out) const;
 

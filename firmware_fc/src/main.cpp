@@ -100,6 +100,18 @@ static volatile uint32_t g_fc_heartbeat = 0;
 static volatile uint8_t g_initial_state = SWARM_STATE_DISARMED;
 static uint8_t g_drone_id = 1;
 
+/* Shared vision contact forwarded by the CAM (target vector in body frame). */
+#define SHARED_VISION_TTL_MS 600u
+struct SharedVisionState {
+    bool valid = false;
+    int16_t rel_cm[3] = {0, 0, 0};
+    uint16_t dist_mm = SWARM_TARGET_NONE;
+    uint8_t confidence = 0;
+    uint32_t rx_ms = 0;
+};
+static portMUX_TYPE g_shared_vision_mux = portMUX_INITIALIZER_UNLOCKED;
+static SharedVisionState g_shared_vision;
+
 struct ControlRx {
     ControlPacket pkt;
     uint32_t rx_ms;
@@ -167,6 +179,24 @@ extern "C" void fcInjectServerControl(const ControlPacket *pkt) {
 static void onUartFrame(void *user, uint8_t type,
                         const uint8_t *payload, uint16_t len) {
     (void)user;
+    if (type == SWARM_UART_TYPE_SWARM_MISSION &&
+        len == sizeof(SwarmMissionPacket)) {
+        SwarmMissionPacket pkt;
+        memcpy(&pkt, payload, sizeof(pkt));
+        if (swarm_validate_swarm_mission(&pkt) &&
+            (pkt.mode_flags & MISSION_FLAG_TARGET_FOUND) != 0) {
+            taskENTER_CRITICAL(&g_shared_vision_mux);
+            g_shared_vision.valid = true;
+            g_shared_vision.rel_cm[0] = pkt.target_rel_cm[0];
+            g_shared_vision.rel_cm[1] = pkt.target_rel_cm[1];
+            g_shared_vision.rel_cm[2] = pkt.target_rel_cm[2];
+            g_shared_vision.dist_mm = pkt.target_dist_mm;
+            g_shared_vision.confidence = pkt.confidence;
+            g_shared_vision.rx_ms = millis();
+            taskEXIT_CRITICAL(&g_shared_vision_mux);
+        }
+        return;
+    }
     if (type != SWARM_UART_TYPE_CONTROL || len != sizeof(ControlPacket)) {
         return;
     }
@@ -789,6 +819,15 @@ static void fcTaskLoop(void *arg) {
                                                g_altitude_layer_mm);
                 const bool local_target = local_fresh &&
                     (local_ctrl.flags & CTRL_FLAG_TARGET_FOUND) != 0;
+                bool shared_target = false;
+                {
+                    SharedVisionState sv;
+                    taskENTER_CRITICAL(&g_shared_vision_mux);
+                    sv = g_shared_vision;
+                    taskEXIT_CRITICAL(&g_shared_vision_mux);
+                    shared_target = sv.valid &&
+                        (uint32_t)(now - sv.rx_ms) <= SHARED_VISION_TTL_MS;
+                }
 
                 uint16_t throttle_cmd = nav_out.throttle;
                 float roll_sp = nav_out.roll_deg;
@@ -810,7 +849,12 @@ static void fcTaskLoop(void *arg) {
                     }
                     yaw_sp = (float)local_ctrl.yaw_rate / 10.0f;
                 } else {
+                    /* Shared vision: the swarm sees a target through a
+                     * neighbour's camera even if our own lens does not. */
                     g_target_found = false;
+                    if (shared_target) {
+                        target_found_flag = true;
+                    }
                 }
 
                 if (!bumper.stale) {

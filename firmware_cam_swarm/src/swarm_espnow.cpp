@@ -7,6 +7,7 @@
 namespace {
 const uint8_t kBroadcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 constexpr uint32_t kNeighborFreshMs = 2000u;
+constexpr uint32_t kSharedTargetFreshMs = 1000u;
 } // namespace
 
 SwarmEspNow *SwarmEspNow::s_instance = nullptr;
@@ -211,6 +212,9 @@ void SwarmEspNow::noteIrBeacon(const SwarmBeaconPacket &pkt) {
     n.via_ir = true;
     n.beacon = pkt;
     n.has_beacon = true;
+    if ((pkt.flags & (BEACON_FLAG_TARGET_FOUND | BEACON_FLAG_SHARED_VISION)) == 0) {
+        n.has_mission = false;
+    }
     portEXIT_CRITICAL(&mux_);
     last_ir_rx_ms_ = now;
     ++rx_ir_beacons_;
@@ -225,10 +229,12 @@ void SwarmEspNow::noteIrMission(const SwarmMissionPacket &pkt) {
         if (neighbors_[i].used && pkt.drone_id != 0 &&
             neighbors_[i].drone_id == pkt.drone_id) {
             neighbors_[i].last_seen_ms = now;
-            neighbors_[i].flags = pkt.mode_flags;
             neighbors_[i].dist_to_target_mm = pkt.target_dist_mm;
             neighbors_[i].altitude_mm = pkt.altitude_layer_mm;
             neighbors_[i].via_ir = true;
+            neighbors_[i].mission = pkt;
+            neighbors_[i].has_mission = true;
+            neighbors_[i].mission_ms = now;
             break;
         }
     }
@@ -384,6 +390,9 @@ void SwarmEspNow::handleBeacon(const uint8_t *mac, const SwarmBeaconPacket *pkt)
     n.via_ir = false;
     n.beacon = *pkt;
     n.has_beacon = true;
+    if ((pkt->flags & (BEACON_FLAG_TARGET_FOUND | BEACON_FLAG_SHARED_VISION)) == 0) {
+        n.has_mission = false;
+    }
     portEXIT_CRITICAL(&mux_);
     last_rx_ms_ = now;
     ++rx_beacons_;
@@ -399,9 +408,11 @@ void SwarmEspNow::handleMission(const uint8_t *mac, const SwarmMissionPacket *pk
             (memcmp(neighbors_[i].mac, mac, 6) == 0 ||
              (pkt->drone_id != 0 && neighbors_[i].drone_id == pkt->drone_id))) {
             neighbors_[i].last_seen_ms = now;
-            neighbors_[i].flags = pkt->mode_flags;
             neighbors_[i].dist_to_target_mm = pkt->target_dist_mm;
             neighbors_[i].altitude_mm = pkt->altitude_layer_mm;
+            neighbors_[i].mission = *pkt;
+            neighbors_[i].has_mission = true;
+            neighbors_[i].mission_ms = now;
             break;
         }
     }
@@ -577,6 +588,55 @@ bool SwarmEspNow::anyNeighborTargetFound() const {
     }
     portEXIT_CRITICAL(&mux_);
     return found;
+}
+
+bool SwarmEspNow::bestNeighborSharedTarget(SharedTarget &out,
+                                            SwarmMissionPacket *mission_out) const {
+    const uint32_t now = millis();
+    out = SharedTarget{};
+    int best = -1;
+    uint32_t best_ms = 0;
+    portENTER_CRITICAL(&mux_);
+    for (int i = 0; i < kMaxNeighbors; ++i) {
+        const SwarmNeighbor &n = neighbors_[i];
+        if (!n.used || !n.has_mission || !n.has_beacon) {
+            continue;
+        }
+        if ((uint32_t)(now - n.last_seen_ms) > kNeighborFreshMs ||
+            (uint32_t)(now - n.mission_ms) > kSharedTargetFreshMs) {
+            continue;
+        }
+        if ((n.mission.mode_flags & MISSION_FLAG_TARGET_FOUND) == 0) {
+            continue;
+        }
+        /* Only direct witnesses: a peer that itself relays SHARED_VISION is
+         * not used as a source, which stops the target hopping in loops. */
+        if ((n.beacon.flags & BEACON_FLAG_TARGET_FOUND) == 0 ||
+            (n.beacon.flags & BEACON_FLAG_SHARED_VISION) != 0) {
+            continue;
+        }
+        if (best < 0 || (int32_t)(n.mission_ms - best_ms) > 0) {
+            best = i;
+            best_ms = n.mission_ms;
+        }
+    }
+    if (best >= 0) {
+        const SwarmNeighbor &n = neighbors_[best];
+        out.valid = true;
+        out.source_id = n.drone_id;
+        out.source_yaw_cdeg = n.beacon.yaw_cdeg;
+        out.source_rssi = n.rssi;
+        out.rel_cm[0] = n.mission.target_rel_cm[0];
+        out.rel_cm[1] = n.mission.target_rel_cm[1];
+        out.rel_cm[2] = n.mission.target_rel_cm[2];
+        out.dist_mm = n.mission.target_dist_mm;
+        out.confidence = n.mission.confidence;
+        if (mission_out != nullptr) {
+            *mission_out = n.mission;
+        }
+    }
+    portEXIT_CRITICAL(&mux_);
+    return out.valid;
 }
 
 bool SwarmEspNow::lastNeighborMission(SwarmMissionPacket &out) const {

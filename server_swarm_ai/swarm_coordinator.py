@@ -37,6 +37,7 @@ from protocol import (
     CTRL_FLAG_ANGLE_MODE,
     CTRL_FLAG_ALT_HOLD,
     CTRL_FLAG_ESTOP,
+    CTRL_FLAG_TARGET_FOUND,
 )
 
 from vision_engine import TargetDetection
@@ -171,6 +172,12 @@ class SwarmCoordinator:
         self.active_tracker_id: Optional[int] = None
         self._last_tick = time.monotonic()
         self.estop_all_latch = False
+        # Fused swarm picture: a contact seen by any camera is shared with the
+        # whole swarm (all drones are told TARGET_FOUND via ControlPacket).
+        self.shared_contact: Optional[TargetDetection] = None
+        self.shared_contact_time = 0.0
+        self.shared_contact_source: Optional[int] = None
+        self.shared_contact_ttl_s = 0.75
 
     # -------------------------------------------------------------- registry
     def _ensure_drone(self, drone_id: int, ip: str = "") -> DroneState:
@@ -267,6 +274,36 @@ class SwarmCoordinator:
                     best_score = score
                     best_id = did
         self.active_tracker_id = best_id
+        self._refresh_shared_contact(now)
+
+    def _refresh_shared_contact(self, now: float) -> None:
+        """Fuse detections of all drones into one shared contact."""
+        best_id = None
+        best_score = -1.0
+        best_det: Optional[TargetDetection] = None
+        best_time = 0.0
+        for did, drone in self.drones.items():
+            if (drone.target_found and
+                    (now - drone.detection_time) <= self.shared_contact_ttl_s):
+                score = drone.detection.confidence
+                if score > best_score:
+                    best_score = score
+                    best_id = did
+                    best_det = drone.detection
+                    best_time = drone.detection_time
+        if best_id is not None and best_det is not None:
+            self.shared_contact = best_det
+            self.shared_contact_time = best_time
+            self.shared_contact_source = best_id
+        elif now - self.shared_contact_time > self.shared_contact_ttl_s:
+            self.shared_contact = None
+            self.shared_contact_source = None
+
+    def shared_contact_active(self, now: Optional[float] = None) -> bool:
+        if now is None:
+            now = time.monotonic()
+        return (self.shared_contact is not None and
+                (now - self.shared_contact_time) <= self.shared_contact_ttl_s)
 
     def expire_detections(self, now: float) -> None:
         changed = False
@@ -288,6 +325,7 @@ class SwarmCoordinator:
                         best_score = score
                         best_id = did
             self.active_tracker_id = best_id
+        self._refresh_shared_contact(now)
 
     def mark_target_found_from_swarm(self, drone_id: int, target_dist_mm: int,
                                      confidence: int, now: float) -> None:
@@ -300,6 +338,7 @@ class SwarmCoordinator:
             d.detection.found = True
             d.detection.confidence = confidence / 100.0
             d.detection.distance_mm = target_dist_mm
+            self._refresh_shared_contact(now)
 
     def active_drones(self, now: Optional[float] = None) -> List[DroneState]:
         if now is None:
@@ -721,6 +760,9 @@ class SwarmCoordinator:
                 flags = CTRL_FLAG_ARM | CTRL_FLAG_ALT_HOLD
                 if self.cfg.control_angle_mode:
                     flags |= CTRL_FLAG_ANGLE_MODE
+                if self.shared_contact_active(now):
+                    # Shared vision: every drone knows a swarm mate sees a target.
+                    flags |= CTRL_FLAG_TARGET_FOUND
                 self._send_control(d, now, flags, roll_f, pitch_f, yaw_f, throttle)
 
     def status_summary(self, now: Optional[float] = None) -> Dict[int, Dict[str, object]]:
@@ -740,5 +782,8 @@ class SwarmCoordinator:
                 "selected": did == self.selected_drone_id,
                 "tof_mm": tuple(d.dist_mm),
                 "target_found": d.target_found,
+                "shared_contact_source": (
+                    self.shared_contact_active(now) and
+                    self.shared_contact_source == did),
             }
         return out

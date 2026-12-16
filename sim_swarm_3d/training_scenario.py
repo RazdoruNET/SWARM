@@ -24,6 +24,8 @@ from typing import Deque, Dict, List, Optional, Sequence, Set, Tuple
 
 import pybullet as p
 
+from swarm_vision import DEFAULT_HALF_FOV_DEG, in_camera_cone
+
 # One-way ramming sprint: enabled only on the short final straight leg while
 # the target is inside a narrow forward cone and line of sight is clear.
 RAM_SPRINT_MIN_M = 0.6
@@ -797,6 +799,51 @@ class TrainingScenario:
         for st in self._guidance.values():
             st["replan_at"] = -1e9
         return True
+
+    def has_line_of_sight(self, start, end, ignore_body_id: int = -1) -> bool:
+        """Raycast between two world points; walls/obstacles block the view."""
+        try:
+            res = p.rayTest(list(start), list(end), physicsClientId=self.client)
+        except Exception:
+            return True
+        if not res:
+            return True
+        return res[0][0] in (-1, ignore_body_id)
+
+    def can_see_point(self, drone, x: float, y: float, z: float = 1.0, *,
+                      range_m: float = 3.8,
+                      half_fov_deg: float = DEFAULT_HALF_FOV_DEG,
+                      ignore_body_id: int = -1) -> bool:
+        """Visibility test for the shared swarm vision model.
+
+        The point must be inside the forward camera cone and range, and the
+        ray from the drone nose to it must not be blocked by geometry.
+        """
+        pos = drone.position
+        yaw = float(getattr(drone, "yaw_cw_deg", 0.0))
+        if not in_camera_cone(yaw, (pos[0], pos[1]), (x, y),
+                              half_fov_deg, range_m):
+            return False
+        dx, dy = float(x) - pos[0], float(y) - pos[1]
+        dist = math.hypot(dx, dy)
+        fwd = getattr(drone, "forward", None)
+        if fwd is None:
+            psi = math.radians(yaw)
+            fwd = (math.cos(psi), -math.sin(psi))
+        offset = min(0.22, 0.5 * dist)
+        start = (pos[0] + fwd[0] * offset,
+                 pos[1] + fwd[1] * offset,
+                 max(0.15, pos[2]))
+        end = (float(x), float(y), float(z))
+        return self.has_line_of_sight(start, end, ignore_body_id)
+
+    def can_see(self, drone, mq: Mannequin, *,
+                range_m: float = 3.8,
+                half_fov_deg: float = DEFAULT_HALF_FOV_DEG) -> bool:
+        return self.can_see_point(drone, mq.x, mq.y, 1.0,
+                                  range_m=range_m,
+                                  half_fov_deg=half_fov_deg,
+                                  ignore_body_id=getattr(mq, "body_id", -1))
 
     def _clear_line(self, drone, mq: Mannequin) -> bool:
         """Raycast from the drone nose to the mannequin torso."""

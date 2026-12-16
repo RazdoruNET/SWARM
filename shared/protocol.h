@@ -97,6 +97,7 @@ extern "C" {
 #define BEACON_FLAG_RELAY_CHAIN       0x10u
 #define BEACON_FLAG_DEAD_HAND         0x20u
 #define BEACON_FLAG_IR_LINK           0x40u  /* beacon/mission carried over IR fallback */
+#define BEACON_FLAG_SHARED_VISION     0x80u  /* target vector fused from a neighbour's FOV */
 
 /* SwarmMissionPacket extra flag (mode_flags bit 7) */
 #define MISSION_FLAG_IR_LINK          0x80u
@@ -153,6 +154,8 @@ extern "C" {
 #define SWARM_UART_TYPE_CAM_CONFIG    0x03u
 #define SWARM_UART_TYPE_CAM_STATUS    0x04u
 #define SWARM_UART_TYPE_MISSION_TARGET 0x05u
+#define SWARM_UART_TYPE_SWARM_BEACON  0x06u  /* CAM -> FC: neighbour beacon */
+#define SWARM_UART_TYPE_SWARM_MISSION 0x07u  /* CAM -> FC: shared target vector */
 #define SWARM_UART_MAX_PAYLOAD        128u
 #define SWARM_UART_FRAME_MAX          (5u + SWARM_UART_MAX_PAYLOAD + 2u)
 

@@ -735,6 +735,35 @@ static SwarmLocalState buildSwarmLocalState(bool server_fresh, bool autonomous,
         s.beacon_flags |= BEACON_FLAG_RELAY_CHAIN;
         s.mission_mode_flags |= MISSION_FLAG_RELAY_CHAIN;
     }
+
+    /* Shared vision: fuse a neighbour's direct camera contact into our own
+     * body frame so the swarm sees through each other's cameras.  Only direct
+     * witnesses are used, and the vector is rotated by both yaws. */
+    if (!det_fresh) {
+        SharedTarget shared;
+        if (swarm.bestNeighborSharedTarget(shared)) {
+            const float src_yaw =
+                (float)shared.source_yaw_cdeg * 0.01f * (float)M_PI / 180.0f;
+            const float own_yaw =
+                (float)s.yaw_cdeg * 0.01f * (float)M_PI / 180.0f;
+            const float fwd = (float)shared.rel_cm[0] * 0.01f;
+            const float left = (float)shared.rel_cm[1] * 0.01f;
+            const float wx = fwd * cosf(src_yaw) + left * sinf(src_yaw);
+            const float wy = -fwd * sinf(src_yaw) + left * cosf(src_yaw);
+            const float own_fwd = wx * cosf(own_yaw) - wy * sinf(own_yaw);
+            const float own_left = wx * sinf(own_yaw) + wy * cosf(own_yaw);
+            s.target_rel_cm[0] =
+                (int16_t)clampT(own_fwd * 100.0f, -32000.0f, 32000.0f);
+            s.target_rel_cm[1] =
+                (int16_t)clampT(own_left * 100.0f, -32000.0f, 32000.0f);
+            s.target_rel_cm[2] = shared.rel_cm[2];
+            s.dist_to_target_mm = shared.dist_mm;
+            s.confidence = shared.confidence;
+            s.beacon_flags |= BEACON_FLAG_SHARED_VISION;
+            s.mission_mode_flags |= MISSION_FLAG_TARGET_FOUND |
+                                    MISSION_FLAG_RELAY_CHAIN;
+        }
+    }
     return s;
 }
 
@@ -979,6 +1008,13 @@ static void netTaskLoop(void *arg) {
             if (swarm.nearestNeighbor(nb) && nb.has_beacon) {
                 uart.sendFrame(CAM_UART_TYPE_SWARM_BEACON, &nb.beacon,
                                (uint16_t)sizeof(nb.beacon));
+            }
+            /* Forward the fused (own + shared) target vector to the FC. */
+            SwarmMissionPacket shared_mission;
+            if (swarm.buildMission(shared_mission) &&
+                (shared_mission.mode_flags & MISSION_FLAG_TARGET_FOUND) != 0) {
+                uart.sendFrame(SWARM_UART_TYPE_SWARM_MISSION, &shared_mission,
+                               (uint16_t)sizeof(shared_mission));
             }
         }
 

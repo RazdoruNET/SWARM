@@ -12,6 +12,10 @@ radio.  No central planner is involved:
 * contacts are shared and flooded hop-by-hop through the mesh, so the swarm
   builds a common tactical picture even when the drones are out of range of
   each other;
+* shared vision: a drone only sees what falls inside its forward camera cone
+  and has a clear line of sight (walls block it), while ``SharedVisibility``
+  fuses the cell views of every member into one common coverage map - a
+  contact behind one drone still enters the picture through a neighbour;
 * armed mannequins are assigned by a deterministic distributed auction run on
   every drone's merged inbox: each drone bids its BFS path length to the
   threat (with urgency bonus for attackers close to the building core and
@@ -40,13 +44,22 @@ from protocol import (
     SWARM_ROLE_AUTONOMOUS_SEARCH,
     SWARM_ROLE_AUTONOMOUS_TRACK,
 )
+from swarm_vision import (
+    DEFAULT_HALF_FOV_DEG,
+    SharedVisibility,
+    in_camera_cone,
+    grid_line_of_sight,
+)
 
 
 @dataclass
 class SwarmConfig:
     sensor_range_m: float = 3.8
+    camera_half_fov_deg: float = DEFAULT_HALF_FOV_DEG
     msg_period_s: float = 0.2
     contact_ttl_s: float = 6.0
+    visibility_ttl_s: float = 1.0
+    vision_period_s: float = 0.25
     cost_w: float = 1.0
     urgency_w: float = 0.55
     hysteresis: float = 1.4
@@ -110,6 +123,9 @@ class SwarmMind:
         self._sectors: Optional[Dict[int, List[Tuple[int, int]]]] = None
         self._next_msg = -1e9
         self._next_assign = -1e9
+        self._next_vision = -1e9
+        self._last_now = 0.0
+        self.visibility = SharedVisibility(ttl_s=self.cfg.visibility_ttl_s)
         self._current_assignment: Dict[int, Optional[int]] = {
             d: None for d in self.drone_ids}
         self._len_cache: Dict[Tuple[Tuple[int, int], Tuple[int, int]], int] = {}
@@ -123,6 +139,7 @@ class SwarmMind:
             "leader_changes": 0,
             "patrol_cycles": 0,
             "rtb": 0,
+            "shared_vision_cells": 0,
         }
         self._last_assignment: Dict[int, Optional[int]] = {}
 
@@ -141,6 +158,9 @@ class SwarmMind:
         self._sectors = None
         self.leader_id = None
         self._next_assign = -1e9
+        self._next_vision = -1e9
+        self._last_now = 0.0
+        self.visibility.reset()
         self._current_assignment = {d: None for d in self.drone_ids}
 
     def _clamp_cell(self, cell: Tuple[int, int]) -> Tuple[int, int]:
@@ -174,19 +194,74 @@ class SwarmMind:
         self._len_cache[key] = val
         return val
 
+    # ------------------------------------------------------------- vision
+    def _can_see(self, drone, x: float, y: float, z: float = 1.0,
+                 ignore_body_id: int = -1) -> bool:
+        """Limited-FOV, occlusion-aware visibility (shared swarm vision)."""
+        fn = getattr(self.scenario, "can_see_point", None)
+        if fn is not None:
+            try:
+                return bool(fn(drone, x, y, z,
+                               range_m=self.cfg.sensor_range_m,
+                               half_fov_deg=self.cfg.camera_half_fov_deg,
+                               ignore_body_id=ignore_body_id))
+            except TypeError:
+                pass
+        pos = drone.position
+        yaw = float(getattr(drone, "yaw_cw_deg", 0.0))
+        if not in_camera_cone(yaw, (pos[0], pos[1]), (x, y),
+                              self.cfg.camera_half_fov_deg,
+                              self.cfg.sensor_range_m):
+            return False
+        return grid_line_of_sight(self.maze, (pos[0], pos[1]), (x, y))
+
+    def _update_visibility(self, drones: Dict[int, object], now: float) -> None:
+        """Fuse every drone's camera cone + LOS into the shared coverage map."""
+        if now < self._next_vision:
+            return
+        self._next_vision = now + self.cfg.vision_period_s
+        cells = sorted(self.scenario.reachable_cells)
+        for did, drone in drones.items():
+            observed = []
+            for cell in cells:
+                cx, cy = self.maze.cell_center(*cell)
+                if self._can_see(drone, cx, cy, 0.55):
+                    observed.append(cell)
+            self.visibility.update(did, observed, now)
+        self.visibility.prune(now)
+        self.stats["shared_vision_cells"] = self.visibility.coverage(now)
+
     # --------------------------------------------------------- messaging
     def _local_detect(self, drones: Dict[int, object], now: float) -> None:
         for did, drone in drones.items():
             seen = self._local_seen[did]
+            visible_now = set()
             for mq in self.scenario.mannequins:
                 if not (self.scenario.is_threat(mq) or mq.surrendered):
                     continue
-                dist = math.hypot(mq.x - drone.position[0], mq.y - drone.position[1])
-                if dist <= self.cfg.sensor_range_m:
-                    seen[mq.mannequin_id] = {
-                        "x": float(mq.x), "y": float(mq.y), "ts": now,
-                        "state": "surrendered" if mq.surrendered else "armed",
-                    }
+                if not self._can_see(drone, mq.x, mq.y, 1.0,
+                                     getattr(mq, "body_id", -1)):
+                    continue
+                visible_now.add(mq.mannequin_id)
+                state = "surrendered" if mq.surrendered else "armed"
+                seen[mq.mannequin_id] = {
+                    "x": float(mq.x), "y": float(mq.y), "ts": now,
+                    "state": state, "witness": did,
+                    "witnesses": {did: now},
+                }
+                c = self.contacts.get(mq.mannequin_id)
+                if c is None:
+                    c = {"x": float(mq.x), "y": float(mq.y), "ts": now,
+                         "state": state, "witnesses": {}}
+                    self.contacts[mq.mannequin_id] = c
+                c["x"] = float(mq.x)
+                c["y"] = float(mq.y)
+                c["ts"] = max(float(c.get("ts", 0.0)), now)
+                c["state"] = state
+                c.setdefault("witnesses", {})[did] = now
+            for mqid in list(seen):
+                if mqid not in visible_now:
+                    seen.pop(mqid, None)
 
     def _compose(self, did: int, drone, now: float) -> dict:
         contacts = {}
@@ -239,9 +314,21 @@ class SwarmMind:
                 peer.update(msg)
                 for mqid, c in msg.get("contacts", {}).items():
                     old = self.contacts.get(mqid)
-                    if old is None or c["ts"] > old.get("ts", -1e9):
+                    if old is None:
                         self.contacts[mqid] = dict(c)
                         self.stats["relayed_contacts"] += 1
+                        continue
+                    merged = dict(old) if old["ts"] >= c["ts"] else dict(c)
+                    merged["ts"] = max(old.get("ts", -1e9), c["ts"])
+                    witnesses = dict(old.get("witnesses", {}))
+                    for wid, ts in c.get("witnesses", {}).items():
+                        witnesses[wid] = max(witnesses.get(wid, -1e9), ts)
+                    if c.get("witness"):
+                        witnesses[c["witness"]] = max(
+                            witnesses.get(c["witness"], -1e9), c["ts"])
+                    merged["witnesses"] = witnesses
+                    self.contacts[mqid] = merged
+                    self.stats["relayed_contacts"] += 1
 
     # -------------------------------------------------------- consensus
     def _elect_leader(self, drones: Dict[int, object], now: float) -> None:
@@ -376,10 +463,18 @@ class SwarmMind:
 
     def update(self, now: float, dt: float, drones: Dict[int, object], radio) -> None:
         """One control tick of the autonomous swarm (mothership offline)."""
+        self._last_now = now
         self._local_detect(drones, now)
+        self._update_visibility(drones, now)
         self._exchange(drones, radio, now)
         for mqid in list(self.contacts):
-            if now - self.contacts[mqid]["ts"] > self.cfg.contact_ttl_s:
+            c = self.contacts[mqid]
+            witnesses = c.get("witnesses")
+            if isinstance(witnesses, dict):
+                for wid in list(witnesses):
+                    if now - witnesses[wid] > self.cfg.contact_ttl_s:
+                        witnesses.pop(wid, None)
+            if now - c["ts"] > self.cfg.contact_ttl_s:
                 self.contacts.pop(mqid, None)
         self._elect_leader(drones, now)
         if now >= self._next_assign:
@@ -432,8 +527,14 @@ class SwarmMind:
         engaged = sum(1 for m in self.mode.values() if m in ("ENGAGE", "ASSESS"))
         patrol = sum(1 for m in self.mode.values() if m == "PATROL")
         rtb = sum(1 for m in self.mode.values() if m == "RTB")
+        now = self._last_now
+        seen = sum(
+            1 for c in self.contacts.values()
+            if any(now - ts <= 1.0 for ts in c.get("witnesses", {}).values()))
+        vis_cells = self.visibility.coverage(now) if now > 0.0 else 0
         return (f"SWARM-MIND mode=DEAD_HAND leader=d{self.leader_id} "
                 f"links={self._last_links} contacts={len(self.contacts)} "
+                f"seen={seen} vis_cells={vis_cells} "
                 f"engaged={engaged} patrol={patrol} rtb={rtb} "
                 f"msg tx={self.stats['tx_messages']} rx={self.stats['rx_messages']} "
                 f"relay={self.stats['relayed_contacts']}")
