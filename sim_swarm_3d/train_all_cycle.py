@@ -381,7 +381,14 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
             for d in drone_list:
                 d.step_control(t, PHYSICS_DT, None, (0.0, 0.0, -10.0))
             frame_i += 1
-            p.stepSimulation(physicsClientId=client)
+            try:
+                p.stepSimulation(physicsClientId=client)
+            except p.error:
+                if not own_client and not p.isConnected(physicsClientId=client):
+                    return None
+                raise
+            if not own_client and not p.isConnected(physicsClientId=client):
+                return None
             for d in drone_list:
                 sc.check_hits(d, t)
                 d.update_contacts(maze, t)

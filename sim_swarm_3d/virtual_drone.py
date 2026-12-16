@@ -1899,8 +1899,8 @@ class VirtualDrone:
         try:
             contacts = p.getContactPoints(bodyA=self.body_id, physicsClientId=self.client)
         except Exception:
-            contacts = []
-        for cp in contacts:
+            contacts = None
+        for cp in contacts or ():
             other = cp[2]
             if other == self.body_id:
                 continue
