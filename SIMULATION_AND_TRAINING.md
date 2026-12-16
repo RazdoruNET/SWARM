@@ -929,6 +929,34 @@ python export_to_firmware.py --only assault_autonomous,hunt_autonomous
 выходов ≤ 3.3e-5), а также сверяет FNV-1a контрольные суммы весов из
 заголовка. Только после успешной верификации экспорт считается состоявшимся.
 
+**Прошивка и проверка на реальном борту (проверено на ESP32-WROOM, CP2102):**
+
+```bash
+pio run -d firmware_fc                                       # сборка (включая trained_policy.cpp)
+pio run -d firmware_fc -t upload --upload-port /dev/cu.usbserial-0001
+pio device monitor -p /dev/cu.usbserial-0001 -b 115200       # или любой serial-терминал
+```
+
+Ожидаемый лог при старте (плата без подключённых IMU/ToF):
+
+```
+[FC] boot
+[FC] drone_id=28
+[IMU] WHO_AM_I read failed
+[FC] IMU init/calibration FAILED -> ERROR state
+[FC] trained nav policy: assault_autonomous (gen 57, weights 0xBFFF9548)
+[TOF] ch0 addr=0x30 FAILED ...
+```
+
+Строка `[FC] trained nav policy: ... (gen N, weights 0x........)` подтверждает, что
+на MCU загружена именно экспортированная политика: контрольная сумма должна
+совпадать с `TRAINED_POLICY_DEFAULT_INDEX` в `trained_policy_data.h` /
+`deploy_manifest.json`. Если ToF/IMU не подключены, FC остаётся в `ERROR` —
+это штатно; отправка `HELP` в терминал проверяет UART-парсер команд стенда
+(`[CMD] BENCH ON | BENCH OFF | MOTOR ...`). При обрыве/шуме на 921600 baud
+повторите upload (ошибка `Invalid head of packet` в конце — транзиентная,
+образ уже записан) или снизьте `upload_speed` в `firmware_fc/platformio.ini`.
+
 **Ограничения переноса (важно при первом запуске на железе):**
 
 - На борту нет оценки скорости (`v_fwd/v_right`) — признаки подаются как 0;
