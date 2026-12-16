@@ -19,6 +19,7 @@
 #include "cam_streamer.h"
 #include "edge_cv.h"
 #include "swarm_espnow.h"
+#include "swarm_ir.h"
 
 /* -------------------------------------------------------------------------- */
 /*  Shared state                                                              */
@@ -89,6 +90,7 @@ static UartLink uart;
 static CamStreamer cam;
 static EdgeCv edge_cv;
 static SwarmEspNow swarm;
+static SwarmIr ir;
 
 /* -------------------------------------------------------------------------- */
 /*  Helpers                                                                   */
@@ -284,6 +286,36 @@ static void onRelayPacket(void *user, const SwarmRelayPacket *pkt) {
     msg.pkt = ctrl;
     msg.rx_ms = millis();
     xQueueSend(g_relay_ctrl_queue, &msg, 0);
+}
+
+static void onIrFrame(void *user, const SwarmIrFrame *frame) {
+    (void)user;
+    if (frame == nullptr) {
+        return;
+    }
+    if (frame->type == SWARM_IR_TYPE_BEACON &&
+        frame->payload_len == sizeof(SwarmBeaconPacket) + SWARM_AUTH_TAG_LEN) {
+        SwarmBeaconPacket pkt;
+        memcpy(&pkt, frame->payload, sizeof(pkt));
+        if (!swarm_auth_verify(frame->payload, sizeof(pkt),
+                               frame->payload + sizeof(pkt))) {
+            return;
+        }
+        if (swarm_validate_beacon(&pkt)) {
+            swarm.noteIrBeacon(pkt);
+        }
+    } else if (frame->type == SWARM_IR_TYPE_MISSION &&
+               frame->payload_len == sizeof(SwarmMissionPacket) + SWARM_AUTH_TAG_LEN) {
+        SwarmMissionPacket pkt;
+        memcpy(&pkt, frame->payload, sizeof(pkt));
+        if (!swarm_auth_verify(frame->payload, sizeof(pkt),
+                               frame->payload + sizeof(pkt))) {
+            return;
+        }
+        if (swarm_validate_swarm_mission(&pkt)) {
+            swarm.noteIrMission(pkt);
+        }
+    }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -718,6 +750,11 @@ static void netTaskLoop(void *arg) {
     uint16_t cam_status_seq = 0;
     uint8_t last_mode = 0xFF;
     bool server_fresh = false;
+    bool ir_link_active = false;
+    bool had_rf_peer = false;
+    uint32_t rf_restore_since_ms = 0;
+    uint32_t last_ir_beacon_ms = 0;
+    uint32_t last_ir_mission_ms = 0;
 
     for (;;) {
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(CAM_NET_TICK_MS));
@@ -831,19 +868,84 @@ static void netTaskLoop(void *arg) {
             (telem_state == SWARM_STATE_ERROR);
         const bool autonomous = (req_mode == RUN_AUTONOMOUS);
 
+#if CAM_IR_ENABLE
+        /* ---- IR fallback transceiver: auto-arm on RF suppression ---- */
+        ir.poll(now);
+        const uint32_t rf_last_rx = swarm.lastRxMs();
+        if (rf_last_rx != 0) {
+            had_rf_peer = true;
+        }
+        const bool rf_suppressed = (rf_last_rx == 0)
+            ? (now > SWARM_RF_SUPPRESS_TIMEOUT_MS)
+            : ((uint32_t)(now - rf_last_rx) > SWARM_RF_SUPPRESS_TIMEOUT_MS);
+        const uint32_t ir_last_rx = swarm.lastIrRxMs();
+        const bool ir_peer = (ir_last_rx != 0) &&
+            ((uint32_t)(now - ir_last_rx) <= SWARM_RF_SUPPRESS_TIMEOUT_MS);
+        if (!ir_link_active && rf_suppressed &&
+            (autonomous || had_rf_peer || ir_peer)) {
+            ir_link_active = true;
+            ir.setActive(true);
+            rf_restore_since_ms = 0;
+            Serial.printf("[IR] fallback ACTIVE (rf_silent=%lu ms, ir_peer=%d)\n",
+                          (unsigned long)(now - rf_last_rx), (int)ir_peer);
+        } else if (ir_link_active && !rf_suppressed) {
+            if (rf_restore_since_ms == 0) {
+                rf_restore_since_ms = now;
+            } else if ((uint32_t)(now - rf_restore_since_ms) >=
+                       SWARM_RF_RESTORE_TIMEOUT_MS) {
+                ir_link_active = false;
+                ir.setActive(false);
+                rf_restore_since_ms = 0;
+                Serial.println("[IR] fallback OFF: ESP-NOW recovered");
+            }
+        } else if (ir_link_active) {
+            rf_restore_since_ms = 0;
+        }
+#else
+        (void)had_rf_peer;
+        (void)rf_restore_since_ms;
+        (void)last_ir_beacon_ms;
+        (void)last_ir_mission_ms;
+        (void)ir_link_active;
+#endif
+
         /* ---- Publish swarm local state + beacons (10-20 Hz) ---- */
-        const SwarmLocalState local =
+        SwarmLocalState local =
             buildSwarmLocalState(server_ok, autonomous, emergency, now);
+        if (ir_link_active) {
+            local.beacon_flags |= BEACON_FLAG_IR_LINK;
+            local.mission_mode_flags |= MISSION_FLAG_IR_LINK;
+        }
         swarm.setLocalState(local);
 
         if ((uint32_t)(now - last_beacon_ms) >= CAM_BEACON_PERIOD_MS) {
             last_beacon_ms = now;
-            swarm.sendBeacon();
+            SwarmBeaconPacket beacon;
+            if (swarm.buildBeacon(beacon)) {
+                swarm.sendBeaconPacket(beacon);
+#if CAM_IR_ENABLE
+                if (ir_link_active &&
+                    (uint32_t)(now - last_ir_beacon_ms) >= SWARM_IR_BEACON_PERIOD_MS) {
+                    last_ir_beacon_ms = now;
+                    ir.sendBeacon(beacon);
+                }
+#endif
+            }
         }
         if (autonomous &&
             (uint32_t)(now - last_mission_ms) >= CAM_MISSION_TX_PERIOD_MS) {
             last_mission_ms = now;
-            swarm.sendMission();
+            SwarmMissionPacket mission;
+            if (swarm.buildMission(mission)) {
+                swarm.sendMissionPacket(mission);
+#if CAM_IR_ENABLE
+                if (ir_link_active &&
+                    (uint32_t)(now - last_ir_mission_ms) >= SWARM_IR_MISSION_PERIOD_MS) {
+                    last_ir_mission_ms = now;
+                    ir.sendMission(mission);
+                }
+#endif
+            }
         }
 
         /* ---- CamStatus heartbeat to server + FC ---- */
@@ -990,6 +1092,14 @@ void setup() {
         Serial.println("[CAM] ESP-NOW init failed");
     }
     swarm.setRelayCallback(onRelayPacket, nullptr);
+
+#if CAM_IR_ENABLE
+    if (!ir.begin((uint8_t)g_drone_id)) {
+        Serial.println("[CAM] IR transceiver init failed");
+    } else {
+        ir.setCallback(onIrFrame, nullptr);
+    }
+#endif
 
     xTaskCreatePinnedToCore([](void *arg) { cameraTaskLoop(arg); }, "cam_capture",
                             CAM_CAMERA_TASK_STACK, nullptr, CAM_TASK_CAMERA_PRIO,

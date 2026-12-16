@@ -66,6 +66,7 @@ flowchart LR
     FC -->|"PWM 20 кГц / DShot<br/>25,26,27,32"| ESC
     CAM <-->|"Wi-Fi 2.4 ГГц UDP<br/>видео 5600 / телеметрия 5601<br/>управление 5602"| SRV["Сервер-матка<br/>192.168.0.216"]
     FC <-->|"ESP-NOW 2.4 ГГц<br/>маяки / релеи"| SWARM["Соседние борта"]
+    CAM <-->|"ИК-резерв (IrDA)<br/>UART2 57600, GPIO12/13"| IR["ИК-приёмопередатчик<br/>маяки/миссии при подавлении 2.4 ГГц"]
 ```
 
 ### 1.2 ASCII-схема потоков
@@ -110,6 +111,7 @@ ESP32-WROOM-DA ──PWM/DShot(25/26/27/32)──► 4-in-1 ESC ──3 фазы
 ESP32-WROOM-DA ──ADC34──► делитель 10к/1.8к ──► АКБ 4S
 ESP32-CAM ──Wi-Fi UDP 5600/5601/5602──► сервер 192.168.0.216
 ESP32-CAM ──ESP-NOW 2.4 ГГц──► соседние борта
+ESP32-CAM ──UART2(GPIO12 TX / GPIO13 RX)──► IrDA-трансивер ──ИК 38 кГц──► соседние борта
 ```
 
 ### 1.3 Бюджет питания (оценка)
@@ -484,6 +486,9 @@ PHASE_U ──[R_top 10 кОм 1%]──┬──► BEMF_U (ADC/COMP MCU)
 | GND | STAR GND | общий GND с FC и BEC |
 | GPIO33 | LED (на плате CAM) | не использовать как UART |
 | GPIO4 | Flash LED | не включать на полную мощность; в прошивке CAM удерживается LOW |
+| GPIO12 (TX) | → IrDA-трансивер TXD | резервный ИК-канал, UART2 57600 8N1 (`CAM_IR_TX_GPIO`) |
+| GPIO13 (RX) | ← IrDA-трансивер RXD | резервный ИК-канал, UART2 57600 8N1 (`CAM_IR_RX_GPIO`) |
+| 3.3V/GND | питание IrDA-трансивера | 100 нФ локально у трансивера; SD-карта не используется, GPIO12/13 свободны |
 | Camera pins | OV2640 | заняты драйвером камеры; не разводить на плате FC |
 
 - Питание CAM — отдельная ветка 5 В от BEC с локальным bulk-конденсатором; импульсный ток Wi-Fi TX не должен просаживать 3.3 В датчиков.
@@ -705,6 +710,8 @@ PHASE_U ──[R_top 10 кОм 1%]──┬──► BEMF_U (ADC/COMP MCU)
 | 30 | Подтяжки I2C | 4.7 кОм, 0603, 1 % | 2 | к 3.3 В; при необходимости 2.2 кОм | [Чип и Дип](https://www.chipdip.ru/) / [Ozon радиодетали](https://www.ozon.ru/category/radiodetali-i-elektronnye-komponenty-15862/) |
 | 31 | Подтяжки XSHUT / INT | 10 кОм, 0603 | 3–6 | XSHUT к GND, INT к 3.3 В (по типу выхода) | [Чип и Дип](https://www.chipdip.ru/) / [Ozon радиодетали](https://www.ozon.ru/category/radiodetali-i-elektronnye-komponenty-15862/) |
 | 32 | Конденсаторы 5 В у CAM | 470 мкФ/10 В Low-ESR + 100 нФ | 1+1 | подавление просадок Wi-Fi TX | [Чип и Дип](https://www.chipdip.ru/) / [Ozon радиодетали](https://www.ozon.ru/category/radiodetali-i-elektronnye-komponenty-15862/) |
+| 48 | IrDA-трансивер (ИК-резерв) | `TFDU4101` / `TFDU4301` или совместимый 38 кГц, 3.3 В, UART TXD/RXD | 1 | резервный канал координации при подавлении 2.4 ГГц; ставить снаружи рядом с CAM, окно не перекрывать | [Чип и Дип](https://www.chipdip.ru/) / [Ozon радиодетали](https://www.ozon.ru/category/radiodetali-i-elektronnye-komponenty-15862/) |
+| 49 | Конденсатор IrDA | 100 нФ + 10 мкФ/10 В, 0603 | 2 | локально у трансивера по 3.3 В | — |
 
 ### 5.4 Мотоустановка и АКБ
 

@@ -23,6 +23,7 @@ SWARM_MAGIC_BEACON = 0x5357424E
 SWARM_MAGIC_RELAY = 0x5357524C
 SWARM_MAGIC_MISSION_TARGET = 0x53574D54
 SWARM_MAGIC_SWARM_MISSION = 0x53574D53
+SWARM_MAGIC_IR_FRAME = 0x53574946
 
 SWARM_UDP_PORT_VIDEO = 5600
 SWARM_UDP_PORT_TELEM = 5601
@@ -91,10 +92,12 @@ BEACON_FLAG_RELAY_CHAIN = 0x10
 # "Dead hand" latched: mothership/ground link considered lost for the whole
 # sortie, the swarm operates autonomously with onboard/ESP-NOW intelligence.
 BEACON_FLAG_DEAD_HAND = 0x20
+BEACON_FLAG_IR_LINK = 0x40
 
 MISSION_FLAG_TARGET_FOUND = 0x10
 MISSION_FLAG_SERVER_LINK_OK = 0x20
 MISSION_FLAG_RELAY_CHAIN = 0x40
+MISSION_FLAG_IR_LINK = 0x80
 MISSION_MODE_MASK = 0x0F
 
 SWARM_MISSION_MODE_IDLE = 0
@@ -106,6 +109,17 @@ SWARM_RELAY_KIND_CONTROL = 2
 SWARM_RELAY_KIND_CAM_STATUS = 3
 SWARM_RELAY_DEFAULT_TTL = 2
 SWARM_RELAY_PAYLOAD_MAX = 86
+
+# IR fallback link (IrDA transceiver on ESP32-CAM, UART-framed)
+SWARM_IR_TYPE_BEACON = 1
+SWARM_IR_TYPE_MISSION = 2
+SWARM_IR_PAYLOAD_MAX = 48
+SWARM_IR_CARRIER_HZ = 38000
+SWARM_IR_UART_BAUD = 57600
+SWARM_IR_BEACON_PERIOD_MS = 350
+SWARM_IR_MISSION_PERIOD_MS = 700
+SWARM_RF_SUPPRESS_TIMEOUT_MS = 1200
+SWARM_RF_RESTORE_TIMEOUT_MS = 1500
 
 VIDEO_FLAG_KEYFRAME = 0x01
 CAM_FRAME_SIZE_QVGA = 0
@@ -139,6 +153,7 @@ CAM_STATUS_STRUCT = struct.Struct("<IBBBBBBBBHHHIH")
 BEACON_STRUCT = struct.Struct("<IBBBBHI3hhHHHBBH")
 MISSION_TARGET_STRUCT = struct.Struct("<IBBBBHI6B4HBBH")
 SWARM_MISSION_STRUCT = struct.Struct("<IBBBBHI3h2hHHBbH")
+IR_FRAME_STRUCT = struct.Struct("<IBBBBH48sH")
 RELAY_HEADER_STRUCT = struct.Struct("<IBBBBHBBHI")
 RELAY_STRUCT = struct.Struct("<IBBBBHBBHI86sH")
 
@@ -150,6 +165,7 @@ assert CAM_STATUS_STRUCT.size == 24
 assert BEACON_STRUCT.size == 32
 assert MISSION_TARGET_STRUCT.size == 32
 assert SWARM_MISSION_STRUCT.size == 32
+assert IR_FRAME_STRUCT.size == 60
 assert RELAY_STRUCT.size == 106
 
 
@@ -610,6 +626,61 @@ class SwarmMissionPacket:
         return (
             self.magic == SWARM_MAGIC_SWARM_MISSION
             and self.version == SWARM_VERSION
+            and self.crc16 == crc16_ccitt(body[:-2])
+        )
+
+
+# ---------------------------------------------------------------------------
+# SwarmIrFrame (60 bytes, IR fallback: beacon/mission payload + optional HMAC)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class SwarmIrFrame:
+    magic: int = SWARM_MAGIC_IR_FRAME
+    version: int = SWARM_VERSION
+    frame_type: int = SWARM_IR_TYPE_BEACON
+    src_id: int = 0
+    seq: int = 0
+    payload_len: int = 0
+    payload: bytes = b""
+    crc16: int = 0
+
+    def _values(self) -> tuple:
+        padded = self.payload[:SWARM_IR_PAYLOAD_MAX]
+        padded = padded + bytes(SWARM_IR_PAYLOAD_MAX - len(padded))
+        return (
+            self.magic, self.version, self.frame_type, self.src_id, self.seq,
+            self.payload_len, padded, self.crc16,
+        )
+
+    def pack(self) -> bytes:
+        payload = self.payload[:SWARM_IR_PAYLOAD_MAX]
+        self.payload_len = len(payload)
+        padded = payload + bytes(SWARM_IR_PAYLOAD_MAX - len(payload))
+        body = IR_FRAME_STRUCT.pack(
+            self.magic, self.version, self.frame_type, self.src_id, self.seq,
+            self.payload_len, padded, 0,
+        )
+        crc = crc16_ccitt(body[:-2])
+        return body[:-2] + struct.pack("<H", crc)
+
+    @classmethod
+    def unpack(cls, data: bytes) -> "SwarmIrFrame":
+        if len(data) != IR_FRAME_STRUCT.size:
+            raise ValueError("SwarmIrFrame size != 60")
+        v = IR_FRAME_STRUCT.unpack(data)
+        return cls(
+            magic=v[0], version=v[1], frame_type=v[2], src_id=v[3],
+            seq=v[4], payload_len=v[5], payload=v[6][:v[5]], crc16=v[7],
+        )
+
+    def valid(self) -> bool:
+        body = IR_FRAME_STRUCT.pack(*self._values())
+        return (
+            self.magic == SWARM_MAGIC_IR_FRAME
+            and self.version == SWARM_VERSION
+            and self.payload_len <= SWARM_IR_PAYLOAD_MAX
+            and len(self.payload) == self.payload_len
             and self.crc16 == crc16_ccitt(body[:-2])
         )
 

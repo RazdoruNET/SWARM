@@ -85,7 +85,7 @@ bool SwarmEspNow::sendSigned(const void *data, size_t len) {
     return esp_now_send(kBroadcastMac, frame, len + SWARM_AUTH_TAG_LEN) == ESP_OK;
 }
 
-bool SwarmEspNow::sendBeacon() {
+bool SwarmEspNow::buildBeacon(SwarmBeaconPacket &pkt) {
     if (!begun_) {
         return false;
     }
@@ -94,7 +94,6 @@ bool SwarmEspNow::sendBeacon() {
     s = local_;
     portEXIT_CRITICAL(&mux_);
 
-    SwarmBeaconPacket pkt;
     memset(&pkt, 0, sizeof(pkt));
     pkt.magic = SWARM_MAGIC_BEACON;
     pkt.version = SWARM_VERSION;
@@ -113,7 +112,10 @@ bool SwarmEspNow::sendBeacon() {
     pkt.ttl = SWARM_RELAY_DEFAULT_TTL;
     pkt.relay_id = drone_id_;
     pkt.crc16 = swarm_crc16_prefix(&pkt, offsetof(SwarmBeaconPacket, crc16));
+    return true;
+}
 
+bool SwarmEspNow::sendBeaconPacket(const SwarmBeaconPacket &pkt) {
     const bool ok = sendSigned(&pkt, sizeof(pkt));
     if (ok) {
         ++tx_beacons_;
@@ -121,7 +123,15 @@ bool SwarmEspNow::sendBeacon() {
     return ok;
 }
 
-bool SwarmEspNow::sendMission() {
+bool SwarmEspNow::sendBeacon() {
+    SwarmBeaconPacket pkt;
+    if (!buildBeacon(pkt)) {
+        return false;
+    }
+    return sendBeaconPacket(pkt);
+}
+
+bool SwarmEspNow::buildMission(SwarmMissionPacket &pkt) {
     if (!begun_) {
         return false;
     }
@@ -130,7 +140,6 @@ bool SwarmEspNow::sendMission() {
     s = local_;
     portEXIT_CRITICAL(&mux_);
 
-    SwarmMissionPacket pkt;
     memset(&pkt, 0, sizeof(pkt));
     pkt.magic = SWARM_MAGIC_SWARM_MISSION;
     pkt.version = SWARM_VERSION;
@@ -150,7 +159,82 @@ bool SwarmEspNow::sendMission() {
     pkt.confidence = s.confidence;
     pkt.rssi_dbm = s.rssi_dbm;
     pkt.crc16 = swarm_crc16_prefix(&pkt, offsetof(SwarmMissionPacket, crc16));
+    return true;
+}
+
+bool SwarmEspNow::sendMissionPacket(const SwarmMissionPacket &pkt) {
     return sendSigned(&pkt, sizeof(pkt));
+}
+
+bool SwarmEspNow::sendMission() {
+    SwarmMissionPacket pkt;
+    if (!buildMission(pkt)) {
+        return false;
+    }
+    return sendMissionPacket(pkt);
+}
+
+void SwarmEspNow::noteIrBeacon(const SwarmBeaconPacket &pkt) {
+    const uint32_t now = millis();
+    portENTER_CRITICAL(&mux_);
+    int slot = -1;
+    int oldest = 0;
+    uint32_t oldest_ms = 0xFFFFFFFFu;
+    for (int i = 0; i < kMaxNeighbors; ++i) {
+        if (neighbors_[i].used && pkt.drone_id != 0 &&
+            neighbors_[i].drone_id == pkt.drone_id) {
+            slot = i;
+            break;
+        }
+        if (!neighbors_[i].used && slot < 0) {
+            slot = i;
+        }
+        if (neighbors_[i].used && neighbors_[i].last_seen_ms < oldest_ms) {
+            oldest_ms = neighbors_[i].last_seen_ms;
+            oldest = i;
+        }
+    }
+    if (slot < 0) {
+        slot = oldest;
+    }
+    SwarmNeighbor &n = neighbors_[slot];
+    memset(n.mac, 0, sizeof(n.mac));
+    n.used = true;
+    n.drone_id = pkt.drone_id;
+    n.rssi = -55;
+    n.last_seen_ms = now;
+    n.status = pkt.status;
+    n.flags = pkt.flags;
+    n.altitude_mm = pkt.altitude_mm;
+    n.battery_mv = pkt.battery_mv;
+    n.dist_to_target_mm = pkt.dist_to_target_mm;
+    n.via_ir = true;
+    n.beacon = pkt;
+    n.has_beacon = true;
+    portEXIT_CRITICAL(&mux_);
+    last_ir_rx_ms_ = now;
+    ++rx_ir_beacons_;
+}
+
+void SwarmEspNow::noteIrMission(const SwarmMissionPacket &pkt) {
+    const uint32_t now = millis();
+    portENTER_CRITICAL(&mux_);
+    last_mission_ = pkt;
+    has_last_mission_ = true;
+    for (int i = 0; i < kMaxNeighbors; ++i) {
+        if (neighbors_[i].used && pkt.drone_id != 0 &&
+            neighbors_[i].drone_id == pkt.drone_id) {
+            neighbors_[i].last_seen_ms = now;
+            neighbors_[i].flags = pkt.mode_flags;
+            neighbors_[i].dist_to_target_mm = pkt.target_dist_mm;
+            neighbors_[i].altitude_mm = pkt.altitude_layer_mm;
+            neighbors_[i].via_ir = true;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&mux_);
+    last_ir_rx_ms_ = now;
+    ++rx_ir_missions_;
 }
 
 bool SwarmEspNow::historySeenOrAdd(uint8_t origin_id, uint16_t msg_id) {
@@ -297,9 +381,11 @@ void SwarmEspNow::handleBeacon(const uint8_t *mac, const SwarmBeaconPacket *pkt)
     n.altitude_mm = pkt->altitude_mm;
     n.battery_mv = pkt->battery_mv;
     n.dist_to_target_mm = pkt->dist_to_target_mm;
+    n.via_ir = false;
     n.beacon = *pkt;
     n.has_beacon = true;
     portEXIT_CRITICAL(&mux_);
+    last_rx_ms_ = now;
     ++rx_beacons_;
 }
 
@@ -320,6 +406,7 @@ void SwarmEspNow::handleMission(const uint8_t *mac, const SwarmMissionPacket *pk
         }
     }
     portEXIT_CRITICAL(&mux_);
+    last_rx_ms_ = now;
     ++rx_missions_;
 }
 
@@ -327,6 +414,7 @@ void SwarmEspNow::handleRelay(const SwarmRelayPacket *pkt) {
     if (pkt->origin_id == drone_id_) {
         return;
     }
+    last_rx_ms_ = millis();
     if (historySeenOrAdd(pkt->origin_id, pkt->msg_id)) {
         ++relay_dropped_;
         return;

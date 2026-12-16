@@ -24,6 +24,7 @@ extern "C" {
 #define SWARM_MAGIC_RELAY             0x5357524CUL  /* "SWRL"  */
 #define SWARM_MAGIC_MISSION_TARGET    0x53574D54UL  /* "SWMT"  */
 #define SWARM_MAGIC_SWARM_MISSION     0x53574D53UL  /* "SWMS"  */
+#define SWARM_MAGIC_IR_FRAME          0x53574946UL  /* "SWIF"  */
 
 #define SWARM_UDP_PORT_VIDEO          5600u
 #define SWARM_UDP_PORT_TELEM          5601u
@@ -95,6 +96,10 @@ extern "C" {
 #define BEACON_FLAG_SERVER_LINK_OK    0x08u
 #define BEACON_FLAG_RELAY_CHAIN       0x10u
 #define BEACON_FLAG_DEAD_HAND         0x20u
+#define BEACON_FLAG_IR_LINK           0x40u  /* beacon/mission carried over IR fallback */
+
+/* SwarmMissionPacket extra flag (mode_flags bit 7) */
+#define MISSION_FLAG_IR_LINK          0x80u
 
 /* SwarmMissionPacket flags and mode_flags layout */
 #define MISSION_FLAG_TARGET_FOUND     0x10u
@@ -112,6 +117,17 @@ extern "C" {
 #define SWARM_RELAY_KIND_CAM_STATUS   3u
 #define SWARM_RELAY_DEFAULT_TTL       2u
 #define SWARM_RELAY_PAYLOAD_MAX       86u
+
+/* IR fallback link (IrDA transceiver on ESP32-CAM, UART-framed) */
+#define SWARM_IR_TYPE_BEACON          1u
+#define SWARM_IR_TYPE_MISSION         2u
+#define SWARM_IR_PAYLOAD_MAX          48u  /* 32 B packet + 16 B HMAC tag */
+#define SWARM_IR_CARRIER_HZ           38000u
+#define SWARM_IR_UART_BAUD            57600u
+#define SWARM_IR_BEACON_PERIOD_MS     350u
+#define SWARM_IR_MISSION_PERIOD_MS    700u
+#define SWARM_RF_SUPPRESS_TIMEOUT_MS  1200u
+#define SWARM_RF_RESTORE_TIMEOUT_MS   1500u
 
 /* VideoChunkPacket flags */
 #define VIDEO_FLAG_KEYFRAME           0x01u
@@ -296,6 +312,17 @@ typedef struct SWARM_PACKED {                    /* 32 bytes, server -> CAM/FC *
     uint16_t crc16;          /* over bytes [0..29] */
 } MissionTargetPacket;
 
+typedef struct SWARM_PACKED {                    /* 60 bytes, IR fallback framing */
+    uint32_t magic;          /* SWARM_MAGIC_IR_FRAME */
+    uint8_t  version;
+    uint8_t  type;           /* SWARM_IR_TYPE_BEACON / SWARM_IR_TYPE_MISSION */
+    uint8_t  src_id;
+    uint8_t  seq;
+    uint16_t payload_len;    /* <= SWARM_IR_PAYLOAD_MAX */
+    uint8_t  payload[SWARM_IR_PAYLOAD_MAX];
+    uint16_t crc16;          /* over bytes [0..57] */
+} SwarmIrFrame;
+
 typedef struct SWARM_PACKED {                    /* 32 bytes, ESP-NOW autonomous swarming */
     uint32_t magic;          /* SWARM_MAGIC_SWARM_MISSION */
     uint8_t  version;
@@ -327,11 +354,13 @@ SWARM_STATIC_ASSERT(sizeof(CamConfigPacket) == 20, "CamConfigPacket must be 20 b
 SWARM_STATIC_ASSERT(sizeof(CamStatusPacket) == 24, "CamStatusPacket must be 24 bytes");
 SWARM_STATIC_ASSERT(sizeof(MissionTargetPacket) == 32, "MissionTargetPacket must be 32 bytes");
 SWARM_STATIC_ASSERT(sizeof(SwarmMissionPacket) == 32, "SwarmMissionPacket must be 32 bytes");
+SWARM_STATIC_ASSERT(sizeof(SwarmIrFrame) == 60, "SwarmIrFrame must be 60 bytes");
 SWARM_STATIC_ASSERT(sizeof(SwarmRelayPacket) == 106, "SwarmRelayPacket layout changed");
 SWARM_STATIC_ASSERT(offsetof(ControlPacket, crc16) == 22, "ControlPacket CRC offset");
 SWARM_STATIC_ASSERT(offsetof(TelemetryPacket, crc16) == 84, "TelemetryPacket CRC offset");
 SWARM_STATIC_ASSERT(offsetof(VideoChunkHeader, crc16) == 20, "VideoChunkHeader CRC offset");
 SWARM_STATIC_ASSERT(offsetof(SwarmBeaconPacket, crc16) == 30, "SwarmBeaconPacket CRC offset");
+SWARM_STATIC_ASSERT(offsetof(SwarmIrFrame, crc16) == 58, "SwarmIrFrame CRC offset");
 
 /* -------------------------------------------------------------------------- */
 /*  CRC16-CCITT (poly 0x1021, init 0xFFFF, no final xor)                      */
@@ -461,6 +490,12 @@ static inline int swarm_validate_mission_target(const MissionTargetPacket *p) {
 static inline int swarm_validate_swarm_mission(const SwarmMissionPacket *p) {
     return p->magic == SWARM_MAGIC_SWARM_MISSION && p->version == SWARM_VERSION &&
            p->crc16 == swarm_crc16_prefix(p, offsetof(SwarmMissionPacket, crc16));
+}
+
+static inline int swarm_validate_ir_frame(const SwarmIrFrame *p) {
+    return p->magic == SWARM_MAGIC_IR_FRAME && p->version == SWARM_VERSION &&
+           p->payload_len <= SWARM_IR_PAYLOAD_MAX &&
+           p->crc16 == swarm_crc16_prefix(p, offsetof(SwarmIrFrame, crc16));
 }
 
 static inline int swarm_validate_relay(const SwarmRelayPacket *p) {

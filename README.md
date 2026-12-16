@@ -171,11 +171,12 @@ M4 (RL, CW)  = T + roll + pitch - yaw
 | CAM → Сервер (телеметрия) | Wi-Fi UDP, порт **5601** | `TelemetryPacket` (86 байт) | 50 Гц | 1–4 мс |
 | Сервер → CAM (управление) | Wi-Fi UDP, порт **5602** | `ControlPacket` (24 байта), `CamConfigPacket` | 30–60 Гц | 1–4 мс |
 | Борт ↔ Борт (рой) | **ESP-NOW**, 2.4 ГГц, фиксированный канал AP | `SwarmBeaconPacket`, `SwarmRelayPacket` | маяки 10–20 Гц, ретрансляция по событию | < 3 мс на хоп |
+| Борт ↔ Борт (резерв) | **ИК-приёмопередатчик** (IrDA, UART2 57600), автоматически при подавлении 2.4 ГГц | `SwarmIrFrame` → `SwarmBeaconPacket` / `SwarmMissionPacket` | маяки 350 мс, миссии 700 мс | ~10–30 мс на кадр |
 | Сервер ↔ Рой | Wi-Fi UDP + ESP-NOW multi-hop | адресные/широковещательные `ControlPacket` | 30–60 Гц | 3–8 мс (1–2 хопа) |
 
 Порты UDP задаются в одном месте (общий заголовок `swarm_protocol.h`): `5600/5601/5602`. Сервер слушает 5600/5601 и шлёт на 5602. IP бортов назначаются DHCP с резервированием по MAC; IP сервера фиксирован `192.168.0.216`.
 
-**Безопасность канала управления.** Все пакеты сервер → борт (`ControlPacket`, `CamConfigPacket`, `MissionTargetPacket`) дополняются 16-байтовым тегом HMAC-SHA256; тот же ключ (`SWARM_AUTH_KEY` на сервере, `CAM_AUTH_KEY` в прошивке) подписывает кадры ESP-NOW (beacon/mission/relay). CAM принимает UDP-команды только с IP сервера (`CAM_SERVER_IP`), проверяет `drone_id` и монотонный `seq` (защита от повтора). Wi-Fi-учётные данные, IP сервера и ключ хранятся в git-ignored `firmware_cam_swarm/include/swarm_secrets.h` (шаблон — `swarm_secrets.example.h`). Сервер по умолчанию слушает только `127.0.0.1`; для реального стенда задайте `SWARM_HOST=0.0.0.0` (или адрес интерфейса), `SWARM_AUTH_KEY` и, при необходимости, `SWARM_ALLOWED_DRONE_IPS`. SoftAP на CAM по умолчанию выключен (`CAM_ENABLE_SOFTAP=0`).
+**Безопасность канала управления.** Все пакеты сервер → борт (`ControlPacket`, `CamConfigPacket`, `MissionTargetPacket`) дополняются 16-байтовым тегом HMAC-SHA256; тот же ключ (`SWARM_AUTH_KEY` на сервере, `CAM_AUTH_KEY` в прошивке) подписывает кадры ESP-NOW (beacon/mission/relay) и резервные кадры ИК-канала (`SwarmIrFrame`, payload 32 Б + 16 Б тег). CAM принимает UDP-команды только с IP сервера (`CAM_SERVER_IP`), проверяет `drone_id` и монотонный `seq` (защита от повтора). Wi-Fi-учётные данные, IP сервера и ключ хранятся в git-ignored `firmware_cam_swarm/include/swarm_secrets.h` (шаблон — `swarm_secrets.example.h`). Сервер по умолчанию слушает только `127.0.0.1`; для реального стенда задайте `SWARM_HOST=0.0.0.0` (или адрес интерфейса), `SWARM_AUTH_KEY` и, при необходимости, `SWARM_ALLOWED_DRONE_IPS`. SoftAP на CAM по умолчанию выключен (`CAM_ENABLE_SOFTAP=0`).
 
 ### 3.3 Бинарный протокол UDP и UART
 
@@ -201,6 +202,13 @@ M4 (RL, CW)  = T + roll + pitch - yaw
 - **`SwarmBeaconPacket`** (32 Б, broadcast 10–20 Гц): `drone_id`, `seq`, `timestamp_ms`, статус (`SEARCH / TRACK / RETURN / FAILSAFE_LANDING`), вектор скорости в системе помещения (см/с, от сервера/оценки), высота (мм), `yaw`, `battery_mv`, `dist_to_target_mm` (`0xFFFF` — цели нет), `ttl`, `relay_id`, CRC16. RSSI измеряется при приёме на каждом борте и используется как грубая оценка сближения.
 - **`SwarmRelayPacket`**: `magic/version/kind(1=telemetry,2=control)/origin_id/ttl/seq/payload[…]` + CRC16 — ретрансляция `TelemetryPacket` и `ControlPacket` для бортов за капитальными стенами вне прямой видимости роутера. `ttl` уменьшается на каждом хопе (старт 3; `ttl=0` — не ретранслировать). Побеждает ретранслятор с лучшим RSSI / меньшим hop-счётчиком; дубликаты подавляются по `(origin_id, seq)`.
 - **Роли и распределение целей:** сервер ведёт глобальную карту и выдаёт каждому борту сектор/цель и высотный слой (эшелон). Маяки позволяют бортам автономно расходиться по высоте (например, слои `+0 / +150 / +300 мм` с шагом ±150 мм) в узком коридоре без участия сервера.
+
+#### 3.4.1 ИК-резерв при подавлении радиодиапазона
+
+- **Аппаратура:** IrDA-приёмопередатчик (TFDU4101/TFDU4301 или совместимый 38 кГц ИК-трансивер) на ESP32-CAM, UART2: GPIO12 → TXD, GPIO13 ← RXD (`CAM_IR_TX_GPIO` / `CAM_IR_RX_GPIO`), скорость 57600 8N1. Приёмник слушает постоянно, передатчик включается только в резервном режиме.
+- **Автоматическое включение:** если по ESP-NOW нет валидных кадров (beacon/mission/relay) дольше `SWARM_RF_SUPPRESS_TIMEOUT_MS = 1200 мс` и борт автономен либо ранее видел соседей по радио, прошивка поднимает `BEACON_FLAG_IR_LINK` / `MISSION_FLAG_IR_LINK` и начинает слать маяки (`SWARM_IR_BEACON_PERIOD_MS = 350 мс`) и миссии (`SWARM_IR_MISSION_PERIOD_MS = 700 мс`) через `SwarmIrFrame` (`SWARM_MAGIC_IR_FRAME`, тип `BEACON`/`MISSION`, payload + HMAC-тег, CRC16). Борт, принявший ИК-маяк, немедленно присоединяется к ИК-сети.
+- **Возврат на радио:** при появлении валидных ESP-NOW кадров ИК-передатчик выключается через `SWARM_RF_RESTORE_TIMEOUT_MS = 1500 мс` (гистерезис). Принятые по ИК маяки/миссии попадают в ту же таблицу соседей `SwarmEspNow`, поэтому уклонение, эшелонирование и обмен целью работают без изменений.
+- **Ограничения:** ИК — оптический канал прямой видимости, дальность ниже радио (~5 м), низкая пропускная способность; он предназначен для координации роя (beacon/mission), а не для видео/телеметрии.
 
 ### 3.5 Бюджет задержек (целевые значения)
 
@@ -465,6 +473,17 @@ typedef struct __attribute__((packed)) {          /* 32 bytes, ESP-NOW */
     uint8_t  reserved;
     uint16_t crc16;
 } SwarmBeaconPacket;
+
+typedef struct __attribute__((packed)) {          /* 60 bytes, IR fallback */
+    uint32_t magic;          /* SWARM_MAGIC_IR_FRAME */
+    uint8_t  version;
+    uint8_t  type;           /* 1 BEACON, 2 MISSION */
+    uint8_t  src_id;
+    uint8_t  seq;
+    uint16_t payload_len;    /* <= 48: packet (32 B) + HMAC tag (16 B) */
+    uint8_t  payload[48];
+    uint16_t crc16;
+} SwarmIrFrame;
 
 /* UART frame: 0xAA 0x55 | type(1) | len(2 LE) | payload[len] | crc16(2 LE)
  * CRC16-CCITT (poly 0x1021, init 0xFFFF) over type+len+payload.

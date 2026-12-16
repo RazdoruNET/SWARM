@@ -34,6 +34,7 @@ struct SwarmNeighbor {
     uint16_t battery_mv = 0;
     uint16_t dist_to_target_mm = SWARM_TARGET_NONE;
     bool has_beacon = false;
+    bool via_ir = false;
     SwarmBeaconPacket beacon{};
 };
 
@@ -48,8 +49,16 @@ public:
     }
 
     void setLocalState(const SwarmLocalState &state);
+    bool buildBeacon(SwarmBeaconPacket &out);
+    bool sendBeaconPacket(const SwarmBeaconPacket &pkt);
     bool sendBeacon();
+    bool buildMission(SwarmMissionPacket &out);
+    bool sendMissionPacket(const SwarmMissionPacket &pkt);
     bool sendMission();
+
+    /* IR fallback frames feed the same neighbor / mission tables. */
+    void noteIrBeacon(const SwarmBeaconPacket &pkt);
+    void noteIrMission(const SwarmMissionPacket &pkt);
 
     /* Originator / manual relay entry point. TTL is decremented per hop. */
     bool originateRelay(uint8_t kind, uint8_t origin_id, uint16_t msg_id,
@@ -70,6 +79,10 @@ public:
     uint32_t txBeacons() const { return tx_beacons_; }
     uint32_t rxBeacons() const { return rx_beacons_; }
     uint32_t rxMissions() const { return rx_missions_; }
+    uint32_t lastRxMs() const { return last_rx_ms_; }
+    uint32_t lastIrRxMs() const { return last_ir_rx_ms_; }
+    uint32_t rxIrBeacons() const { return rx_ir_beacons_; }
+    uint32_t rxIrMissions() const { return rx_ir_missions_; }
 
 private:
     static constexpr int kMaxNeighbors = 8;
@@ -116,6 +129,10 @@ private:
     uint32_t tx_beacons_ = 0;
     uint32_t rx_beacons_ = 0;
     uint32_t rx_missions_ = 0;
+    uint32_t rx_ir_beacons_ = 0;
+    uint32_t rx_ir_missions_ = 0;
+    volatile uint32_t last_rx_ms_ = 0;
+    volatile uint32_t last_ir_rx_ms_ = 0;
 
     RelayCallback relay_cb_ = nullptr;
     void *relay_user_ = nullptr;

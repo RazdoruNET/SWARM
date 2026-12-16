@@ -52,6 +52,20 @@
 #define CAM_LED_GPIO                33      /* built-in red LED, active-low */
 #define CAM_FLASH_GPIO              4       /* powerful white LED, never driven high */
 
+/* IR fallback transceiver (IrDA transceiver module, e.g. TFDU4101/4301).
+ * AI-Thinker SD card is not used, so GPIO12/13 are free for UART2. */
+#ifndef CAM_IR_ENABLE
+#define CAM_IR_ENABLE               1
+#endif
+#ifndef CAM_IR_TX_GPIO
+#define CAM_IR_TX_GPIO              12      /* -> transceiver TXD */
+#endif
+#ifndef CAM_IR_RX_GPIO
+#define CAM_IR_RX_GPIO              13      /* <- transceiver RXD */
+#endif
+#define CAM_IR_UART_NUM             2
+#define CAM_IR_RX_TIMEOUT_MS        100u
+
 /* Core assignment */
 #define CAM_CORE_NET                0
 #define CAM_CORE_CAMERA             1

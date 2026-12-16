@@ -39,6 +39,7 @@ from protocol import (
     BEACON_FLAG_AUTONOMOUS,
     BEACON_FLAG_DEAD_HAND,
     BEACON_FLAG_EMERGENCY_LAND,
+    BEACON_FLAG_IR_LINK,
     BEACON_FLAG_RELAY_CHAIN,
     BEACON_FLAG_SERVER_LINK_OK,
     BEACON_FLAG_TARGET_FOUND,
@@ -639,6 +640,7 @@ class VirtualDrone:
         self.last_swarm_rx_time = 0.0
         self.altitude_layer_mm = 350 + (drone_id % 3) * 150
         self.relay_chain_active = False
+        self.ir_fallback_active = False
 
         self.mixer = PidMixer()
         self.nav = LocalNavigator()
@@ -883,6 +885,9 @@ class VirtualDrone:
     def note_swarm_rx(self, now: float) -> None:
         self.last_swarm_rx_time = now
 
+    def set_ir_fallback(self, active: bool) -> None:
+        self.ir_fallback_active = bool(active)
+
     def snapshot(self) -> Dict[str, object]:
         self._read_pose()
         now = self.last_control_rx_time
@@ -908,6 +913,8 @@ class VirtualDrone:
             flags |= BEACON_FLAG_SERVER_LINK_OK
         if self.relay_chain_active:
             flags |= BEACON_FLAG_RELAY_CHAIN
+        if self.ir_fallback_active:
+            flags |= BEACON_FLAG_IR_LINK
 
         down = self.tof_mm[SWARM_TOF_DOWN]
         altitude_mm = int(down) if down != SWARM_TOF_NONE else int(self.position[2] * 1000.0)
@@ -928,6 +935,7 @@ class VirtualDrone:
             "target_found": bool(target_found),
             "server_link_ok": bool(server_link_ok),
             "relay_chain": bool(self.relay_chain_active),
+            "ir_fallback": bool(self.ir_fallback_active),
             "dead_hand": bool(self.dead_hand),
             "telemetry_bytes": self.last_telemetry_bytes,
             "cam_status_bytes": self.last_cam_status_bytes,
@@ -1934,6 +1942,7 @@ class VirtualDrone:
         self.dead_hand = False
         self.dead_hand_since = 0.0
         self.autonomous_role = SWARM_ROLE_AUTONOMOUS_SEARCH
+        self.ir_fallback_active = False
         self.wall_touches = 0
         self._touching_wall = False
         self.touching_wall = False

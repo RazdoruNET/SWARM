@@ -20,6 +20,7 @@ and random seed every run).
 
 Hotkeys (PyBullet window):
     B - toggle simulated server link loss (ControlPacket blackhole)
+    J - toggle 2.4 GHz RF band jamming (ESP-NOW suppression -> IR fallback)
     H - DEAD HAND: toggle mothership offline/online (autonomous swarm combat
         via ESP-NOW consensus; also emulates full link loss in --server mode)
     T - move the target (normal mode) / scatter mannequins (training mode)
@@ -151,6 +152,14 @@ def parse_args(argv=None) -> argparse.Namespace:
                     help="enable firmware 2 s full-link-loss emergency landing")
     ap.add_argument("--espnow-range", type=float, default=8.0,
                     help="simulated ESP-NOW range in metres")
+    ap.add_argument("--ir-range", type=float, default=5.0,
+                    help="simulated IR fallback transceiver range in metres")
+    ap.add_argument("--no-ir-fallback", action="store_true",
+                    help="disable automatic IR transceiver fallback")
+    ap.add_argument("--rf-jam-at", type=float, default=None,
+                    help="start RF band jamming at this sim time (s)")
+    ap.add_argument("--rf-jam-duration", type=float, default=0.0,
+                    help="RF jamming duration (s); 0 = until end")
     ap.add_argument("--camera-distance", type=float, default=3.2)
     ap.add_argument("--target-pos", default=None,
                     help="optional initial target position 'x,y,z' (debug/test)")
@@ -414,6 +423,7 @@ def run_simulation(args: argparse.Namespace) -> int:
                 "pyro_launches", "pyro_detonations", "pyro_hits",
                 "gun_shots", "gun_hits", "evasions",
                 "pvo_enemies", "pvo_intercepts", "pvo_impacts",
+                "ir_fallback",
             ])
         except OSError as exc:
             log.warning("Cannot open CSV log %s: %s", args.csv_log, exc)
@@ -461,7 +471,11 @@ def run_simulation(args: argparse.Namespace) -> int:
             return False
         return client_net.send_raw_telemetry(data, relay=is_relay)
 
-    radio = SwarmRadio(range_m=args.espnow_range, send_to_server=_send_to_server)
+    radio = SwarmRadio(
+        range_m=args.espnow_range,
+        ir_enabled=not args.no_ir_fallback,
+        ir_range_m=args.ir_range,
+        send_to_server=_send_to_server)
 
     training: Optional[TrainingScenario] = None
     if args.training:
@@ -606,6 +620,11 @@ def run_simulation(args: argparse.Namespace) -> int:
                     if (args.dead_hand_at is not None and args.dead_hand_at >= 0.0)
                     else None)
     dead_hand_done = dead_hand_at is None
+    rf_jam_at = (float(args.rf_jam_at)
+                 if (args.rf_jam_at is not None and args.rf_jam_at >= 0.0)
+                 else None)
+    rf_jam_started = rf_jam_at is None
+    rf_jam_ended = rf_jam_at is None or args.rf_jam_duration <= 0.0
     selected_id = drone_ids[0]
     camera_mode = str(args.camera_mode)
     CAMERA_MODES = ("top", "third", "fpv")
@@ -673,6 +692,10 @@ def run_simulation(args: argparse.Namespace) -> int:
             bridge.set_control_blackhole(not bridge.blackhole_control)
             print(f"[KEY B] Server ControlPacket link: "
                   f"{'LOST (blackhole ON)' if bridge.blackhole_control else 'ONLINE'}")
+        elif key in (ord('j'), ord('J')):
+            radio.set_rf_jammed(not radio.rf_jammed(now))
+            print(f"[KEY J] 2.4 GHz RF band: "
+                  f"{'JAMMED (IR fallback arming)' if radio.rf_jammed(now) else 'CLEAR'}")
         elif key in (ord('t'), ord('T')):
             if training is not None:
                 training.scatter_all(
@@ -800,6 +823,19 @@ def run_simulation(args: argparse.Namespace) -> int:
                             sim_now >= start_wall + dead_hand_at):
                         dead_hand_done = True
                         set_mothership(False, sim_now)
+                    if (rf_jam_at is not None and not rf_jam_started and
+                            sim_now >= start_wall + rf_jam_at):
+                        rf_jam_started = True
+                        radio.set_rf_jammed(True, sim_now)
+                        print(f"[RF-JAM] 2.4 GHz band suppressed at t="
+                              f"{sim_now - start_wall:.1f}s; IR fallback will arm",
+                              flush=True)
+                    if (not rf_jam_ended and rf_jam_started and
+                            sim_now >= start_wall + rf_jam_at + args.rf_jam_duration):
+                        rf_jam_ended = True
+                        radio.set_rf_jammed(False, sim_now)
+                        print(f"[RF-JAM] 2.4 GHz band restored at t="
+                              f"{sim_now - start_wall:.1f}s", flush=True)
                     if pvo is not None:
                         pvo.update_motion(sim_now, PHYSICS_DT)
                     if training is not None:
@@ -1075,6 +1111,7 @@ def run_simulation(args: argparse.Namespace) -> int:
                              sum(1 for e in pvo.enemies if e.alive)),
                             "" if pvo is None else pvo.intercepts,
                             "" if pvo is None else pvo.impacts,
+                            int(d.ir_fallback_active),
                         ])
                     try:
                         csv_file.flush()
@@ -1147,6 +1184,11 @@ def build_overlay(args, maze: Maze, drones: Dict[int, VirtualDrone], selected_id
                   camera_mode: str = "top") -> str:
     sel = drones[selected_id]
     link = "LINK-LOST(B)" if bridge.blackhole_control else "ONLINE"
+    if radio.rf_jammed(now):
+        link += " RF-JAM"
+    ir_act = radio.active_ir_drones()
+    if ir_act:
+        link += f" IR({len(ir_act)})"
     state = STATE_NAMES.get(sel.state, str(sel.state))
     lines = [
         f"SWARM SITL | {maze.name} | drones={len(drones)} | {link} | "
@@ -1159,6 +1201,8 @@ def build_overlay(args, maze: Maze, drones: Dict[int, VirtualDrone], selected_id
         f"tof {_short_tof(sel)}",
         f"ESPNOW tx={radio.stats['tx_beacons']} relay={radio.stats['relay_originated']} "
         f"hops={radio.stats['relay_max_hops']}",
+        f"IR active={len(ir_act)} tx={radio.stats['tx_ir_beacons']} "
+        f"rx={radio.stats['rx_ir_beacons']}",
     ]
     if metrics.get("training_text"):
         lines.append(str(metrics["training_text"]))
@@ -1174,6 +1218,8 @@ def print_console_stats(args, maze: Maze, drones: Dict[int, VirtualDrone],
                         speed_ema: Dict[int, float], metrics: dict,
                         now: float, start_wall: float, final: bool = False) -> None:
     mode = "BLACKHOLE" if bridge.blackhole_control else "ONLINE"
+    if radio.rf_jammed(now):
+        mode += "+RF-JAM"
     rel = now - start_wall
     print(f"\n[t={rel:6.1f}s] maze={maze.name} mode={mode} "
           f"target={_detect_text(metrics)}")
@@ -1193,7 +1239,11 @@ def print_console_stats(args, maze: Maze, drones: Dict[int, VirtualDrone],
           f"cam_cfg={bs['cam_config_rx']} mission={bs['mission_target_rx']} | "
           f"espnow tx={rs['tx_beacons']} rx={rs['rx_beacons']} "
           f"relay orig={rs['relay_originated']} fwd={rs['relay_forwarded']} "
-          f"max_hops={rs['relay_max_hops']}")
+          f"max_hops={rs['relay_max_hops']} | "
+          f"IR active={len(radio.active_ir_drones())} "
+          f"tx_b={rs['tx_ir_beacons']} rx_b={rs['rx_ir_beacons']} "
+          f"tx_m={rs['tx_ir_missions']} rx_m={rs['rx_ir_missions']} "
+          f"act={rs['ir_activations']}")
     if metrics.get("training_text"):
         print(f"  {metrics['training_text']}")
     if metrics.get("swarm_text"):
