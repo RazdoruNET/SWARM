@@ -38,10 +38,12 @@ log = logging.getLogger("hud")
 
 
 class HudDashboard:
-    def __init__(self, cfg: _config_module.Config, coordinator, vision) -> None:
+    def __init__(self, cfg: _config_module.Config, coordinator, vision,
+                 wifi_sensing=None) -> None:
         self.cfg = cfg
         self.coordinator = coordinator
         self.vision = vision
+        self.wifi_sensing = wifi_sensing
         self.enabled = bool(cfg.hud_enabled and cv2 is not None and np is not None)
         self.headless = not self.enabled
         self.window_name = "SWARM HUD"
@@ -289,6 +291,26 @@ class HudDashboard:
         self._draw_radar(tile, tof, tw - 60, th - 72)
         return tile
 
+    def _draw_rf_status(self, tile, now: float) -> None:
+        sensing = self.wifi_sensing
+        if sensing is None:
+            return
+        try:
+            st = sensing.summary(now)
+        except Exception:
+            return
+        if st.get("motion"):
+            label = f"RF MOTION l{st.get('active_links', 0)} s={st.get('max_score', 0.0):.2f}"
+            color = (0, 0, 255)
+        elif st.get("presence"):
+            label = "RF PRESENCE"
+            color = (0, 165, 255)
+        else:
+            label = f"RF IDLE l{st.get('links', 0)}"
+            color = (150, 150, 150)
+        cv2.putText(tile, label, (tile.shape[1] - 180, 18),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.40, color, 1, cv2.LINE_AA)
+
     def _render_map_tile(self, now: float):
         """Top-down map built by the drones (free cells, walls, drone poses)."""
         tw, th = self.cfg.hud_tile_width, self.cfg.hud_tile_height
@@ -296,6 +318,7 @@ class HudDashboard:
         tile[:] = (16, 18, 22)
         cv2.putText(tile, "SWARM MAP (ToF + dead reckoning)", (8, 18),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.46, (230, 230, 230), 1, cv2.LINE_AA)
+        self._draw_rf_status(tile, now)
         omap = getattr(self.coordinator, "map", None)
         if omap is None:
             cv2.putText(tile, "MAP DISABLED (SWARM_MAP=0)",

@@ -27,10 +27,20 @@ extern "C" {
 #define SWARM_MAGIC_IR_FRAME          0x53574946UL  /* "SWIF"  */
 #define SWARM_MAGIC_SIM_OPPONENTS     0x53574F50UL  /* "SWOP" SITL scenario feed */
 #define SWARM_SIM_OPPONENTS_MAX       32u
+#define SWARM_MAGIC_CSI               0x53574349UL  /* "SWCI" CSI sensing frame */
+#define SWARM_MAGIC_CSI_PROBE         0x53575052UL  /* "SWPR" ESP-NOW CSI probe */
 
 #define SWARM_UDP_PORT_VIDEO          5600u
 #define SWARM_UDP_PORT_TELEM          5601u
 #define SWARM_UDP_PORT_CTRL           5602u
+#define SWARM_UDP_PORT_CSI            5603u
+
+/* Wi-Fi CSI sensing (2.4 GHz, HT20). Each subcarrier is an (imag, real)
+ * int8 pair as reported by esp_wifi CSI; 64 subcarriers = 128 bytes max. */
+#define SWARM_CSI_MAX_SUBCARRIERS     64u
+#define SWARM_CSI_MAX_BYTES           (SWARM_CSI_MAX_SUBCARRIERS * 2u)
+#define SWARM_CSI_FLAG_FIRST_WORD_INVALID 0x01u
+#define SWARM_CSI_FLAG_HT             0x02u
 
 /* HMAC-SHA256 authentication tag (truncated) appended to authenticated
  * server->drone and ESP-NOW frames. */
@@ -352,6 +362,31 @@ typedef struct SWARM_PACKED {                    /* 32 bytes, ESP-NOW autonomous
     uint16_t crc16;          /* over bytes [0..29] */
 } SwarmMissionPacket;
 
+typedef struct SWARM_PACKED {                    /* 154 bytes, CSI uplink */
+    uint32_t magic;          /* SWARM_MAGIC_CSI */
+    uint8_t  version;
+    uint8_t  drone_id;       /* receiving node that exported the frame */
+    uint8_t  n_subcarriers;  /* <= SWARM_CSI_MAX_SUBCARRIERS */
+    uint8_t  flags;          /* SWARM_CSI_FLAG_* */
+    uint8_t  tx_mac[6];      /* probe/beacon transmitter */
+    uint16_t seq;
+    uint32_t timestamp_us;   /* receiver clock at frame RX */
+    int8_t   rssi_dbm;
+    int8_t   noise_floor_dbm;
+    uint8_t  channel;
+    uint8_t  reserved;
+    int8_t   csi[SWARM_CSI_MAX_BYTES]; /* [2k] = imag, [2k+1] = real */
+    uint16_t crc16;          /* over bytes [0..151] */
+} WifiCsiPacket;
+
+typedef struct SWARM_PACKED {                    /* 10 bytes, ESP-NOW probe */
+    uint32_t magic;          /* SWARM_MAGIC_CSI_PROBE */
+    uint8_t  version;
+    uint8_t  drone_id;
+    uint16_t seq;
+    uint16_t crc16;          /* over bytes [0..7] */
+} WifiCsiProbePacket;
+
 /* -------------------------------------------------------------------------- */
 /*  Compile-time contract checks                                              */
 /* -------------------------------------------------------------------------- */
@@ -373,6 +408,9 @@ SWARM_STATIC_ASSERT(offsetof(TelemetryPacket, crc16) == 84, "TelemetryPacket CRC
 SWARM_STATIC_ASSERT(offsetof(VideoChunkHeader, crc16) == 20, "VideoChunkHeader CRC offset");
 SWARM_STATIC_ASSERT(offsetof(SwarmBeaconPacket, crc16) == 30, "SwarmBeaconPacket CRC offset");
 SWARM_STATIC_ASSERT(offsetof(SwarmIrFrame, crc16) == 58, "SwarmIrFrame CRC offset");
+SWARM_STATIC_ASSERT(sizeof(WifiCsiPacket) == 154, "WifiCsiPacket must be 154 bytes");
+SWARM_STATIC_ASSERT(offsetof(WifiCsiPacket, crc16) == 152, "WifiCsiPacket CRC offset");
+SWARM_STATIC_ASSERT(sizeof(WifiCsiProbePacket) == 10, "WifiCsiProbePacket must be 10 bytes");
 
 /* -------------------------------------------------------------------------- */
 /*  CRC16-CCITT (poly 0x1021, init 0xFFFF, no final xor)                      */
@@ -516,6 +554,17 @@ static inline int swarm_validate_relay(const SwarmRelayPacket *p) {
         return 0;
     }
     return p->crc16 == swarm_relay_crc16(p);
+}
+
+static inline int swarm_validate_csi(const WifiCsiPacket *p) {
+    return p->magic == SWARM_MAGIC_CSI && p->version == SWARM_VERSION &&
+           p->n_subcarriers <= SWARM_CSI_MAX_SUBCARRIERS &&
+           p->crc16 == swarm_crc16_prefix(p, offsetof(WifiCsiPacket, crc16));
+}
+
+static inline int swarm_validate_csi_probe(const WifiCsiProbePacket *p) {
+    return p->magic == SWARM_MAGIC_CSI_PROBE && p->version == SWARM_VERSION &&
+           p->crc16 == swarm_crc16_prefix(p, offsetof(WifiCsiProbePacket, crc16));
 }
 
 #ifdef __cplusplus

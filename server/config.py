@@ -21,6 +21,7 @@ from protocol import (
     MissionTargetPacket,
     SWARM_DRONE_ID_BROADCAST,
     SWARM_UDP_PORT_CTRL,
+    SWARM_UDP_PORT_CSI,
     SWARM_UDP_PORT_TELEM,
     SWARM_UDP_PORT_VIDEO,
     SWARM_TOF_NONE,
@@ -81,6 +82,7 @@ class Config:
     video_port: int = _env_int("SWARM_VIDEO_PORT", SWARM_UDP_PORT_VIDEO)       # 5600
     telemetry_port: int = _env_int("SWARM_TELEM_PORT", SWARM_UDP_PORT_TELEM)  # 5601
     control_port: int = _env_int("SWARM_CTRL_PORT", SWARM_UDP_PORT_CTRL)      # 5602
+    csi_port: int = _env_int("SWARM_CSI_PORT", SWARM_UDP_PORT_CSI)            # 5603
     socket_rcvbuf: int = _env_int("SWARM_RCVBUF", 4 * 1024 * 1024)
     # Optional comma-separated allowlist of drone source IPs. When set, UDP
     # telemetry/video from any other address is dropped.
@@ -212,6 +214,17 @@ class Config:
     # Optional setup mode: drones are told to run the mapping sweep
     # (TARGET_CFG_FLAG_MAPPING in MissionTargetPacket). Separate from response.
     mapping_mode: bool = os.environ.get("SWARM_MAPPING", "0") == "1"
+
+    # ------------------------------------------------------- Wi-Fi CSI sensing
+    # Distributed 2.4 GHz CSI capture from the CAM nodes: detects motion and
+    # presence behind doors/walls on the links between nodes.
+    csi_enabled: bool = os.environ.get("SWARM_CSI", "1") != "0"
+    csi_window_s: float = _env_float("SWARM_CSI_WINDOW_S", 1.5)
+    csi_motion_threshold: float = _env_float("SWARM_CSI_MOTION_THRESHOLD", 0.03)
+    csi_presence_timeout_s: float = _env_float("SWARM_CSI_PRESENCE_TIMEOUT_S", 3.0)
+    csi_link_timeout_s: float = _env_float("SWARM_CSI_LINK_TIMEOUT_S", 2.0)
+    csi_min_frames: int = _env_int("SWARM_CSI_MIN_FRAMES", 8)
+    csi_score_interval_s: float = _env_float("SWARM_CSI_SCORE_INTERVAL_S", 0.05)
 
     # ------------------------------------------------------------------- HUD
     hud_enabled: bool = os.environ.get("SWARM_HUD", "1") != "0"

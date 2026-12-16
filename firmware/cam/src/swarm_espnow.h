@@ -81,6 +81,11 @@ public:
 
     int neighborCount() const;
     bool getNeighbor(int index, SwarmNeighbor &out) const;
+
+    /* Source MACs of authenticated swarm traffic (beacons, missions, probes).
+     * Used to keep Wi-Fi CSI capture limited to our own nodes. */
+    bool isSwarmMac(const uint8_t mac[6]) const;
+    uint8_t droneIdForMac(const uint8_t mac[6]) const;
     bool nearestNeighbor(SwarmNeighbor &out) const;
     int8_t bestRssi() const;
     bool anyNeighborTargetFound() const;
@@ -110,6 +115,16 @@ private:
     static constexpr int kMaxNeighbors = 8;
     static constexpr int kRssiCacheSize = 16;
     static constexpr int kRelayHistorySize = 32;
+    static constexpr int kKnownMacs = 12;
+
+    struct KnownMac {
+        bool used = false;
+        uint8_t mac[6] = {0};
+        uint8_t drone_id = 0;
+        uint32_t last_seen_ms = 0;
+    };
+
+    void noteKnownMac(const uint8_t *mac, uint8_t drone_id);
 
     struct RssiEntry {
         bool used = false;
@@ -164,6 +179,8 @@ private:
     SwarmNeighbor neighbors_[kMaxNeighbors]{};
     RssiEntry rssi_cache_[kRssiCacheSize]{};
     int rssi_cache_cursor_ = 0;
+    KnownMac known_macs_[kKnownMacs]{};
+    int known_mac_cursor_ = 0;
     RelayHistoryEntry relay_history_[kRelayHistorySize]{};
     int relay_history_cursor_ = 0;
     SwarmMissionPacket last_mission_{};

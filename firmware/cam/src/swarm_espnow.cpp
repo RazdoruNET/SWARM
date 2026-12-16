@@ -22,8 +22,10 @@ bool SwarmEspNow::begin(uint8_t channel, uint8_t drone_id) {
     memset(neighbors_, 0, sizeof(neighbors_));
     memset(rssi_cache_, 0, sizeof(rssi_cache_));
     memset(relay_history_, 0, sizeof(relay_history_));
+    memset(known_macs_, 0, sizeof(known_macs_));
     rssi_cache_cursor_ = 0;
     relay_history_cursor_ = 0;
+    known_mac_cursor_ = 0;
     has_last_mission_ = false;
 
     esp_err_t err = esp_now_init();
@@ -349,9 +351,77 @@ int8_t SwarmEspNow::lookupRssi(const uint8_t *mac) const {
     return rssi;
 }
 
+void SwarmEspNow::noteKnownMac(const uint8_t *mac, uint8_t drone_id) {
+    if (mac == nullptr) {
+        return;
+    }
+    const uint32_t now = millis();
+    portENTER_CRITICAL(&mux_);
+    int slot = -1;
+    for (int i = 0; i < kKnownMacs; ++i) {
+        if (known_macs_[i].used && memcmp(known_macs_[i].mac, mac, 6) == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        for (int i = 0; i < kKnownMacs; ++i) {
+            if (!known_macs_[i].used) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot < 0) {
+        slot = known_mac_cursor_;
+        known_mac_cursor_ = (known_mac_cursor_ + 1) % kKnownMacs;
+    }
+    KnownMac &k = known_macs_[slot];
+    k.used = true;
+    memcpy(k.mac, mac, 6);
+    if (drone_id != 0) {
+        k.drone_id = drone_id;
+    }
+    k.last_seen_ms = now;
+    portEXIT_CRITICAL(&mux_);
+}
+
+bool SwarmEspNow::isSwarmMac(const uint8_t mac[6]) const {
+    if (mac == nullptr) {
+        return false;
+    }
+    bool found = false;
+    portENTER_CRITICAL(&mux_);
+    for (int i = 0; i < kKnownMacs; ++i) {
+        if (known_macs_[i].used && memcmp(known_macs_[i].mac, mac, 6) == 0) {
+            found = true;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&mux_);
+    return found;
+}
+
+uint8_t SwarmEspNow::droneIdForMac(const uint8_t mac[6]) const {
+    if (mac == nullptr) {
+        return SWARM_DRONE_ID_BROADCAST;
+    }
+    uint8_t id = SWARM_DRONE_ID_BROADCAST;
+    portENTER_CRITICAL(&mux_);
+    for (int i = 0; i < kKnownMacs; ++i) {
+        if (known_macs_[i].used && memcmp(known_macs_[i].mac, mac, 6) == 0) {
+            id = known_macs_[i].drone_id;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&mux_);
+    return id;
+}
+
 void SwarmEspNow::handleBeacon(const uint8_t *mac, const SwarmBeaconPacket *pkt) {
     const int8_t rssi = lookupRssi(mac);
     const uint32_t now = millis();
+    noteKnownMac(mac, pkt->drone_id);
 
     portENTER_CRITICAL(&mux_);
     int slot = -1;
@@ -400,6 +470,7 @@ void SwarmEspNow::handleBeacon(const uint8_t *mac, const SwarmBeaconPacket *pkt)
 
 void SwarmEspNow::handleMission(const uint8_t *mac, const SwarmMissionPacket *pkt) {
     const uint32_t now = millis();
+    noteKnownMac(mac, pkt->drone_id);
     portENTER_CRITICAL(&mux_);
     last_mission_ = *pkt;
     has_last_mission_ = true;
@@ -487,6 +558,13 @@ void SwarmEspNow::handleRecv(const uint8_t *mac, const uint8_t *data, int data_l
         }
         if (swarm_validate_relay(&pkt)) {
             handleRelay(&pkt);
+        }
+    } else if (magic == SWARM_MAGIC_CSI_PROBE &&
+               data_len == (int)sizeof(WifiCsiProbePacket)) {
+        WifiCsiProbePacket probe;
+        memcpy(&probe, data, sizeof(probe));
+        if (swarm_validate_csi_probe(&probe)) {
+            noteKnownMac(mac, probe.drone_id);
         }
     }
 }

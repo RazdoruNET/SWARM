@@ -66,6 +66,18 @@
 #define CAM_IR_UART_NUM             2
 #define CAM_IR_RX_TIMEOUT_MS        100u
 
+/* Wi-Fi CSI through-wall sensing. The CAM listens for CSI on every data frame
+ * (promiscuous mode is already enabled for ESP-NOW RSSI) and broadcasts a
+ * tiny probe at CAM_CSI_PROBE_HZ so peer links stay excited fast enough for
+ * walking Doppler. Results go to the server on SWARM_UDP_PORT_CSI. */
+#ifndef CAM_CSI_ENABLE
+#define CAM_CSI_ENABLE              1
+#endif
+#ifndef CAM_CSI_PROBE_HZ
+#define CAM_CSI_PROBE_HZ            100
+#endif
+#define CAM_CSI_PROBE_PERIOD_MS     (1000u / (uint32_t)CAM_CSI_PROBE_HZ)
+
 /* Core assignment */
 #define CAM_CORE_NET                0
 #define CAM_CORE_CAMERA             1

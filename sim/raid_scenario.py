@@ -37,7 +37,6 @@ MOTHERSHIP_SHOTS = 3
 MOTHERSHIP_SHOT_INTERVAL_S = 0.42
 OWNER_PATROL_SPEED = 0.6
 OWNER_FLEE_SPEED = 1.45
-OWNER_HIDE_DELAY_S = 1.2
 
 MOTHERSHIP_RGBA = (0.78, 0.12, 0.62, 1.0)
 MOTHERSHIP_EYE_RGBA = (1.0, 0.78, 0.15, 1.0)
@@ -164,7 +163,6 @@ class Owner:
     patrol: List[Tuple[float, float]] = field(default_factory=list)
     patrol_idx: int = 0
     flee_xy: Tuple[float, float] = (0.0, 0.0)
-    move_dir: Tuple[float, float] = (0.0, 0.0)
 
     def set_pose(self, client: int) -> None:
         p.resetBasePositionAndOrientation(
@@ -198,11 +196,11 @@ class RaidScenario(TrainingScenario):
         self.mothership_alive = False
         self.mothership_pos: Tuple[float, float] = (0.0, 0.0)
         self.mothership_parts: List[int] = []
+        self.wreck_parts: List[int] = []
         self.saboteur_fire_at = float(saboteur_fire_at)
         self._ms_next_shot = 1e9
         self._shock_ready: Dict[int, float] = {}
         self.stunned_until: Dict[int, float] = {}
-        self.hold_spots: Dict[int, Tuple[float, float]] = {}
         self.saboteur_retreat = bool(saboteur_retreat)
         self.saboteur_rendezvous: Optional[Tuple[int, int]] = None
         self.fx = RaidFx(client)
@@ -258,6 +256,13 @@ class RaidScenario(TrainingScenario):
         if mothership_cell is not None:
             mx, my = maze.cell_center(*mothership_cell)
             self.build_mothership((mx, my))
+            # The infiltrator already covers the control node when the raid
+            # starts: face the mothership.
+            self.saboteur.yaw_rad = math.atan2(
+                my - self.saboteur.y, mx - self.saboteur.x)
+            self._place_mannequin(
+                self.saboteur,
+                self.saboteur_post_cell or (self.saboteur.row, self.saboteur.col))
 
     # --------------------------------------------------------------- helpers
     def record_event(self, text: str, now: float) -> None:
@@ -352,7 +357,7 @@ class RaidScenario(TrainingScenario):
         # smouldering wreck
         for dx, dy, r in ((0.0, 0.0, 0.42), (0.42, -0.25, 0.24),
                           (-0.40, 0.28, 0.22)):
-            self.mothership_parts.append(
+            self.wreck_parts.append(
                 _add_sphere(self.client, r, (x + dx, y + dy, 0.30 + r * 0.4),
                             WRECK_RGBA))
         message = "MOTHERSHIP NODE DESTROYED by intruder gunfire -> dead hand"
@@ -472,22 +477,6 @@ class RaidScenario(TrainingScenario):
                 pass
 
     # ------------------------------------------------------------- scenario
-    def set_hold_spots(self, spots: Dict[int, Tuple[float, float]]) -> None:
-        self.hold_spots = {int(k): (float(v[0]), float(v[1]))
-                           for k, v in spots.items()}
-
-    def guide_drone(self, drone, sim_now: float) -> None:
-        if sim_now < self.entry_delay_s:
-            spot = self.hold_spots.get(drone.drone_id)
-            if spot is not None:
-                drone.training_target = (spot[0], spot[1], 0.55)
-                drone.training_chase = False
-                drone.training_sprint = False
-                drone.training_assess = False
-                drone.payload_run = False
-                return
-        super().guide_drone(drone, sim_now)
-
     def update_raid(self, sim_now: float, dt: float, drones=None) -> None:
         """Per-tick narrative layer: owner, electroshock, mothership, effects."""
         self._update_owner(sim_now, dt)
@@ -592,6 +581,8 @@ class RaidScenario(TrainingScenario):
         self.max_hit_speed = max(self.max_hit_speed, hit_speed)
         if source == "PYRO":
             self.pyro_hits += 1
+        if source == "RAM" and getattr(drone, "swarm_role", "") == "shock":
+            source = "SHOCK"
         self.neutralized[mq.mannequin_id] = sim_now
         mq.down = True
         mq.down_until = 1e18
@@ -618,12 +609,12 @@ class RaidScenario(TrainingScenario):
         return self.pending_enemies() == 0
 
     def raid_status_text(self, sim_now: float) -> str:
-        mship = "ONLINE" if self.mothership_alive else "DESTROYED"
         if sim_now < self.entry_delay_s:
             phase = "QUIET"
         elif self.mothership_alive:
-            phase = "BREACH / MOTHERSHIP GUIDANCE"
+            phase = "BREACH"
         else:
-            phase = "DEAD HAND / SWARM AUTONOMY"
-        return (f"{phase}  mothership={mship}  threats={self.threats_left()} "
-                f"neutralised={len(self.neutralized)}")
+            phase = "DEAD-HAND"
+        mship = "ON" if self.mothership_alive else "OFF"
+        return (f"{phase} | mothership={mship} | threats={self.threats_left()}"
+                f" | down={len(self.neutralized)}")

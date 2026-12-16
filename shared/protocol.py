@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 import struct
 from dataclasses import dataclass
 from typing import Iterable, List, Optional, Tuple
@@ -28,10 +29,18 @@ SWARM_MAGIC_IR_FRAME = 0x53574946
 # command-centre map. Not used on real hardware.
 SWARM_MAGIC_SIM_OPPONENTS = 0x53574F50
 SWARM_SIM_OPPONENTS_MAX = 32
+SWARM_MAGIC_CSI = 0x53574349
+SWARM_MAGIC_CSI_PROBE = 0x53575052
 
 SWARM_UDP_PORT_VIDEO = 5600
 SWARM_UDP_PORT_TELEM = 5601
 SWARM_UDP_PORT_CTRL = 5602
+SWARM_UDP_PORT_CSI = 5603
+
+SWARM_CSI_MAX_SUBCARRIERS = 64
+SWARM_CSI_MAX_BYTES = SWARM_CSI_MAX_SUBCARRIERS * 2
+SWARM_CSI_FLAG_FIRST_WORD_INVALID = 0x01
+SWARM_CSI_FLAG_HT = 0x02
 
 # HMAC-SHA256 authentication tag (truncated) appended to authenticated
 # server->drone and ESP-NOW frames.
@@ -170,6 +179,8 @@ SWARM_MISSION_STRUCT = struct.Struct("<IBBBBHI3h2hHHBbH")
 IR_FRAME_STRUCT = struct.Struct("<IBBBBH48sH")
 RELAY_HEADER_STRUCT = struct.Struct("<IBBBBHBBHI")
 RELAY_STRUCT = struct.Struct("<IBBBBHBBHI86sH")
+WIFI_CSI_STRUCT = struct.Struct("<IBBBB6sHIbbBB128sH")
+WIFI_CSI_PROBE_STRUCT = struct.Struct("<IBBHH")
 
 assert CONTROL_STRUCT.size == 24
 assert TELEMETRY_STRUCT.size == 86
@@ -181,6 +192,8 @@ assert MISSION_TARGET_STRUCT.size == 32
 assert SWARM_MISSION_STRUCT.size == 32
 assert IR_FRAME_STRUCT.size == 60
 assert RELAY_STRUCT.size == 106
+assert WIFI_CSI_STRUCT.size == 154
+assert WIFI_CSI_PROBE_STRUCT.size == 10
 
 
 def _make_crc_table() -> List[int]:
@@ -639,6 +652,102 @@ class SwarmMissionPacket:
         body = SWARM_MISSION_STRUCT.pack(*self._values())
         return (
             self.magic == SWARM_MAGIC_SWARM_MISSION
+            and self.version == SWARM_VERSION
+            and self.crc16 == crc16_ccitt(body[:-2])
+        )
+
+
+# ---------------------------------------------------------------------------
+# WifiCsiPacket (154 bytes, CSI sensing uplink) / WifiCsiProbePacket (10 B)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class WifiCsiPacket:
+    magic: int = SWARM_MAGIC_CSI
+    version: int = SWARM_VERSION
+    drone_id: int = 0
+    n_subcarriers: int = 0
+    flags: int = 0
+    tx_mac: bytes = b"\x00" * 6
+    seq: int = 0
+    timestamp_us: int = 0
+    rssi_dbm: int = 0
+    noise_floor_dbm: int = 0
+    channel: int = 0
+    reserved: int = 0
+    csi: bytes = b"\x00" * SWARM_CSI_MAX_BYTES
+    crc16: int = 0
+
+    def _values(self) -> tuple:
+        mac = (self.tx_mac or b"")[:6].ljust(6, b"\x00")
+        csi = (self.csi or b"")[:SWARM_CSI_MAX_BYTES].ljust(
+            SWARM_CSI_MAX_BYTES, b"\x00")
+        return (
+            self.magic, self.version, self.drone_id, self.n_subcarriers,
+            self.flags, mac, self.seq, self.timestamp_us, self.rssi_dbm,
+            self.noise_floor_dbm, self.channel, self.reserved, csi, self.crc16,
+        )
+
+    def pack(self) -> bytes:
+        body = WIFI_CSI_STRUCT.pack(*self._values())
+        crc = crc16_ccitt(body[:-2])
+        return body[:-2] + struct.pack("<H", crc)
+
+    @classmethod
+    def unpack(cls, data: bytes) -> "WifiCsiPacket":
+        if len(data) != WIFI_CSI_STRUCT.size:
+            raise ValueError("WifiCsiPacket size != 154")
+        return cls(*WIFI_CSI_STRUCT.unpack(data))
+
+    def valid(self) -> bool:
+        if self.n_subcarriers > SWARM_CSI_MAX_SUBCARRIERS:
+            return False
+        body = WIFI_CSI_STRUCT.pack(*self._values())
+        return (
+            self.magic == SWARM_MAGIC_CSI
+            and self.version == SWARM_VERSION
+            and self.crc16 == crc16_ccitt(body[:-2])
+        )
+
+    def amplitudes(self) -> List[float]:
+        """Per-subcarrier amplitude sqrt(real^2 + imag^2). ESP32 reports the
+        imaginary component first in each (imag, real) int8 pair."""
+        n = min(int(self.n_subcarriers), SWARM_CSI_MAX_SUBCARRIERS)
+        raw = (self.csi or b"")[:2 * n].ljust(2 * n, b"\x00")
+        out: List[float] = []
+        for i in range(n):
+            imag = struct.unpack_from("<b", raw, 2 * i)[0]
+            real = struct.unpack_from("<b", raw, 2 * i + 1)[0]
+            out.append(math.hypot(real, imag))
+        return out
+
+
+@dataclass
+class WifiCsiProbePacket:
+    magic: int = SWARM_MAGIC_CSI_PROBE
+    version: int = SWARM_VERSION
+    drone_id: int = 0
+    seq: int = 0
+    crc16: int = 0
+
+    def _values(self) -> tuple:
+        return (self.magic, self.version, self.drone_id, self.seq, self.crc16)
+
+    def pack(self) -> bytes:
+        body = WIFI_CSI_PROBE_STRUCT.pack(*self._values())
+        crc = crc16_ccitt(body[:-2])
+        return body[:-2] + struct.pack("<H", crc)
+
+    @classmethod
+    def unpack(cls, data: bytes) -> "WifiCsiProbePacket":
+        if len(data) != WIFI_CSI_PROBE_STRUCT.size:
+            raise ValueError("WifiCsiProbePacket size != 10")
+        return cls(*WIFI_CSI_PROBE_STRUCT.unpack(data))
+
+    def valid(self) -> bool:
+        body = WIFI_CSI_PROBE_STRUCT.pack(*self._values())
+        return (
+            self.magic == SWARM_MAGIC_CSI_PROBE
             and self.version == SWARM_VERSION
             and self.crc16 == crc16_ccitt(body[:-2])
         )

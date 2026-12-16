@@ -20,6 +20,7 @@
 #include "edge_cv.h"
 #include "swarm_espnow.h"
 #include "swarm_ir.h"
+#include "wifi_csi.h"
 
 /* -------------------------------------------------------------------------- */
 /*  Shared state                                                              */
@@ -91,6 +92,9 @@ static CamStreamer cam;
 static EdgeCv edge_cv;
 static SwarmEspNow swarm;
 static SwarmIr ir;
+#if CAM_CSI_ENABLE
+static WifiCsi wifi_csi;
+#endif
 
 /* -------------------------------------------------------------------------- */
 /*  Helpers                                                                   */
@@ -1035,6 +1039,19 @@ static void netTaskLoop(void *arg) {
             }
         }
 
+        /* ---- Wi-Fi CSI sensing: excite peer links + ship captured CSI ---- */
+#if CAM_CSI_ENABLE
+        wifi_csi.poll(now);
+        {
+            WifiCsiPacket csi_pkt;
+            for (int i = 0; i < 16 && wifi_csi.pop(csi_pkt); ++i) {
+                if (!udpSendPort(SWARM_UDP_PORT_CSI, &csi_pkt, sizeof(csi_pkt))) {
+                    break;
+                }
+            }
+        }
+#endif
+
         /* ---- LED status ---- */
         updateLed(now, server_ok, WiFi.status() == WL_CONNECTED,
                   autonomous, emergency);
@@ -1145,6 +1162,14 @@ void setup() {
         Serial.println("[CAM] ESP-NOW init failed");
     }
     swarm.setRelayCallback(onRelayPacket, nullptr);
+
+#if CAM_CSI_ENABLE
+    if (!wifi_csi.begin((uint8_t)g_drone_id, (uint8_t)CAM_WIFI_CHANNEL, &swarm)) {
+        Serial.println("[CSI] init failed");
+    } else {
+        Serial.printf("[CSI] enabled probe=%u Hz\n", (unsigned)CAM_CSI_PROBE_HZ);
+    }
+#endif
 
 #if CAM_IR_ENABLE
     if (!ir.begin((uint8_t)g_drone_id)) {

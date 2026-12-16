@@ -29,12 +29,14 @@ try:
     from .net_udp import NetworkEngine
     from .swarm_coordinator import SwarmCoordinator
     from .vision_engine import VisionEngine
+    from .wifi_sensing import WifiSensingEngine
 except ImportError:
     from frame_assembler import AssembledFrame, FrameAssembler
     from hud_dashboard import HudDashboard
     from net_udp import NetworkEngine
     from swarm_coordinator import SwarmCoordinator
     from vision_engine import VisionEngine
+    from wifi_sensing import WifiSensingEngine
 
 log = logging.getLogger("server")
 
@@ -120,7 +122,9 @@ class SwarmServerApp:
         )
         self.vision = VisionEngine(cfg)
         self.coordinator = SwarmCoordinator(cfg)
-        self.hud = HudDashboard(cfg, self.coordinator, self.vision)
+        self.wifi_sensing = WifiSensingEngine(cfg)
+        self.hud = HudDashboard(cfg, self.coordinator, self.vision,
+                                wifi_sensing=self.wifi_sensing)
         self.network = NetworkEngine(
             cfg,
             on_video=self._on_video,
@@ -128,6 +132,7 @@ class SwarmServerApp:
             on_cam_status=self._on_cam_status,
             on_relay=self._on_relay,
             on_swarm_packet=self._on_swarm_packet,
+            on_csi=self._on_csi,
         )
         self.coordinator.send_datagram = lambda ip, data: self.network.send_to(
             ip, data, cfg.control_port)
@@ -153,6 +158,14 @@ class SwarmServerApp:
 
     def _on_cam_status(self, pkt, addr: Tuple[str, int], relayed: bool) -> None:
         self.coordinator.on_cam_status(pkt, addr[0], time.monotonic())
+
+    def _on_csi(self, pkt, addr: Tuple[str, int]) -> None:
+        now = time.monotonic()
+        self.wifi_sensing.ingest(pkt, addr, now)
+        for event in self.wifi_sensing.pop_transitions():
+            st = self.wifi_sensing.summary(now)
+            log.info("[CSI] %s links=%d active=%d max_score=%.3f",
+                     event, st["links"], st["active_links"], st["max_score"])
 
     def _on_relay(self, info: dict, addr: Tuple[str, int]) -> None:
         # Reassembled telemetry/cam-status relay payloads are already routed by
@@ -215,6 +228,7 @@ class SwarmServerApp:
             self.coordinator.expire_detections(now)
             self.coordinator.expire_links(now)
             self.coordinator.expire_opponents(now)
+            self.wifi_sensing.expire(now)
             if self.cfg.auto_arm and not self._auto_armed:
                 active = self.coordinator.active_drones(now)
                 if active:
@@ -231,9 +245,11 @@ class SwarmServerApp:
                 self.coordinator.maybe_save_map()
                 st = self.assembler.stats()
                 mp = self.coordinator.map_summary()
+                csi = self.wifi_sensing.summary(now)
                 log.info(
                     "drones=%d active=%s frames=%d drop_to=%d drop_ovl=%d chunks_bad=%d "
-                    "pending=%d fps=%.1f map_cells=%d map_m2=%.1f lost=%d recon=%d",
+                    "pending=%d fps=%.1f map_cells=%d map_m2=%.1f lost=%d recon=%d "
+                    "csi_links=%d csi_motion=%d csi_presence=%d csi_score=%.3f",
                     len(self.coordinator.drones),
                     self.coordinator.active_tracker_id,
                     st["frames_completed"],
@@ -247,6 +263,10 @@ class SwarmServerApp:
                     mp.get("known_area_m2", 0.0),
                     len(self.coordinator.lost_drones),
                     len(self.coordinator.recon_requests),
+                    csi["links"],
+                    int(csi["motion"]),
+                    int(csi["presence"]),
+                    csi["max_score"],
                 )
             await self._sleep_or_stop(0.1)
 

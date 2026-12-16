@@ -155,6 +155,24 @@ def _staging_cells(maze, scenario, count: int):
     return picked
 
 
+def _parse_staging(text: str, maze, scenario) -> List[Tuple[int, int]]:
+    """Duty stations near the entrance; falls back to an automatic pick."""
+    cells: List[Tuple[int, int]] = []
+    for part in str(text).split(";"):
+        part = part.strip()
+        if not part or part.lower() == "auto":
+            continue
+        try:
+            row, col = (int(v) for v in part.split(","))
+        except ValueError:
+            continue
+        if (row, col) in scenario.reachable_cells:
+            cells.append((row, col))
+    if len(cells) != len(ROLES):
+        return _staging_cells(maze, scenario, len(ROLES))
+    return cells
+
+
 def _setup_world(client: int, seed: int, scale: float):
     p.setGravity(0.0, 0.0, -9.81, physicsClientId=client)
     p.setTimeStep(PHYSICS_DT, physicsClientId=client)
@@ -201,15 +219,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--scale", type=float, default=1.4)
     ap.add_argument("--entry-delay", type=float, default=3.0)
-    ap.add_argument("--mannequin-speed", type=float, default=1.0)
+    ap.add_argument("--mannequin-speed", type=float, default=0.8)
     ap.add_argument("--max-seconds", type=float, default=45.0)
     ap.add_argument("--hold-after", type=float, default=0.9,
                     help="extra seconds recorded after the last intruder is down")
     ap.add_argument("--no-render", action="store_true",
                     help="headless behaviour check (no video files)")
-    ap.add_argument("--policy", default="off",
-                    help="linear policy weights for the guided flight "
-                         "('off' keeps the PD training autopilot)")
+    ap.add_argument("--staging", default="0,3;3,0;4,3;2,2",
+                    help="duty stations (row,col; row,col; ...) for the "
+                         "ram/ram/pyro/shock drones, or 'auto'")
     args = ap.parse_args(argv)
 
     pw, ph = (int(v) for v in args.panel.lower().split("x"))
@@ -250,11 +268,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             mothership_cell=mothership_cell,
             saboteur_post_cell=saboteur_post, shooters=2)
 
-        staging = _staging_cells(maze, scenario, len(ROLES))
-        scenario.set_hold_spots({
-            i + 1: maze.cell_center(*cell)
-            for i, cell in enumerate(staging)
-        })
+        staging = _parse_staging(args.staging, maze, scenario)
         drones: Dict[int, VirtualDrone] = {}
         for i, (cell, role) in enumerate(zip(staging, ROLES)):
             did = i + 1
@@ -362,7 +376,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 else (90, 190, 255))
                 for idx, panel in enumerate(panels):
                     _label(panel, f"REAL SIM  T+{t:05.2f}s  1.0x", (10, 18),
-                           color=(245, 245, 245), scale=0.44)
+                           color=(245, 245, 245), scale=0.42)
                     _label(panel, status, (10, 36), color=status_color,
                            scale=0.44)
                     _label(panel, cam_labels[idx], (10, ph - 8),
@@ -414,18 +428,18 @@ def _render_panels(client, maze, scenario: RaidScenario,
                    drones: Dict[int, VirtualDrone], pw: int, ph: int):
     panels = []
     # 0: overview from above
-    panels.append(_render(client, (0.0, 0.0, 23.0), (0.0, 0.0, 0.0),
-                          56.0, pw, ph, up=(0.0, 1.0, 0.0)))
+    panels.append(_render(client, (0.0, 0.0, 19.5), (0.0, 0.0, 0.0),
+                          48.0, pw, ph, up=(0.0, 1.0, 0.0)))
     # 1: entry room oblique (breach team + drones on duty)
     entry = maze.cell_center(*scenario.entry_cells[0])
     panels.append(_render(client,
-                          (entry[0] + 5.2, entry[1] + 4.6, 3.6),
-                          (entry[0] + 1.6, entry[1] + 1.6, 0.7),
+                          (entry[0] + 4.2, entry[1] + 3.6, 2.9),
+                          (entry[0] + 1.2, entry[1] + 1.2, 0.8),
                           70.0, pw, ph))
     # 2: mothership room oblique
     mx, my = scenario.mothership_pos
-    panels.append(_render(client, (mx + 4.6, my - 3.4, 3.2),
-                          (mx + 0.4, my + 0.4, 0.9), 68.0, pw, ph))
+    panels.append(_render(client, (mx + 3.4, my - 2.8, 3.3),
+                          (mx + 0.3, my + 0.2, 0.8), 66.0, pw, ph))
     # 3..5: real onboard FPV of the rammer, pyro and shock drones
     for did in (1, 3, 4):
         frame = drones[did].render_fpv(pw, ph)

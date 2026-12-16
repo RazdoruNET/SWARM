@@ -187,6 +187,12 @@ Trigger / demo:
   losing the server for > 1 s during a sortie (`DEAD_HAND_MS`) also triggers
   the dead-hand latch automatically.
 
+The `raid_scenario.RaidScenario` + `tools/swarm_battle_real.py` demo replays
+the battle story on the real stack: the swarm is guided by the mothership
+node (central control node) until an intruder shoots the node down, then the
+swarm continues the fight on the dead hand above (recordings:
+`recordings/raid_real_*.mp4`).
+
 Combat training for the swarm-intellect parameters:
 `python train_combat.py --generations 3 --population 5 --episode-seconds 10`
 guides the swarm for `--switch-seconds`, then triggers dead hand and scores
@@ -524,6 +530,7 @@ Server HUD hotkeys (see `server/hud_dashboard.py`): `A` arm all,
 | `sim_net_bridge.py` | UDP router on 5602 + per-drone UDP clients, JPEG chunking, packet validation |
 | `virtual_drone.py` | Rigid-body 3.5" cinewhoop twin, 5x VL53L1X raycasts, OV2640 FPV, FC/CAM firmware emulation, HSV detector, autonomous navigator |
 | `swarm_radio.py` | ESP-NOW beacon/mission exchange, RSSI by distance, IR fallback, mutual data, multi-hop `SwarmRelayPacket` to server |
+| `raid_scenario.py` | Guarded-owner raid scenario on real bodies: owner patrol/flee, delayed breach, saboteur shot at the mothership node, electroshock role, permanent neutralisation (`tools/swarm_battle_real.py`) |
 | `resilient_tasking.py` | Attack-first DRT layer: `MissionLease` epochs, degradation levels `D0..D4`, FSM with lost-target search/evade overlay, ring sector takeover |
 | `maze_builder.py` | Procedural closed mazes, rooms with columns/crates, launch room, movable target |
 | `air_defense.py` | ПВО scenario: AA/SAM turret, guided interceptors, waves of enemy kamikaze drones |
