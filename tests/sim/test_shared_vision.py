@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import sys
+import tempfile
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,6 +20,7 @@ from protocol import (  # noqa: E402
     SWARM_ROLE_AUTONOMOUS_MAPPING,
     SWARM_ROLE_AUTONOMOUS_RECON,
 )
+from map_store import load_map, save_map  # noqa: E402
 from swarm_intellect import SwarmConfig, SwarmMind  # noqa: E402
 from swarm_vision import (  # noqa: E402
     SharedVisibility,
@@ -226,30 +228,66 @@ class SharedVisionTests(unittest.TestCase):
         self.assertEqual(vis.coverage(2.0), 0)
 
 
-class MappingPhaseTests(unittest.TestCase):
-    def test_mapping_sweep_runs_before_patrol_and_times_out(self):
+class MapSetupTests(unittest.TestCase):
+    def test_map_setup_is_separate_from_combat(self):
         maze = FakeMaze()
-        mind = _mind(maze, [], drone_ids=(1,), mapping_enabled=True,
-                     mapping_timeout_s=2.0, mapping_target_coverage=0.99)
+        mind = _mind(maze, [], drone_ids=(1,),
+                     map_setup_timeout_s=2.0,
+                     map_setup_target_coverage=0.99)
         drone = FakeDrone(1, *maze.cell_center(1, 1)[:2], yaw_cw_deg=0.0)
+        # Normal combat tick never enters MAP.
         mind.update(1.0, 0.1, {1: drone}, None)
-        self.assertFalse(mind.mapping_done)
-        self.assertEqual(mind.mode[1], "MAP")
-        self.assertEqual(drone.autonomous_role, SWARM_ROLE_AUTONOMOUS_MAPPING)
-        mind.update(4.0, 0.1, {1: drone}, None)
         self.assertTrue(mind.mapping_done)
         self.assertNotEqual(mind.mode[1], "MAP")
 
-    def test_mapping_exits_early_when_contact_seen(self):
+        mind.start_map_setup()
+        mind.update_mapping(1.0, 0.1, {1: drone}, None)
+        self.assertFalse(mind.mapping_done)
+        self.assertEqual(mind.mode[1], "MAP")
+        self.assertEqual(drone.autonomous_role, SWARM_ROLE_AUTONOMOUS_MAPPING)
+        mind.update_mapping(4.0, 0.1, {1: drone}, None)
+        self.assertTrue(mind.mapping_done)
+
+    def test_combat_reacts_immediately_without_map_phase(self):
         maze = FakeMaze()
         mq = FakeMannequin(1, *maze.cell_center(1, 2))
-        mind = _mind(maze, [mq], drone_ids=(1,), mapping_enabled=True,
-                     mapping_timeout_s=100.0, mapping_target_coverage=1.0)
+        mind = _mind(maze, [mq], drone_ids=(1,))
         drone = FakeDrone(1, *maze.cell_center(1, 1)[:2], yaw_cw_deg=0.0)
         mind.update(1.0, 0.1, {1: drone}, None)
-        self.assertTrue(mind.mapping_done)
         self.assertIn(1, mind.contacts)
         self.assertEqual(mind.mode[1], "ENGAGE")
+
+    def test_map_exports_and_reloads_for_later_sorties(self):
+        maze = FakeMaze()
+        mind = _mind(maze, [], drone_ids=(1, 2))
+        mind.start_map_setup()
+        pos = maze.cell_center(0, 1)
+        d1 = FakeDrone(1, pos[0], pos[1], yaw_cw_deg=0.0)
+        d2 = FakeDrone(2, pos[0], pos[1], yaw_cw_deg=180.0)
+        mind.update_mapping(1.0, 0.1, {1: d1, 2: d2}, None)
+        exported = mind.export_map()
+        self.assertTrue(exported["cells"])
+        self.assertTrue(exported["sectors"])
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "map.json"
+            save_map(path, maze_name="test", seed=1, rows=maze.rows,
+                     cols=maze.cols, cell_size=maze.cell_size,
+                     cells=exported["cells"], sectors=exported["sectors"])
+            data = load_map(path)
+        self.assertIsNotNone(data)
+
+        mind2 = _mind(maze, [], drone_ids=(1, 2))
+        mind2.load_prebuilt_map(data)
+        self.assertTrue(mind2.map_loaded)
+        self.assertTrue(mind2.mapping_done)
+        self.assertEqual(mind2._map_seen,
+                         {tuple(c) for c in exported["cells"]})
+        self.assertEqual(sorted(mind2._sector_cells(1)),
+                         sorted(exported["sectors"][1]))
+        drone = FakeDrone(1, *maze.cell_center(1, 1)[:2], yaw_cw_deg=0.0)
+        mind2.update(1.0, 0.1, {1: drone}, None)
+        self.assertEqual(mind2.mode[1], "PATROL")
 
 
 class ReconTests(unittest.TestCase):

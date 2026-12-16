@@ -16,8 +16,10 @@ radio.  No central planner is involved:
   and has a clear line of sight (walls block it), while ``SharedVisibility``
   fuses the cell views of every member into one common coverage map - a
   contact behind one drone still enters the picture through a neighbour;
-* pre-deployment mapping: with ``mapping_enabled`` the swarm first sweeps
-  unseen sectors to build the common map and exits early if a threat appears;
+* optional pre-deployment map setup: a dedicated one-time sweep
+  (``start_map_setup`` + ``update_mapping``) builds the common floor map and
+  sector assignment for later sorties; it is not part of combat response and
+  ``update`` never runs a mapping phase;
 * link watchdog: a member missing from the swarm longer than
   ``drone_timeout_s`` is flagged lost; a free drone is dispatched to recon its
   last position (or the last contact it witnessed) until it returns or the
@@ -72,11 +74,9 @@ class SwarmConfig:
     urgency_w: float = 0.55
     hysteresis: float = 1.4
     rtb_battery_mv: float = 7250.0
-    # Pre-deployment reconnaissance: sweep the area and build the shared map
-    # before engaging; exit early as soon as a threat is actually seen.
-    mapping_enabled: bool = False
-    mapping_target_coverage: float = 0.85
-    mapping_timeout_s: float = 20.0
+    # Optional one-time pre-deployment map setup (separate from combat).
+    map_setup_target_coverage: float = 0.85
+    map_setup_timeout_s: float = 60.0
     # Link watchdog + recon dispatch for a lost swarm member.
     drone_timeout_s: float = 1.0
     recon_timeout_s: float = 15.0
@@ -143,8 +143,11 @@ class SwarmMind:
         self._next_vision = -1e9
         self._last_now = 0.0
         self.visibility = SharedVisibility(ttl_s=self.cfg.visibility_ttl_s)
-        self.mapping_done = not self.cfg.mapping_enabled
+        self.map_setup_mode = False
+        self.mapping_done = True
         self.mapping_start = 0.0
+        self.map_loaded = False
+        self._prebuilt_sectors: Optional[Dict[int, List[Tuple[int, int]]]] = None
         self._map_seen: Set[Tuple[int, int]] = set()
         self._drone_last_seen: Dict[int, float] = {}
         self._drone_last_pos: Dict[int, Tuple[float, float]] = {}
@@ -185,15 +188,17 @@ class SwarmMind:
             self.mode[d] = "PATROL"
             self._patrol_idx[d] = 0
         self._routes.clear()
-        self._sectors = None
+        self._sectors = self._prebuilt_sectors
         self.leader_id = None
         self._next_assign = -1e9
         self._next_vision = -1e9
         self._last_now = 0.0
         self.visibility.reset()
-        self.mapping_done = not self.cfg.mapping_enabled
+        self.mapping_done = True
         self.mapping_start = 0.0
-        self._map_seen.clear()
+        self.map_setup_mode = False
+        if not self.map_loaded:
+            self._map_seen.clear()
         self._drone_last_seen.clear()
         self._drone_last_pos.clear()
         self._lost.clear()
@@ -505,14 +510,27 @@ class SwarmMind:
             self.stats["patrol_cycles"] += 1
 
     # ------------------------------------------------------ mapping / recon
+    def start_map_setup(self) -> None:
+        """Enter the optional, standalone pre-deployment mapping sortie."""
+        self.map_setup_mode = True
+        self.mapping_done = False
+        self.mapping_start = 0.0
+        self.map_loaded = False
+        self._prebuilt_sectors = None
+        self._sectors = None
+        self._map_seen.clear()
+        self.visibility.reset()
+        self._routes.clear()
+        for did in self.drone_ids:
+            self.mode[did] = "MAP"
+
     def mapping_progress(self) -> float:
         total = max(1, len(self.scenario.reachable_cells))
         return min(1.0, len(self._map_seen) / float(total))
 
     def _mapping_should_finish(self, now: float) -> bool:
-        return (self.mapping_progress() >= self.cfg.mapping_target_coverage or
-                (now - self.mapping_start) >= self.cfg.mapping_timeout_s or
-                bool(self.contacts))
+        return (self.mapping_progress() >= self.cfg.map_setup_target_coverage or
+                (now - self.mapping_start) >= self.cfg.map_setup_timeout_s)
 
     def _mapping_patrol(self, did: int, drone, now: float) -> None:
         unknown = sorted(self.scenario.reachable_cells - self._map_seen)
@@ -537,6 +555,70 @@ class SwarmMind:
         drone.training_assess = False
         drone.autonomous_role = SWARM_ROLE_AUTONOMOUS_MAPPING
         self.mode[did] = "MAP"
+
+    def update_mapping(self, now: float, dt: float,
+                       drones: Dict[int, object], radio) -> bool:
+        """One tick of the standalone map-setup sortie.
+
+        Threat response is not involved: the swarm only sweeps the scene and
+        records the common map. Returns True once the map setup is complete.
+        """
+        self._last_now = now
+        if self.mapping_start == 0.0:
+            self.mapping_start = now
+        self._update_visibility(drones, now)
+        self._elect_leader(drones, now)
+        if not self.mapping_done:
+            if self._mapping_should_finish(now):
+                self.mapping_done = True
+            else:
+                for did, drone in drones.items():
+                    self._mapping_patrol(did, drone, now)
+        return self.mapping_done
+
+    def _compute_sectors(self, cells: Set[Tuple[int, int]]
+                         ) -> Dict[int, List[Tuple[int, int]]]:
+        ordered = sorted(cells)
+        n = max(1, len(self.drone_ids))
+        k = len(ordered)
+        out: Dict[int, List[Tuple[int, int]]] = {}
+        for i, did in enumerate(self.drone_ids):
+            start = (i * k) // n
+            end = ((i + 1) * k) // n
+            block = ordered[start:end]
+            out[did] = block or list(ordered)
+        return out
+
+    def export_map(self) -> dict:
+        """Serialisable snapshot of the map built during setup."""
+        cells = set(self._map_seen)
+        return {
+            "cells": sorted(cells),
+            "sectors": self._compute_sectors(cells),
+            "coverage": self.mapping_progress(),
+        }
+
+    def load_prebuilt_map(self, data: dict) -> None:
+        """Reuse a map built earlier (one-time setup) in a normal sortie."""
+        cells = {
+            (int(c[0]), int(c[1])) for c in data.get("cells", [])
+        }
+        if not cells:
+            return
+        self._map_seen = cells
+        sectors: Dict[int, List[Tuple[int, int]]] = {}
+        for key, raw in (data.get("sectors") or {}).items():
+            try:
+                sectors[int(key)] = [
+                    (int(c[0]), int(c[1])) for c in raw
+                ]
+            except (TypeError, ValueError, IndexError):
+                continue
+        self._prebuilt_sectors = sectors or None
+        self._sectors = self._prebuilt_sectors
+        self.map_loaded = True
+        self.mapping_done = True
+        self.map_setup_mode = False
 
     def _update_link_watchdog(self, drones: Dict[int, object], now: float) -> None:
         for did in self.drone_ids:
@@ -628,8 +710,6 @@ class SwarmMind:
     def update(self, now: float, dt: float, drones: Dict[int, object], radio) -> None:
         """One control tick of the autonomous swarm (mothership offline)."""
         self._last_now = now
-        if self.mapping_start == 0.0:
-            self.mapping_start = now
         self._update_link_watchdog(drones, now)
         self._local_detect(drones, now)
         self._update_visibility(drones, now)
@@ -644,14 +724,6 @@ class SwarmMind:
             if now - c["ts"] > self.cfg.contact_ttl_s:
                 self.contacts.pop(mqid, None)
         self._elect_leader(drones, now)
-
-        if not self.mapping_done:
-            if self._mapping_should_finish(now):
-                self.mapping_done = True
-            else:
-                for did, drone in drones.items():
-                    self._mapping_patrol(did, drone, now)
-                return
 
         self._assign_recon(drones, now)
         if now >= self._next_assign:
@@ -728,11 +800,12 @@ class SwarmMind:
             1 for c in self.contacts.values()
             if any(now - ts <= 1.0 for ts in c.get("witnesses", {}).values()))
         vis_cells = self.visibility.coverage(now) if now > 0.0 else 0
-        phase = "MAP" if not self.mapping_done else "RUN"
+        phase = "MAP" if (self.map_setup_mode and not self.mapping_done) else "RUN"
         map_pct = int(round(self.mapping_progress() * 100.0))
+        premap = 1 if self.map_loaded else 0
         recon = sum(1 for t in self.recon_tasks if not t["done"])
         return (f"SWARM-MIND mode=DEAD_HAND leader=d{self.leader_id} "
-                f"phase={phase} map={map_pct}% lost={len(self._lost)} "
+                f"phase={phase} map={map_pct}% premap={premap} lost={len(self._lost)} "
                 f"recon={recon} links={self._last_links} "
                 f"contacts={len(self.contacts)} "
                 f"seen={seen} vis_cells={vis_cells} "

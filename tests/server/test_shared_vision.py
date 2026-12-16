@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -132,6 +133,37 @@ class LinkWatchdogTests(unittest.TestCase):
         coord.drones[1].last_packet_time = now
         coord.expire_links(now + 0.1)
         self.assertNotIn(1, coord.lost_drones)
+
+
+class MapPersistenceTests(unittest.TestCase):
+    def test_occupancy_map_save_load_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "map.json"
+            omap = OccupancyMap(cell_m=0.5)
+            tof = [0xFFFF, 1500, 0xFFFF, 0xFFFF, 0xFFFF]
+            omap.update(1, 0.0, 0.0, 0.0, 0.0, tof)
+            omap.save(path)
+            loaded = OccupancyMap.load(path)
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded.free_cells, omap.free_cells)
+            self.assertEqual(loaded.wall_cells, omap.wall_cells)
+
+    def test_coordinator_reuses_saved_map_on_next_start(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "swarm_map.json"
+            cfg = config_module.Config()
+            cfg.map_file = str(path)
+            coord = SwarmCoordinator(cfg)
+            self.assertIsNotNone(coord.map)
+            tof = [0xFFFF, 1500, 0xFFFF, 0xFFFF, 0xFFFF]
+            coord.map.update(1, 0.0, 0.0, 0.0, 0.0, tof)
+            coord._map_dirty = True
+            self.assertTrue(coord.save_map())
+
+            coord2 = SwarmCoordinator(cfg)
+            self.assertIsNotNone(coord2.map)
+            self.assertEqual(coord2.map.free_cells, coord.map.free_cells)
+            self.assertEqual(coord2.map.wall_cells, coord.map.wall_cells)
 
 
 if __name__ == "__main__":

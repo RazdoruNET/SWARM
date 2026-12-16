@@ -210,6 +210,7 @@ class SwarmServerApp:
             self.coordinator.expire_links(now)
             if now >= next_log:
                 next_log = now + 5.0
+                self.coordinator.maybe_save_map()
                 st = self.assembler.stats()
                 mp = self.coordinator.map_summary()
                 log.info(
@@ -301,6 +302,7 @@ class SwarmServerApp:
                 self.frame_processor.close()
             self.network.stop()
             self.hud.close()
+            self.coordinator.save_map()
             log.info("SWARM server stopped")
 
 
@@ -311,6 +313,8 @@ def parse_args(argv=None):
     parser.add_argument("--classic-mode", choices=["hsv", "aruco"], default=None,
                         help="override config.classic_mode")
     parser.add_argument("--no-hud", action="store_true", help="disable OpenCV HUD")
+    parser.add_argument("--map-file", default=None,
+                        help="override SWARM_MAP_FILE (prebuilt map JSON)")
     parser.add_argument("--log-level", default="INFO", help="logging level")
     return parser.parse_args(argv)
 
@@ -328,6 +332,8 @@ def main(argv=None) -> int:
         cfg.classic_mode = args.classic_mode
     if args.no_hud:
         cfg.hud_enabled = False
+    if args.map_file:
+        cfg.map_file = args.map_file
 
     app = SwarmServerApp(cfg)
     try:

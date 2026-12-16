@@ -187,6 +187,22 @@ guides the swarm for `--switch-seconds`, then triggers dead hand and scores
 the best configuration is saved to `models/swarm_mind.npz`
 (`models/combat_training_history.csv`).
 
+## Optional pre-deployment map setup
+
+The floor map is an optional one-time procedure performed once during
+installation/setup — it is deliberately separate from threat response. Run:
+
+```bash
+python sim_runner.py --map-setup --maze labyrinth_1 --headless --map-timeout 60
+```
+
+The swarm sweeps the scene without opponents, saves the observed cells and
+sector assignment to `models/maps/<maze>_<seed>.json` (`--map-file PATH` to
+override, `--map-coverage`/`--map-timeout` to tune) and exits. Later sorties
+load that map automatically (`premap=1` in the `SWARM-MIND` summary) and do
+not run a mapping phase — combat reacts immediately using known corridors,
+walls and sectors. Use `--no-map` to ignore a saved map.
+
 ## Screenshots gallery
 
 `tools/capture_screenshots.py` runs the assault scenario in every procedural scene and

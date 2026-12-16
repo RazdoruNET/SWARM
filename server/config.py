@@ -181,12 +181,17 @@ class Config:
     drone_offline_timeout_s: float = _env_float("SWARM_OFFLINE_TIMEOUT", 5.0)
 
     # ------------------------------------------------------------ mapping map
-    # Global occupancy map fused from telemetry ToF + dead reckoning.
+    # Global occupancy map fused from telemetry ToF + dead reckoning.  A map
+    # built once during optional pre-deployment setup is saved to disk and
+    # reused by later sorties.
     map_enabled: bool = os.environ.get("SWARM_MAP", "1") != "0"
     map_cell_m: float = _env_float("SWARM_MAP_CELL_M", 0.5)
     map_range_m: float = _env_float("SWARM_MAP_RANGE_M", 4.0)
-    # When set, drones are told to run the pre-deployment mapping sweep
-    # (TARGET_CFG_FLAG_MAPPING in MissionTargetPacket).
+    map_file: str = os.environ.get(
+        "SWARM_MAP_FILE",
+        str(_SHARED_DIR.parent / "server" / "maps" / "swarm_map.json"))
+    # Optional setup mode: drones are told to run the mapping sweep
+    # (TARGET_CFG_FLAG_MAPPING in MissionTargetPacket). Separate from response.
     mapping_mode: bool = os.environ.get("SWARM_MAPPING", "0") == "1"
 
     # ------------------------------------------------------------------- HUD

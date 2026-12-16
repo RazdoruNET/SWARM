@@ -11,8 +11,10 @@ survey.
 
 from __future__ import annotations
 
+import json
 import math
-from typing import Dict, List, Sequence, Set, Tuple
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 Cell = Tuple[int, int]
 SWARM_TOF_NONE_VALUE = 0xFFFF
@@ -120,3 +122,56 @@ class OccupancyMap:
                   "kind": "free"} for c in sorted(self.free_cells)] +
                 [{"x": c[0] * self.cell_m, "y": c[1] * self.cell_m,
                   "kind": "wall"} for c in sorted(self.wall_cells)])
+
+    # -------------------------------------------------------- persistence
+    def to_dict(self) -> dict:
+        return {
+            "version": 1,
+            "cell_m": self.cell_m,
+            "max_range_m": self.max_range_m,
+            "free_cells": [[int(c[0]), int(c[1])] for c in sorted(self.free_cells)],
+            "wall_cells": [[int(c[0]), int(c[1])] for c in sorted(self.wall_cells)],
+            "poses": {str(int(k)): [round(v[0], 3), round(v[1], 3)]
+                      for k, v in self._pose.items()},
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "OccupancyMap":
+        omap = cls(cell_m=float(data.get("cell_m", 0.5)),
+                   max_range_m=float(data.get("max_range_m", 4.0)))
+        omap.free_cells = {
+            (int(c[0]), int(c[1])) for c in data.get("free_cells", [])
+        }
+        omap.wall_cells = {
+            (int(c[0]), int(c[1])) for c in data.get("wall_cells", [])
+        }
+        for key, val in (data.get("poses") or {}).items():
+            try:
+                omap._pose[int(key)] = (float(val[0]), float(val[1]))
+            except (TypeError, ValueError, IndexError):
+                continue
+        return omap
+
+    def save(self, path) -> None:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        tmp.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=1),
+                       encoding="utf-8")
+        tmp.replace(p)
+
+    @classmethod
+    def load(cls, path) -> Optional["OccupancyMap"]:
+        p = Path(path)
+        if not p.exists():
+            return None
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(data, dict) or data.get("version") != 1:
+            return None
+        try:
+            return cls.from_dict(data)
+        except Exception:
+            return None

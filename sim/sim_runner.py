@@ -75,6 +75,7 @@ if str(_SHARED) not in sys.path:
     sys.path.insert(0, str(_SHARED))
 
 from maze_builder import Maze, MazeBuilder
+from map_store import default_map_path, load_map, save_map
 from sim_net_bridge import SwarmNetBridge
 from training_scenario import TrainingScenario
 from air_defense import PvoScenario
@@ -217,13 +218,18 @@ def parse_args(argv=None) -> argparse.Namespace:
                          "present, 'off' disables")
     ap.add_argument("--swarm-sensor-range", type=float, default=None,
                     help="override onboard threat-detection range (m)")
-    ap.add_argument("--mapping", action="store_true",
-                    help="pre-deployment mapping phase: the autonomous swarm "
-                         "sweeps sectors to build a shared map before engaging")
-    ap.add_argument("--mapping-timeout", type=float, default=None,
-                    help="max mapping phase duration in seconds")
-    ap.add_argument("--mapping-coverage", type=float, default=None,
-                    help="fraction of reachable cells to map before engaging")
+    ap.add_argument("--map-setup", action="store_true",
+                    help="optional one-time pre-deployment setup: sweep the "
+                         "scene, save the floor map and exit (separate from combat)")
+    ap.add_argument("--map-file", default=None,
+                    help="prebuilt map JSON path (default: "
+                         "sim/models/maps/<maze>_<seed>.json)")
+    ap.add_argument("--no-map", action="store_true",
+                    help="ignore a saved prebuilt map during normal sorties")
+    ap.add_argument("--map-timeout", type=float, default=None,
+                    help="max duration of the map-setup sortie in seconds")
+    ap.add_argument("--map-coverage", type=float, default=None,
+                    help="fraction of reachable cells to map before stopping setup")
     ap.add_argument("--recon-timeout", type=float, default=None,
                     help="max duration of a recon task after a drone is lost")
     ap.add_argument("--mannequins", type=int, default=None,
@@ -319,6 +325,14 @@ def run_simulation(args: argparse.Namespace) -> int:
             args.armed_ratio = 1.0 if args.assault else 0.67
         if args.mannequin_speed is None:
             args.mannequin_speed = 0.7 if args.assault else 0.55
+    if args.map_setup:
+        # One-time optional setup sortie: no opponents and no threat response.
+        args.training = True
+        args.assault = False
+        args.standalone = True
+        args.mannequins = 0
+        args.armed_ratio = 0.0
+        args.mannequin_speed = 0.0
     if args.drones is None:
         args.drones = 1
     if args.mannequins is None:
@@ -534,24 +548,39 @@ def run_simulation(args: argparse.Namespace) -> int:
     swarm_cfg = SwarmConfig.load(swarm_cfg_path)
     if args.swarm_sensor_range is not None:
         swarm_cfg.sensor_range_m = float(args.swarm_sensor_range)
-    if args.mapping:
-        swarm_cfg.mapping_enabled = True
-    if args.mapping_timeout is not None:
-        swarm_cfg.mapping_timeout_s = float(args.mapping_timeout)
-    if args.mapping_coverage is not None:
-        swarm_cfg.mapping_target_coverage = float(args.mapping_coverage)
+    if args.map_timeout is not None:
+        swarm_cfg.map_setup_timeout_s = float(args.map_timeout)
+    if args.map_coverage is not None:
+        swarm_cfg.map_setup_target_coverage = float(args.map_coverage)
     if args.recon_timeout is not None:
         swarm_cfg.recon_timeout_s = float(args.recon_timeout)
     swarm_mind: Optional[SwarmMind] = None
     mothership_online = True
+    map_path = (Path(args.map_file) if args.map_file else
+                default_map_path(_HERE / "models", maze.name, maze.seed))
+    map_setup_saved = False
     if training is not None:
         swarm_mind = SwarmMind(
             maze, training, drone_ids, launch_xy=maze.start_center,
             config=swarm_cfg)
-        if swarm_cfg.mapping_enabled:
-            print(f"[MAPPING] pre-deployment sweep enabled: "
-                  f"coverage>={swarm_cfg.mapping_target_coverage:.0%}, "
-                  f"timeout={swarm_cfg.mapping_timeout_s:.0f}s")
+        if args.map_setup:
+            swarm_mind.start_map_setup()
+            mothership_online = False
+            training.mothership_online = False
+            for d in drones.values():
+                d.force_dead_hand(time.monotonic())
+            print(f"[MAP-SETUP] one-time mapping sortie: "
+                  f"coverage>={swarm_cfg.map_setup_target_coverage:.0%}, "
+                  f"timeout={swarm_cfg.map_setup_timeout_s:.0f}s -> {map_path}")
+        elif not args.no_map:
+            saved = load_map(map_path)
+            if saved is not None:
+                swarm_mind.load_prebuilt_map(saved)
+                print(f"[MAP] loaded prebuilt map {map_path}: "
+                      f"{len(saved.get('cells', []))} cells, "
+                      f"sectors={len(saved.get('sectors', {}))}")
+            elif args.map_file:
+                print(f"[MAP] prebuilt map not found: {map_path}")
         if args.dead_hand:
             mothership_online = False
             training.mothership_online = False
@@ -879,7 +908,31 @@ def run_simulation(args: argparse.Namespace) -> int:
                         else:
                             training.update_surrender(sim_now, drones.values())
                             if swarm_mind is not None:
-                                swarm_mind.update(sim_now, PHYSICS_DT, drones, radio)
+                                if args.map_setup:
+                                    done = swarm_mind.update_mapping(
+                                        sim_now, PHYSICS_DT, drones, radio)
+                                    if done and not map_setup_saved:
+                                        exported = swarm_mind.export_map()
+                                        save_map(
+                                            map_path,
+                                            maze_name=maze.name,
+                                            seed=maze.seed,
+                                            rows=maze.rows,
+                                            cols=maze.cols,
+                                            cell_size=maze.cell_size,
+                                            cells=exported["cells"],
+                                            sectors=exported["sectors"],
+                                            extra={"coverage": exported["coverage"]},
+                                        )
+                                        map_setup_saved = True
+                                        print(
+                                            f"[MAP-SETUP] saved {map_path}: "
+                                            f"{len(exported['cells'])} cells, "
+                                            f"coverage={exported['coverage']:.0%}",
+                                            flush=True)
+                                        running = False
+                                else:
+                                    swarm_mind.update(sim_now, PHYSICS_DT, drones, radio)
                     for did, drone in drones.items():
                         drone.step_control(sim_now, PHYSICS_DT, radio, target_pos)
                     p.stepSimulation(physicsClientId=client)

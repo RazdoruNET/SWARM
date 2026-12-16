@@ -219,8 +219,8 @@ M4 (RL, CW)  = T + roll + pitch - yaw
 
 #### 3.4.3 Предварительная разведка/карта и recon при потере борта
 
-- **Фаза MAPPING (до развёртывания):** в автономном рое (`SwarmConfig.mapping_enabled`, CLI `--mapping`) борта сначала облетают ещё не просмотренные клетки (`SWARM_ROLE_AUTONOMOUS_MAPPING` / `SWARM_MISSION_MODE_MAPPING`), накапливая общую карту покрытия (`map=%` в сводке). Фаза завершается при достижении `mapping_target_coverage`, по `mapping_timeout_s` или досрочно, если контакт уже обнаружен (тогда рой сразу переходит к реакции).
-- **Серверная карта:** `OccupancyMap` (`server/occupancy_map.py`) фьюзит телеметрию всех бортов: горизонтальные ToF-лучи (front/left/right/rear) отмечают свободные клетки и стены, а поза считается dead-reckoning интегрированием `flow_v*_mps` с поворотом по `yaw_deg` (грубая оценка в системе старта — не метрическая карта). Включается `SWARM_MAP=1` (по умолчанию), шаг `SWARM_MAP_CELL_M=0.5`; `SWARM_MAPPING=1` добавляет `TARGET_CFG_FLAG_MAPPING` в `MissionTargetPacket`, CAM транслирует роль/режим MAPPING в маяк/миссию.
+- **Карта местности — опциональная разовая подготовка:** построение карты вынесено в отдельный режим (`--map-setup` в симуляции; `SWARM_MAPPING=1` на сервере) и не является частью реагирования на угрозу. Его выполняют один раз при монтаже/настройке: рой облетает помещение (роли `SWARM_ROLE_AUTONOMOUS_MAPPING` / `SWARM_MISSION_MODE_MAPPING`), сохраняет карту и разбиение на секторы (`sim/models/maps/<maze>_<seed>.json`; сервер — `SWARM_MAP_FILE`), после чего выходит из режима. Обычные вылеты загружают готовую карту автоматически (`premap=1` в сводке), поэтому `SwarmMind.update()` не запускает фазу MAPPING и реагирует сразу, зная коридоры, стены и секторы.
+- **Серверная карта:** `OccupancyMap` (`server/occupancy_map.py`) фьюзит телеметрию всех бортов: горизонтальные ToF-лучи (front/left/right/rear) отмечают свободные клетки и стены, а поза считается dead-reckoning интегрированием `flow_v*_mps` с поворотом по `yaw_deg` (грубая оценка в системе старта — не метрическая карта). Включается `SWARM_MAP=1` (по умолчанию), шаг `SWARM_MAP_CELL_M=0.5`; карта сохраняется в `SWARM_MAP_FILE` (по умолчанию `server/maps/swarm_map.json`) и загружается при следующем старте. `SWARM_MAPPING=1` добавляет `TARGET_CFG_FLAG_MAPPING` в `MissionTargetPacket`, CAM транслирует роль/режим MAPPING в маяк/миссию.
 - **Watchdog потери борта:** в рое борт, пропавший из обмена дольше `drone_timeout_s`, помечается потерянным; свободный борт (с приоритетом над обычным claim) получает задачу `RECON` (`SWARM_ROLE_AUTONOMOUS_RECON` / `SWARM_MISSION_MODE_RECON`) — к последней позиции потерянного борта либо к последнему контакту, свидетелем которого он был. Задача снимается при возврате борта или по `recon_timeout_s`. На сервере `expire_links()` фиксирует потерянные борта и при потере свидетеля общего контакта создаёт `recon_request` с последней оценённой позицией (видно в логе `lost=/recon=`).
 - **Прошивка:** CAM выставляет роль/режим MAPPING/RECON по флагу `MissionTargetPacket` и по `SwarmEspNow::anyNeighborLost()` (сосед пропал дольше 2 с), распространяя состояние через beacon/mission; выбор конкретной точки разведки и детальный маршрут карты остаются за симулятором/серверной картой, а полёт выполняет штатный контур `AutonomousNav`.
 
@@ -365,8 +365,9 @@ Failsafe — **latching**: автоматического возврата в `A
 │   ├── virtual_drone.py           # модель борта, сенсоры, FPV, прошивочная логика
 │   ├── maze_builder.py            # процедурные сцены и лабиринты
 │   ├── training_scenario.py       # сценарии, цели, стрельба, white flag
-│   ├── swarm_intellect.py         # рой: контакты, аукцион, MAPPING, RECON
+│   ├── swarm_intellect.py         # рой: контакты, аукцион, setup-карта, RECON
 │   ├── swarm_vision.py            # FOV/LOS и общая карта видимости
+│   ├── map_store.py               # сохранение/загрузка карты, построенной при монтаже
 │   ├── swarm_radio.py             # ESP-NOW/ИК модель, relay, shared target
 │   ├── sim_net_bridge.py          # UDP-мост SITL ↔ сервер
 │   ├── air_defense.py             # сценарий ПВО

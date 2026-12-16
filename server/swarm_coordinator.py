@@ -185,9 +185,17 @@ class SwarmCoordinator:
         self.shared_contact_ttl_s = 0.75
         # Global map fused from telemetry ToF rays + dead reckoning.
         self.map: Optional[OccupancyMap] = None
+        self.map_file: str = getattr(cfg, "map_file", "")
+        self._map_dirty = False
         if getattr(cfg, "map_enabled", True):
             self.map = OccupancyMap(cell_m=getattr(cfg, "map_cell_m", 0.5),
                                     max_range_m=getattr(cfg, "map_range_m", 4.0))
+            loaded = OccupancyMap.load(self.map_file) if self.map_file else None
+            if loaded is not None:
+                self.map = loaded
+                log.info("Loaded prebuilt map %s: %d free / %d wall cells",
+                         self.map_file, len(loaded.free_cells),
+                         len(loaded.wall_cells))
         # Link watchdog: lost drones and pending recon requests.
         self.lost_drones: Dict[int, dict] = {}
         self.recon_requests: List[dict] = []
@@ -227,6 +235,7 @@ class SwarmCoordinator:
         if self.map is not None:
             self.map.update(pkt.drone_id, now, pkt.yaw_deg,
                             pkt.flow_vx_mps, pkt.flow_vy_mps, pkt.dist_mm)
+            self._map_dirty = True
         d.last_packet_time = now
         d.last_telemetry_time = now
         d.state = pkt.state
@@ -402,6 +411,22 @@ class SwarmCoordinator:
 
     def map_summary(self) -> dict:
         return self.map.summary() if self.map is not None else {}
+
+    def save_map(self) -> bool:
+        """Persist the map (e.g. after the one-time deployment setup)."""
+        if self.map is None or not self.map_file:
+            return False
+        try:
+            self.map.save(self.map_file)
+            self._map_dirty = False
+            return True
+        except Exception as exc:
+            log.warning("Failed to save map %s: %s", self.map_file, exc)
+            return False
+
+    def maybe_save_map(self) -> None:
+        if self._map_dirty:
+            self.save_map()
 
     def recon_summary(self) -> List[dict]:
         return [dict(r) for r in self.recon_requests]
