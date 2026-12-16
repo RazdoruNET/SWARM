@@ -31,6 +31,8 @@ except ImportError:  # pragma: no cover
 
 import pybullet as p
 
+from policy_runtime import policy_apply, policy_features
+
 _SHARED = Path(__file__).resolve().parent.parent / "shared"
 if str(_SHARED) not in sys.path:
     sys.path.insert(0, str(_SHARED))
@@ -1310,47 +1312,30 @@ class VirtualDrone:
     def _policy_features(self, dx: float, dy: float, yaw_err: float):
         fwd, left = self.forward, self.left
         vel = self.velocity
-        v_fwd = vel[0] * fwd[0] + vel[1] * fwd[1]
-        v_right = -(vel[0] * left[0] + vel[1] * left[1])
-        t_fwd = dx * fwd[0] + dy * fwd[1]
-        t_right = -(dx * left[0] + dy * left[1])
-        front = self.tof_mm[SWARM_TOF_FRONT]
-        if front == SWARM_TOF_NONE:
-            front_block = 0.0
-        else:
-            front_block = _clamp((1200.0 - float(front)) / 1200.0, 0.0, 1.0)
-        lv = 4.0 if self.tof_mm[SWARM_TOF_LEFT] == SWARM_TOF_NONE \
-            else min(4.0, float(self.tof_mm[SWARM_TOF_LEFT]) / 1000.0)
-        rv = 4.0 if self.tof_mm[SWARM_TOF_RIGHT] == SWARM_TOF_NONE \
-            else min(4.0, float(self.tof_mm[SWARM_TOF_RIGHT]) / 1000.0)
-        side_bias = _clamp((lv - rv) / 2.0, -1.0, 1.0)
-        down = self.tof_mm[SWARM_TOF_DOWN]
-        alt_err = 0.0 if down == SWARM_TOF_NONE \
-            else _clamp((500.0 - float(down)) / 500.0, -1.0, 1.0)
-        return np.array([
-            _clamp(t_fwd / 4.0, -2.0, 2.0),
-            _clamp(t_right / 4.0, -2.0, 2.0),
-            _clamp(v_fwd / 1.5, -2.0, 2.0),
-            _clamp(v_right / 1.5, -2.0, 2.0),
-            front_block,
-            side_bias,
-            _clamp(yaw_err / 60.0, -2.0, 2.0),
-            alt_err,
-            1.0 if self.training_chase else 0.0,
-            1.0,
-        ], dtype=np.float64)
+        tof = self.tof_mm
+
+        def mm(idx: int):
+            v = tof[idx]
+            return None if v == SWARM_TOF_NONE else int(v)
+
+        return policy_features(
+            t_fwd_m=dx * fwd[0] + dy * fwd[1],
+            t_right_m=-(dx * left[0] + dy * left[1]),
+            v_fwd_mps=vel[0] * fwd[0] + vel[1] * fwd[1],
+            v_right_mps=-(vel[0] * left[0] + vel[1] * left[1]),
+            front_mm=mm(SWARM_TOF_FRONT),
+            left_mm=mm(SWARM_TOF_LEFT),
+            right_mm=mm(SWARM_TOF_RIGHT),
+            down_mm=mm(SWARM_TOF_DOWN),
+            yaw_err_deg=yaw_err,
+            chase=self.training_chase)
 
     def _policy_guidance(self, dt: float, dx: float, dy: float,
                          yaw_err: float) -> Tuple[float, float, float, float]:
         """Learned linear defense policy: features -> velocity/yaw commands."""
         feats = self._policy_features(dx, dy, yaw_err)
-        w = np.asarray(self.policy_weights, dtype=np.float64)
-        out = w @ feats
-        v_fwd = _clamp(float(out[0]), -1.8, 1.8)
-        v_right = _clamp(float(out[1]), -1.8, 1.8)
-        yaw_sp = _clamp(float(out[2]), -70.0, 70.0)
-        pitch_sp = _clamp(-v_fwd * 9.0, -14.0, 14.0)
-        roll_sp = _clamp(v_right * 9.0, -14.0, 14.0)
+        _v_fwd, _v_right, yaw_sp, pitch_sp, roll_sp = policy_apply(
+            self.policy_weights, feats)
         throttle_cmd = self._autonomous_altitude_throttle(dt, 500.0)
         return roll_sp, pitch_sp, yaw_sp, throttle_cmd
 

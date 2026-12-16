@@ -3,6 +3,7 @@
 #include <Arduino.h>
 
 #include "protocol.h"
+#include "trained_policy.h"
 
 #define NAV_FRONT_SLOW_MM          700.0f
 #define NAV_FRONT_TURN_MM          450.0f
@@ -40,10 +41,22 @@ public:
     void setTargetAltitude(uint16_t mm) { target_altitude_mm_ = mm; }
     uint16_t targetAltitude() const { return target_altitude_mm_; }
 
+    /* Trained CEM policy (sim_swarm_3d → firmware_fc).  When enabled and a
+     * policy is selected, update() computes roll/pitch/yaw with the learned
+     * linear controller instead of the hand-written wall-follower state
+     * machine.  Throttle (altitude hold) and the ToF bumper stay identical. */
+    bool enableTrainedPolicy(bool enable);
+    bool setTrainedPolicy(const char *name);
+    bool setTrainedPolicyIndex(int index);
+    bool trainedPolicyActive() const { return use_policy_ && policy_.hasSelection(); }
+    const char *trainedPolicyName() const { return policy_.name(); }
+    int trainedPolicyIndex() const { return policy_.index(); }
+
     NavOutput update(float dt, uint32_t now_ms,
                      const uint16_t dist_mm[SWARM_TOF_COUNT],
                      bool tof_fresh, float yaw_deg,
-                     uint16_t altitude_layer_mm = 0);
+                     uint16_t altitude_layer_mm = 0,
+                     const TrainedPolicyInputs *policy_in = nullptr);
 
     State state() const { return state_; }
     const char *stateName() const;
@@ -59,4 +72,7 @@ private:
     float turn_start_yaw_ = 0.0f;
     uint32_t turn_start_ms_ = 0;
     float last_throttle_ = NAV_HOVER_THROTTLE;
+
+    TrainedPolicy policy_;
+    bool use_policy_ = false;
 };

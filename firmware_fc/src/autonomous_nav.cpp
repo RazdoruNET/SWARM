@@ -23,6 +23,24 @@ float AutonomousNav::wrapAngleDeg(float a) {
     return a - 180.0f;
 }
 
+bool AutonomousNav::enableTrainedPolicy(bool enable) {
+    use_policy_ = enable;
+    if (!enable) {
+        policy_.clear();
+    } else if (!policy_.hasSelection()) {
+        policy_.select(TrainedPolicy::defaultIndex());
+    }
+    return trainedPolicyActive();
+}
+
+bool AutonomousNav::setTrainedPolicy(const char *name) {
+    return policy_.selectByName(name);
+}
+
+bool AutonomousNav::setTrainedPolicyIndex(int index) {
+    return policy_.select(index);
+}
+
 const char *AutonomousNav::stateName() const {
     switch (state_) {
     case NAV_STOP: return "STOP";
@@ -66,7 +84,8 @@ float AutonomousNav::centeringRoll(const uint16_t dist_mm[SWARM_TOF_COUNT]) cons
 NavOutput AutonomousNav::update(float dt, uint32_t now_ms,
                                 const uint16_t dist_mm[SWARM_TOF_COUNT],
                                 bool tof_fresh, float yaw_deg,
-                                uint16_t altitude_layer_mm) {
+                                uint16_t altitude_layer_mm,
+                                const TrainedPolicyInputs *policy_in) {
     NavOutput out{};
     if (!tof_fresh) {
         out.active = false;
@@ -79,6 +98,23 @@ NavOutput AutonomousNav::update(float dt, uint32_t now_ms,
 
     out.active = true;
     out.throttle = altitudeThrottle(dist_mm, altitude_layer_mm, dt);
+
+    if (use_policy_ && policy_.hasSelection()) {
+        /* Learned policy path — same features/clamps as the simulator
+         * (sim_swarm_3d/policy_runtime.py).  The ToF bumper in main.cpp is
+         * applied on top exactly as the virtual bumper is in the simulator. */
+        TrainedPolicyInputs pin{};
+        if (policy_in != nullptr) {
+            pin = *policy_in;
+        }
+        float feats[TRAINED_POLICY_FEATURE_COUNT];
+        trainedPolicyFeatures(pin, dist_mm, feats);
+        const TrainedPolicyOut po = policy_.apply(feats);
+        out.roll_deg = po.roll_deg;
+        out.pitch_deg = po.pitch_deg;
+        out.yaw_rate_dps = po.yaw_rate_dps;
+        return out;
+    }
 
     const uint16_t front = dist_mm[SWARM_TOF_FRONT];
 

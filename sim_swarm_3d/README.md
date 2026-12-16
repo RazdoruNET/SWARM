@@ -485,3 +485,26 @@ Server HUD hotkeys (see `server_swarm_ai/hud_dashboard.py`): `A` arm all,
 | `train_all_cycle.py` | Continuous all-scenario training cycle with 30-min location rotation and crash-safe checkpoints/history |
 | `viewer_wall.py` | OpenCV FPV wall: live first-person tiles of all drones + HUD text, used by `--show` and `sim_runner.py --fpv-wall` |
 | `sim_runner.py` | PyBullet loop, scheduling, metrics, hotkeys, debug rays/overlay |
+| `policy_runtime.py` | Shared linear-policy runtime (10 features → v_fwd/v_right/yaw + tilt); single source of truth for the simulator and the firmware export |
+| `export_to_firmware.py` | Sim-to-real exporter: trained CEM policies → `firmware_fc/src/trained_policy_data.h`, swarm tuning → `firmware_cam_swarm/include/swarm_tuned_params.h`, plus host cross-check (`--verify`) |
+
+## Sim-to-real: export trained policies to the real FC
+
+Training artifacts (from `train_all_cycle.py`) are exported to C++ headers and
+run on the flight controller by `firmware_fc/src/trained_policy.cpp`:
+
+```bash
+cd sim_swarm_3d
+python export_to_firmware.py --list        # scenarios / generations / val_reward
+python export_to_firmware.py               # writes headers + manifest, verifies
+```
+
+- `--verify` compiles `trained_policy.cpp` (and `autonomous_nav.cpp`) for the
+  host and checks 240 input sweeps against `policy_runtime.py` (features ≤3e-7,
+  outputs ≤3e-5) plus the FNV-1a checksums stored in the generated header.
+- `firmware_fc/src/main.cpp` enables the default policy (`assault_autonomous`)
+  for `SWARM_STATE_AUTONOMOUS_SWARM`; override with
+  `-DFC_TRAINED_POLICY_SCENARIO="hunt_autonomous"` or disable with
+  `-DFC_USE_TRAINED_POLICY=0`.
+- Manifest: `sim_swarm_3d/models/export/deploy_manifest.json` (git-ignored).
+- Details, feature table and transfer caveats: see `SIMULATION_AND_TRAINING.md` §4.5.
