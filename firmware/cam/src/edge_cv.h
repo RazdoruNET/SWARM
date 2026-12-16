@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 
+#include "edge_cnn.h"
 #include "protocol.h"
 
 /* Lightweight on-board target detector for QVGA RGB565 frames in PSRAM.
@@ -61,5 +62,6 @@ private:
     EdgeCvParams params_{};
     uint8_t *grid_ = nullptr;      /* 0 = no, 1 = candidate, 2 = visited */
     uint16_t *queue_ = nullptr;    /* BFS queue of grid indices */
+    EdgeCnn cnn_;
     bool begun_ = false;
 };

@@ -74,7 +74,10 @@ def _flag_world_points(scenario: TrainingScenario, mq) -> List[Tuple[float, floa
     return pts
 
 
-def collect_dataset(samples: int, seed: int, width: int, height: int):
+def collect_dataset(samples: int, seed: int, width: int, height: int,
+                    feature_fn=None):
+    if feature_fn is None:
+        feature_fn = white_flag_crop_features
     rng = random.Random(seed)
     xs: List[np.ndarray] = []
     ys: List[float] = []
@@ -193,7 +196,7 @@ def collect_dataset(samples: int, seed: int, width: int, height: int):
                         (fx - 0.25 * fw) <= px <= (fx + 1.25 * fw) and
                         (fy - 0.25 * fh) <= py <= (fy + 1.25 * fh)
                         for (px, py) in proj_pts)
-                    feats = white_flag_crop_features(frame, bbox)
+                    feats = feature_fn(frame, bbox)
                     if feats is None:
                         continue
                     (pos_feats if positive else neg_feats).append(feats)
@@ -228,6 +231,8 @@ def _bce(y, p):
 
 
 def _metrics(y_true, probs, threshold):
+    y_true = np.asarray(y_true).reshape(-1)
+    probs = np.asarray(probs).reshape(-1)
     pred = (probs >= threshold).astype(np.float64)
     tp = float(np.sum((pred == 1) & (y_true == 1)))
     fp = float(np.sum((pred == 1) & (y_true == 0)))

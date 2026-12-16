@@ -14,6 +14,7 @@ except ImportError:
 
 from protocol import (
     TARGET_TYPE_ARUCO,
+    TARGET_TYPE_CNN_FLAG,
     TARGET_TYPE_HSV_COLOR,
 )
 
@@ -176,7 +177,7 @@ class VisionEngine:
     # --------------------------------------------------------------- classic
     def _detect_classic(self, frame, width: int, height: int) -> TargetDetection:
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        if self.cfg.target_type == TARGET_TYPE_HSV_COLOR:
+        if self.cfg.target_type in (TARGET_TYPE_HSV_COLOR, TARGET_TYPE_CNN_FLAG):
             h_min, h_max = self.cfg.h_min, self.cfg.h_max
             if h_min <= h_max:
                 mask = cv2.inRange(

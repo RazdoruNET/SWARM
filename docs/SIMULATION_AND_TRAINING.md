@@ -255,7 +255,7 @@ python sim_runner.py --drones 3 --maze labyrinth_1 --headless --duration 60 \
 Система зрения двухуровневая:
 
 1. **Сервер (`server/vision_engine.py`)** — основной трекер: `classic` (HSV/ArUco) или `yolo` (YOLOv8n / YOLO11n); получает VGA/JPEG, отдаёт `err_x/err_y`, bbox, confidence, distance.
-2. **Борт (`firmware/cam/src/edge_cv.cpp`)** — резервный детектор на ESP32-CAM по `MissionTargetPacket`; работает на QVGA RGB565 в PSRAM, нужен при обрыве связи с сервером.
+2. **Борт (`firmware/cam/src/edge_cv.cpp`)** — резервный детектор на ESP32-CAM по `MissionTargetPacket`; работает на QVGA RGB565 в PSRAM, нужен при обрыве связи с сервером. При `target_type = TARGET_TYPE_CNN_FLAG (4)` кандидаты дополнительно проверяются маленькой CNN (`edge_cnn.cpp`), иначе используется прежний HSV-путь.
 
 ### 2.1 Сбор синтетического датасета из 3D-сцен
 
@@ -488,6 +488,7 @@ python main.py --mode yolo
 | `SWARM_YOLO_IMGSZ` | `640` | размер инференса (320 ускоряет ~2–3×) |
 | `SWARM_YOLO_DEVICE` | `auto` | `auto` / `cpu` / `cuda:0` |
 | `SWARM_TARGET_MIN_CONF` | `35` | порог для `MissionTargetPacket` (бортовой детектор) |
+| `SWARM_TARGET_TYPE` | `hsv` | `hsv` или `cnn_flag` (бортовая CNN-верификация; дефолты HSV — белая маска) |
 
 6. Проверка скорости инференса. Требование — **< 15 мс на кадр** (≥ 66 FPS теоретически, с учётом сборки JPEG и накладных расходов — стабильные ≥ 25–30 FPS обработки).
 
@@ -530,6 +531,26 @@ PY
 - `confidence = fill_percent = count/bbox_cells * 100` (0…100), отбрасывание при `confidence < min_confidence`.
 - Выбор лучшего компонента: `score = area_px * (confidence + 1)`.
 - Дистанция: `dist_mm = clamp(target_width_mm * 250 / bbox_w, 100, 10000)` (фокус QVGA = 250 px).
+
+#### Бортовая CNN-верификация белого флага (`edge_cnn.cpp`, `TARGET_TYPE_CNN_FLAG`)
+
+При `target_type == 4` (`SWARM_TARGET_TYPE=cnn_flag` на сервере; окно HSV по умолчанию — ахроматическая маска `H 0..179, S 0..35, V 150..255`) каждый прошедший фильтры bbox вырезается с паддингом 25%, приводится к `16×16` grayscale (`(77R + 150G + 29B) >> 8`, билинейная выборка) и оценивается CNN:
+
+- вход `16×16×1`, per-pixel нормализация (`mean/std` из весов);
+- `conv3x3` 1→8 + ReLU + maxpool 2 → `8×8×8`;
+- `conv3x3` 8→16 + ReLU + maxpool 2 → `4×4×16`;
+- dense `256→1` + sigmoid; порог `EDGE_CNN_THRESHOLD`, веса — в `firmware/cam/include/edge_cnn_data.h`.
+
+Кандидат отбрасывается при `prob < EDGE_CNN_THRESHOLD`; лучший выбирается по `prob`, `confidence = round(prob*100)`. Workspace (~10 КБ) выделяется один раз в PSRAM с fallback на внутреннюю кучу; float-инференс на ESP32 FPU ≈90k MAC на кандидата. Если `edge_cnn_data.h`/память недоступны, `EdgeCv` автоматически возвращается к HSV-скорингу.
+
+Обучение и экспорт:
+
+```bash
+cd sim
+python train_cnn_vision.py --samples 1200 --epochs 40 --dataset /tmp/flag_crops.npz
+cd ../tools
+python export_cnn_to_firmware.py   # пишет edge_cnn_data.h + хост-сверка C++/numpy
+```
 
 **Дефолты прошивки (`edge_cv.h`):**
 

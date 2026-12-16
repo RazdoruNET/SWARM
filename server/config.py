@@ -29,6 +29,7 @@ from protocol import (
     CAM_FRAME_SIZE_QVGA,
     TARGET_TYPE_HSV_COLOR,
     TARGET_TYPE_ARUCO,
+    TARGET_TYPE_CNN_FLAG,
     TARGET_CFG_FLAG_ENABLED,
     TARGET_CFG_FLAG_MAPPING,
 )
@@ -56,6 +57,19 @@ def _env_bytes(name: str, default: bytes) -> bytes:
 def _env_list(name: str) -> tuple:
     raw = os.environ.get(name, "")
     return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
+_TARGET_TYPE_ALIASES = {
+    "hsv": TARGET_TYPE_HSV_COLOR,
+    "color": TARGET_TYPE_HSV_COLOR,
+    "cnn": TARGET_TYPE_CNN_FLAG,
+    "cnn_flag": TARGET_TYPE_CNN_FLAG,
+    "white_flag": TARGET_TYPE_CNN_FLAG,
+}
+_TARGET_TYPE = _TARGET_TYPE_ALIASES.get(
+    os.environ.get("SWARM_TARGET_TYPE", "hsv").strip().lower(),
+    TARGET_TYPE_HSV_COLOR)
+_CNN_FLAG_TARGET = _TARGET_TYPE == TARGET_TYPE_CNN_FLAG
 
 
 @dataclass
@@ -94,12 +108,14 @@ class Config:
 
     # Target parameters sent to drones in MissionTargetPacket and used by
     # classic vision. HSV hue is OpenCV 0..179, S/V are 0..255.
-    target_type: int = TARGET_TYPE_HSV_COLOR
+    # SWARM_TARGET_TYPE=cnn_flag selects the on-board ESP32-CAM CNN detector;
+    # its default HSV window is the achromatic white mask.
+    target_type: int = _TARGET_TYPE
     h_min: int = _env_int("SWARM_TARGET_H_MIN", 0)
-    h_max: int = _env_int("SWARM_TARGET_H_MAX", 15)
-    s_min: int = _env_int("SWARM_TARGET_S_MIN", 120)
-    s_max: int = _env_int("SWARM_TARGET_S_MAX", 255)
-    v_min: int = _env_int("SWARM_TARGET_V_MIN", 80)
+    h_max: int = _env_int("SWARM_TARGET_H_MAX", 179 if _CNN_FLAG_TARGET else 15)
+    s_min: int = _env_int("SWARM_TARGET_S_MIN", 0 if _CNN_FLAG_TARGET else 120)
+    s_max: int = _env_int("SWARM_TARGET_S_MAX", 35 if _CNN_FLAG_TARGET else 255)
+    v_min: int = _env_int("SWARM_TARGET_V_MIN", 150 if _CNN_FLAG_TARGET else 80)
     v_max: int = _env_int("SWARM_TARGET_V_MAX", 255)
     target_min_area_px: int = _env_int("SWARM_TARGET_MIN_AREA", 80)
     target_max_area_px: int = _env_int("SWARM_TARGET_MAX_AREA", 30720)

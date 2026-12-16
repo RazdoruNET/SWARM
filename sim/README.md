@@ -433,7 +433,13 @@ Full training loop built on the simulator (numpy only, no external ML stack):
    simulator auto-loads the model (`--vision-model`, default
    `models/white_flag_mlp.npz`) and the drone's `detect_white_flag` scores every
    candidate crop with the learned model instead of the HSV heuristic.
-2. `train_policy.py` - learns the swarm defense autopilot with the
+2. `train_cnn_vision.py` - trains the ESP32-CAM white-flag CNN on the same
+   synthetic candidate crops (16x16 grayscale, per-pixel standardization,
+   conv3x3 1->8 + pool, conv3x3 8->16 + pool, dense 256->1). Saves
+   `models/white_flag_cnn.npz` + `models/white_flag_cnn_history.csv`; export
+   with `tools/export_cnn_to_firmware.py` (see below). Pass
+   `--dataset cache.npz` to reuse generated crops between runs.
+3. `train_policy.py` - learns the swarm defense autopilot with the
    Cross-Entropy Method on fast headless assault episodes.  The policy is a
    linear feedback controller over 10 onboard features (target vector, velocity,
    5x ToF, yaw error, chase flag, bias) -> forward/right velocity + yaw rate;
@@ -445,6 +451,7 @@ Full training loop built on the simulator (numpy only, no external ML stack):
 
 ```bash
 python train_vision.py --samples 900 --epochs 25
+python train_cnn_vision.py --samples 1200 --epochs 40 --dataset /tmp/flag_crops.npz
 python train_policy.py --generations 4 --population 10 --episode-seconds 15
 ```
 
@@ -536,5 +543,12 @@ python export_to_firmware.py               # writes headers + manifest, verifies
   for `SWARM_STATE_AUTONOMOUS_SWARM`; override with
   `-DFC_TRAINED_POLICY_SCENARIO="hunt_autonomous"` or disable with
   `-DFC_USE_TRAINED_POLICY=0`.
+- White-flag CNN: `python3 tools/export_cnn_to_firmware.py` writes
+  `firmware/cam/include/edge_cnn_data.h` (weights, normalization, threshold,
+  checksum) and host-verifies `edge_cnn.cpp` against numpy. On the CAM the CNN
+  is enabled by `MissionTargetPacket.target_type = TARGET_TYPE_CNN_FLAG (4)`
+  (server: `SWARM_TARGET_TYPE=cnn_flag`, which defaults the HSV window to the
+  achromatic white mask). If the model is missing/disabled the detector falls
+  back to the plain HSV path.
 - Manifest: `sim/models/export/deploy_manifest.json` (git-ignored).
 - Details, feature table and transfer caveats: see [`docs/SIMULATION_AND_TRAINING.md`](../docs/SIMULATION_AND_TRAINING.md) §4.5.

@@ -79,6 +79,7 @@ from protocol import (
     SWARM_TOF_REAR,
     SWARM_TOF_RIGHT,
     TARGET_CFG_FLAG_ENABLED,
+    TARGET_TYPE_CNN_FLAG,
     TARGET_TYPE_HSV_COLOR,
     TELEM_FLAG_AUTONOMOUS,
     TELEM_FLAG_EMERGENCY,
@@ -1103,7 +1104,7 @@ class VirtualDrone:
         small = cv2.resize(frame_bgr, (half_w, half_h), interpolation=cv2.INTER_NEAREST)
         hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
         m = self.mission
-        if m.target_type == TARGET_TYPE_HSV_COLOR:
+        if m.target_type in (TARGET_TYPE_HSV_COLOR, TARGET_TYPE_CNN_FLAG):
             if m.h_min <= m.h_max:
                 mask = cv2.inRange(
                     hsv,

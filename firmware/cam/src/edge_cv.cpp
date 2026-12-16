@@ -44,6 +44,7 @@ bool EdgeCv::begin() {
         return false;
     }
     memset(grid_, 0, grid_bytes);
+    cnn_.begin();
     setDefaults();
     begun_ = true;
     return true;
@@ -110,7 +111,8 @@ bool EdgeCv::pixelMatches(uint8_t h, uint8_t s, uint8_t v) const {
         return false;
     }
     switch (params_.target_type) {
-    case TARGET_TYPE_HSV_COLOR: {
+    case TARGET_TYPE_HSV_COLOR:
+    case TARGET_TYPE_CNN_FLAG: {
         if (s < params_.s_min || s > params_.s_max) {
             return false;
         }
@@ -137,6 +139,8 @@ EdgeDetection EdgeCv::detectRgb565(const uint8_t *buf, uint16_t width, uint16_t 
     if ((params_.flags & TARGET_CFG_FLAG_ENABLED) == 0) {
         return result;
     }
+    const bool use_cnn = params_.target_type == TARGET_TYPE_CNN_FLAG &&
+                         cnn_.available();
 
     uint16_t gw = (uint16_t)(width / kStride);
     uint16_t gh = (uint16_t)(height / kStride);
@@ -223,11 +227,30 @@ EdgeDetection EdgeCv::detectRgb565(const uint8_t *buf, uint16_t width, uint16_t 
                                               ? 0
                                               : (count * 100u) / bbox_cells;
             uint8_t confidence = (uint8_t)(fill_percent > 100u ? 100u : fill_percent);
-            if (confidence < params_.min_confidence) {
-                continue;
-            }
+            const uint16_t cand_bx = (uint16_t)(min_x * kStride);
+            const uint16_t cand_by = (uint16_t)(min_y * kStride);
+            const uint16_t cand_bw = (uint16_t)((max_x - min_x + 1) * kStride);
+            const uint16_t cand_bh = (uint16_t)((max_y - min_y + 1) * kStride);
 
-            const uint32_t score = area_px * (uint32_t)(confidence + 1);
+            uint32_t score;
+            if (use_cnn) {
+                const float prob = cnn_.scoreRgb565(buf, width, height,
+                                                    cand_bx, cand_by,
+                                                    cand_bw, cand_bh);
+                if (prob < EDGE_CNN_THRESHOLD) {
+                    continue;
+                }
+                confidence = (uint8_t)clampf(prob * 100.0f + 0.5f, 0.0f, 100.0f);
+                if (confidence < params_.min_confidence) {
+                    continue;
+                }
+                score = (uint32_t)(prob * 1000000.0f) + area_px;
+            } else {
+                if (confidence < params_.min_confidence) {
+                    continue;
+                }
+                score = area_px * (uint32_t)(confidence + 1);
+            }
             if (score <= best_score) {
                 continue;
             }
@@ -245,10 +268,10 @@ EdgeDetection EdgeCv::detectRgb565(const uint8_t *buf, uint16_t width, uint16_t 
             result.cy = clampf((fy - half_h) / half_h, -1.0f, 1.0f);
             result.area_px = area_px;
             result.confidence = confidence;
-            result.bbox_x = (uint16_t)(min_x * kStride);
-            result.bbox_y = (uint16_t)(min_y * kStride);
-            result.bbox_w = (uint16_t)((max_x - min_x + 1) * kStride);
-            result.bbox_h = (uint16_t)((max_y - min_y + 1) * kStride);
+            result.bbox_x = cand_bx;
+            result.bbox_y = cand_by;
+            result.bbox_w = cand_bw;
+            result.bbox_h = cand_bh;
 
             if (params_.target_width_mm > 0 && result.bbox_w > 0) {
                 float dist = ((float)params_.target_width_mm * kFocalLengthPx) /
