@@ -214,6 +214,7 @@ class HudDashboard:
         free = set(omap.free_cells)
         walls = set(omap.wall_cells)
         poses = omap.poses() if hasattr(omap, "poses") else {}
+        opps = list(getattr(self.coordinator, "opponents", {}).values())
         cells = list(free) + list(walls)
         if not cells:
             cv2.putText(tile, "MAP: waiting for telemetry...",
@@ -223,9 +224,11 @@ class HudDashboard:
 
         cell_m = max(1e-3, float(omap.cell_m))
         xs = [c[0] for c in cells] + [
-            int(math.floor(p[0] / cell_m)) for p in poses.values()]
+            int(math.floor(p[0] / cell_m)) for p in poses.values()] + [
+            int(math.floor(o["x"] / cell_m)) for o in opps]
         ys = [c[1] for c in cells] + [
-            int(math.floor(p[1] / cell_m)) for p in poses.values()]
+            int(math.floor(p[1] / cell_m)) for p in poses.values()] + [
+            int(math.floor(o["y"] / cell_m)) for o in opps]
         min_x, max_x = min(xs) - 1, max(xs) + 1
         min_y, max_y = min(ys) - 1, max(ys) + 1
         plot_x0, plot_y0 = 10, 26
@@ -276,6 +279,19 @@ class HudDashboard:
             cv2.putText(tile, f"d{did}", (px + 5, py - 5),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.35, color, 1, cv2.LINE_AA)
 
+        for opp in opps:
+            px, py = to_px(opp["x"] / cell_m, opp["y"] / cell_m)
+            flags = int(opp.get("flags", 0))
+            if flags & 1:
+                color = (0, 0, 255)
+            elif flags & 2:
+                color = (0, 200, 255)
+            else:
+                color = (160, 160, 160)
+            cv2.drawMarker(tile, (px, py), color, cv2.MARKER_TRIANGLE_UP, 9, 2)
+            cv2.putText(tile, f"E{opp['id']}", (px + 6, py + 12),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.35, color, 1, cv2.LINE_AA)
+
         summary = omap.summary() if hasattr(omap, "summary") else {}
         legend_y = th - 28
         cv2.rectangle(tile, (8, legend_y - 6), (16, legend_y), (52, 78, 52), -1)
@@ -286,6 +302,10 @@ class HudDashboard:
                     0.36, (200, 200, 200), 1, cv2.LINE_AA)
         cv2.circle(tile, (124, legend_y - 3), 3, (0, 255, 0), -1)
         cv2.putText(tile, "drone", (132, legend_y), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.36, (200, 200, 200), 1, cv2.LINE_AA)
+        cv2.drawMarker(tile, (190, legend_y - 3), (0, 0, 255),
+                       cv2.MARKER_TRIANGLE_UP, 7, 2)
+        cv2.putText(tile, "enemy", (198, legend_y), cv2.FONT_HERSHEY_SIMPLEX,
                     0.36, (200, 200, 200), 1, cv2.LINE_AA)
         cv2.putText(
             tile,

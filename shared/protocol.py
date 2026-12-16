@@ -24,6 +24,10 @@ SWARM_MAGIC_RELAY = 0x5357524C
 SWARM_MAGIC_MISSION_TARGET = 0x53574D54
 SWARM_MAGIC_SWARM_MISSION = 0x53574D53
 SWARM_MAGIC_IR_FRAME = 0x53574946
+# SITL-only scenario feed (simulator -> server): opponent positions for the
+# command-centre map. Not used on real hardware.
+SWARM_MAGIC_SIM_OPPONENTS = 0x53574F50
+SWARM_SIM_OPPONENTS_MAX = 32
 
 SWARM_UDP_PORT_VIDEO = 5600
 SWARM_UDP_PORT_TELEM = 5601
@@ -842,3 +846,50 @@ def verify_auth_tag(key: bytes, packet: bytes, tag: bytes) -> bool:
     if len(tag) != SWARM_AUTH_TAG_LEN:
         return False
     return hmac.compare_digest(compute_auth_tag(key, packet), tag)
+
+
+# ---------------------------------------------------------------------------
+# SITL scenario feed: opponent positions for the command-centre map
+# <magic:4> <version:1> <count:1> then count * <x_cm:i16> <y_cm:i16>
+# <flags:u8> <mannequin_id:u8>; coordinates are relative to the launch centre.
+# ---------------------------------------------------------------------------
+
+def _clamp_i16(value: int) -> int:
+    return max(-32768, min(32767, int(value)))
+
+
+def pack_sim_opponents(opponents: Iterable[Tuple[int, float, float, int]]) -> bytes:
+    items = list(opponents)[:SWARM_SIM_OPPONENTS_MAX]
+    out = bytearray(struct.pack("<IBB", SWARM_MAGIC_SIM_OPPONENTS,
+                                SWARM_VERSION, len(items)))
+    for mannequin_id, x_m, y_m, flags in items:
+        out += struct.pack(
+            "<hhBB",
+            _clamp_i16(int(round(float(x_m) * 100.0))),
+            _clamp_i16(int(round(float(y_m) * 100.0))),
+            int(flags) & 0xFF,
+            int(mannequin_id) & 0xFF,
+        )
+    return bytes(out)
+
+
+def unpack_sim_opponents(data: bytes) -> List[dict]:
+    if len(data) < 6:
+        raise ValueError("sim opponents packet too short")
+    magic, version, count = struct.unpack_from("<IBB", data, 0)
+    if magic != SWARM_MAGIC_SIM_OPPONENTS or version != SWARM_VERSION:
+        raise ValueError("bad sim opponents header")
+    if count > SWARM_SIM_OPPONENTS_MAX or len(data) != 6 + count * 6:
+        raise ValueError("bad sim opponents size")
+    out: List[dict] = []
+    offset = 6
+    for _ in range(count):
+        x_cm, y_cm, flags, mannequin_id = struct.unpack_from("<hhBB", data, offset)
+        offset += 6
+        out.append({
+            "id": int(mannequin_id),
+            "x": x_cm / 100.0,
+            "y": y_cm / 100.0,
+            "flags": int(flags),
+        })
+    return out

@@ -171,10 +171,13 @@ class Config:
     # Dynamic CamConfig values
     search_fps: int = _env_int("SWARM_SEARCH_FPS", 7)
     search_quality: int = _env_int("SWARM_SEARCH_QUALITY", 18)
-    search_frame_size: int = CAM_FRAME_SIZE_VGA
+    search_frame_size: int = _env_int("SWARM_SEARCH_FRAME_SIZE", CAM_FRAME_SIZE_VGA)
     track_fps: int = _env_int("SWARM_TRACK_FPS", 28)
     track_quality: int = _env_int("SWARM_TRACK_QUALITY", 12)
-    track_frame_size: int = CAM_FRAME_SIZE_VGA
+    track_frame_size: int = _env_int("SWARM_TRACK_FRAME_SIZE", CAM_FRAME_SIZE_VGA)
+    # Demo/bench convenience: automatically arm connected drones after a delay.
+    auto_arm: bool = os.environ.get("SWARM_AUTO_ARM", "0") == "1"
+    auto_arm_delay_s: float = _env_float("SWARM_AUTO_ARM_DELAY", 2.0)
 
     cam_config_period_s: float = _env_float("SWARM_CAM_CONFIG_PERIOD", 2.0)
     mission_sync_period_s: float = _env_float("SWARM_MISSION_PERIOD", 2.0)

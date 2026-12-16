@@ -18,6 +18,7 @@ from protocol import (
     SWARM_MAGIC_BEACON,
     SWARM_MAGIC_CAM_STATUS,
     SWARM_MAGIC_RELAY,
+    SWARM_MAGIC_SIM_OPPONENTS,
     SWARM_MAGIC_SWARM_MISSION,
     SWARM_MAGIC_TELEM,
     SWARM_RELAY_KIND_CAM_STATUS,
@@ -177,6 +178,9 @@ class NetworkEngine:
         elif magic == SWARM_MAGIC_SWARM_MISSION and len(data) == 32:
             if self.on_swarm_packet is not None:
                 self.on_swarm_packet("mission", data, addr)
+        elif magic == SWARM_MAGIC_SIM_OPPONENTS:
+            if self.on_swarm_packet is not None:
+                self.on_swarm_packet("opponents", data, addr)
 
     def _handle_relay(self, info: dict, addr: Tuple[str, int]) -> None:
         kind = info.get("kind")

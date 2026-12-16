@@ -108,6 +108,7 @@ from protocol import (
     SWARM_UDP_PORT_CTRL,
     SWARM_UDP_PORT_TELEM,
     SWARM_UDP_PORT_VIDEO,
+    pack_sim_opponents,
     VIDEO_FLAG_KEYFRAME,
 )
 
@@ -663,6 +664,7 @@ def run_simulation(args: argparse.Namespace) -> int:
     frame_times: Dict[int, Deque[float]] = {did: deque(maxlen=512) for did in drone_ids}
     speed_ema: Dict[int, float] = {did: 0.0 for did in drone_ids}
     next_telemetry_sim = {did: start_wall + i * 0.002 for i, did in enumerate(drone_ids)}
+    next_opponents_sim = start_wall + 0.2
     next_video = {did: start_wall + i * 0.013 for i, did in enumerate(drone_ids)}
     next_cam_status = {did: start_wall + 0.4 + i * 0.05 for i, did in enumerate(drone_ids)}
     next_debug = start_wall
@@ -947,6 +949,22 @@ def run_simulation(args: argparse.Namespace) -> int:
                             next_telemetry_sim[did] = sim_now + 0.02
                             pkt, raw = drone.make_telemetry(sim_now)
                             bridge.client(did).send_telemetry(pkt)
+                    if training is not None and sim_now >= next_opponents_sim:
+                        next_opponents_sim = sim_now + 0.2
+                        lx, ly = maze.start_center
+                        items = []
+                        for mq in training.mannequins:
+                            flags = 1 if training.is_threat(mq) else 0
+                            if mq.surrendered:
+                                flags |= 2
+                            if getattr(mq, "down", False):
+                                flags |= 4
+                            items.append((mq.mannequin_id, mq.x - lx,
+                                          mq.y - ly, flags))
+                        client_net = bridge.clients.get(drone_ids[0])
+                        if client_net is not None:
+                            client_net.send_raw_telemetry(
+                                pack_sim_opponents(items))
                     accum -= PHYSICS_DT
                     substeps += 1
                 except Exception as exc:

@@ -199,6 +199,8 @@ class SwarmCoordinator:
         # Link watchdog: lost drones and pending recon requests.
         self.lost_drones: Dict[int, dict] = {}
         self.recon_requests: List[dict] = []
+        # SITL scenario feed: opponent markers on the command-centre map.
+        self.opponents: Dict[int, dict] = {}
 
     # -------------------------------------------------------------- registry
     def _ensure_drone(self, drone_id: int, ip: str = "") -> DroneState:
@@ -409,8 +411,31 @@ class SwarmCoordinator:
                 self.lost_drones.pop(did, None)
                 log.info("Drone %d link recovered", did)
 
+    def update_opponents(self, items: List[dict], now: float) -> None:
+        for item in items:
+            try:
+                oid = int(item.get("id", 0))
+                self.opponents[oid] = {
+                    "id": oid,
+                    "x": float(item["x"]),
+                    "y": float(item["y"]),
+                    "flags": int(item.get("flags", 0)),
+                    "ts": now,
+                }
+            except (KeyError, TypeError, ValueError):
+                continue
+
+    def expire_opponents(self, now: float, ttl_s: float = 1.5) -> None:
+        for oid in [k for k, v in self.opponents.items()
+                    if now - float(v.get("ts", 0.0)) > ttl_s]:
+            self.opponents.pop(oid, None)
+
     def map_summary(self) -> dict:
-        return self.map.summary() if self.map is not None else {}
+        if self.map is None:
+            return {}
+        out = self.map.summary()
+        out["enemies"] = len(self.opponents)
+        return out
 
     def save_map(self) -> bool:
         """Persist the map (e.g. after the one-time deployment setup)."""

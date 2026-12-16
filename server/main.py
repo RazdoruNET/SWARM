@@ -20,6 +20,7 @@ from protocol import (
     MISSION_FLAG_TARGET_FOUND,
     SwarmBeaconPacket,
     SwarmMissionPacket,
+    unpack_sim_opponents,
 )
 
 try:
@@ -134,6 +135,8 @@ class SwarmServerApp:
         self.frame_processor: Optional[FrameProcessor] = None
         self.stop_event: Optional[asyncio.Event] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._auto_arm_since: Optional[float] = None
+        self._auto_armed = False
 
     # ------------------------------------------------------------- callbacks
     def _on_video(self, data: bytes, addr: Tuple[str, int]) -> None:
@@ -181,6 +184,9 @@ class SwarmServerApp:
                         if d.ip and d.ip != addr[0]:
                             return
                         d.last_packet_time = now
+            elif kind == "opponents":
+                self.coordinator.update_opponents(
+                    unpack_sim_opponents(data), now)
         except ValueError:
             return
 
@@ -208,6 +214,18 @@ class SwarmServerApp:
             self.assembler.expire(now)
             self.coordinator.expire_detections(now)
             self.coordinator.expire_links(now)
+            self.coordinator.expire_opponents(now)
+            if self.cfg.auto_arm and not self._auto_armed:
+                active = self.coordinator.active_drones(now)
+                if active:
+                    if self._auto_arm_since is None:
+                        self._auto_arm_since = now
+                    elif now - self._auto_arm_since >= self.cfg.auto_arm_delay_s:
+                        self.coordinator.arm_all()
+                        self._auto_armed = True
+                        log.info("Auto-arm: %d drone(s) armed", len(active))
+                else:
+                    self._auto_arm_since = None
             if now >= next_log:
                 next_log = now + 5.0
                 self.coordinator.maybe_save_map()
@@ -315,6 +333,10 @@ def parse_args(argv=None):
     parser.add_argument("--no-hud", action="store_true", help="disable OpenCV HUD")
     parser.add_argument("--map-file", default=None,
                         help="override SWARM_MAP_FILE (prebuilt map JSON)")
+    parser.add_argument("--auto-arm", action="store_true",
+                        help="arm all connected drones automatically after a delay")
+    parser.add_argument("--auto-arm-delay", type=float, default=None,
+                        help="seconds to wait after drones connect before auto-arm")
     parser.add_argument("--log-level", default="INFO", help="logging level")
     return parser.parse_args(argv)
 
@@ -334,6 +356,10 @@ def main(argv=None) -> int:
         cfg.hud_enabled = False
     if args.map_file:
         cfg.map_file = args.map_file
+    if args.auto_arm:
+        cfg.auto_arm = True
+    if args.auto_arm_delay is not None:
+        cfg.auto_arm_delay_s = args.auto_arm_delay
 
     app = SwarmServerApp(cfg)
     try:

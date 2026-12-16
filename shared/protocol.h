@@ -25,6 +25,8 @@ extern "C" {
 #define SWARM_MAGIC_MISSION_TARGET    0x53574D54UL  /* "SWMT"  */
 #define SWARM_MAGIC_SWARM_MISSION     0x53574D53UL  /* "SWMS"  */
 #define SWARM_MAGIC_IR_FRAME          0x53574946UL  /* "SWIF"  */
+#define SWARM_MAGIC_SIM_OPPONENTS     0x53574F50UL  /* "SWOP" SITL scenario feed */
+#define SWARM_SIM_OPPONENTS_MAX       32u
 
 #define SWARM_UDP_PORT_VIDEO          5600u
 #define SWARM_UDP_PORT_TELEM          5601u
