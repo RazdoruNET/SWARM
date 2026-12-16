@@ -114,10 +114,25 @@ exit cleanly; `kill -9`/window close keeps everything completed so far.
 
 ```bash
 python train_all_cycle.py                      # infinite; 30 min per location
+python train_all_cycle.py --show               # + PyBullet viewer window with HUD
 python train_all_cycle.py --population 6 --elites 2 --episode-seconds 8
 python train_all_cycle.py --fresh              # reset cycle state and start over
-# stop: Ctrl+C / SIGTERM / kill -9 — state is already on disk; rerun to resume
+# stop: Ctrl+C / SIGTERM / close the viewer window / kill -9 — state is on disk; rerun to resume
 ```
+
+**Live visualization (`--show`).** Opens a PyBullet 3D window with a top-down
+camera (ceiling hidden) that plays every training episode: each CEM candidate,
+then the validation run of the new policy vs the current policy, and finally
+a replay of the **generation result** (the selected/kept policy) with the
+outcome banner. A 4-line HUD overlay shows: scenario/location/generation/
+stage (CANDIDATE k/N, VALIDATE NEW/CURRENT, FINAL RESULT ACCEPTED/KEPT),
+live sim time, reward and episode counters (hits, breaches, flags, walls,
+gun hits, pyro hits, or PVO intercepts/impacts for the pvo stage), train best,
+followed by step/scenario/location indexes and the countdown to the next
+30-minute location rotation. Closing the viewer window stops the cycle safely
+and saves state; without `--show` the cycle runs headless (GUI rendering makes
+each generation ~5-6× slower than headless, which is still real-time-like to
+watch).
 
 Artifacts: `models/cycle/cycle_history.csv`, `cycle_state.json` (includes PID
 and current scenario/location), `checkpoint_*.npz`, `policy_*.npz`; the console
