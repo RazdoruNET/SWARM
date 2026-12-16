@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import time
 from typing import Dict, Optional
 
@@ -44,6 +45,9 @@ class HudDashboard:
         self.window_name = "SWARM HUD"
         self._window_created = False
         self._last_render = 0.0
+        self._show_map = bool(getattr(cfg, "hud_show_map", True))
+        self._snapshot_path = os.environ.get("SWARM_HUD_SNAPSHOT", "")
+        self._last_snapshot = 0.0
         self.quit_requested = False
 
     def _ensure_window(self) -> None:
@@ -154,6 +158,104 @@ class HudDashboard:
         self._draw_radar(tile, tof, tw - 60, th - 72)
         return tile
 
+    def _render_map_tile(self, now: float):
+        """Top-down map built by the drones (free cells, walls, drone poses)."""
+        tw, th = self.cfg.hud_tile_width, self.cfg.hud_tile_height
+        tile = np.zeros((th, tw, 3), dtype=np.uint8)
+        tile[:] = (16, 18, 22)
+        cv2.putText(tile, "SWARM MAP (ToF + dead reckoning)", (8, 18),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.46, (230, 230, 230), 1, cv2.LINE_AA)
+        omap = getattr(self.coordinator, "map", None)
+        if omap is None:
+            cv2.putText(tile, "MAP DISABLED (SWARM_MAP=0)",
+                        (tw // 2 - 140, th // 2), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.5, (120, 120, 120), 1, cv2.LINE_AA)
+            return tile
+        free = set(omap.free_cells)
+        walls = set(omap.wall_cells)
+        poses = omap.poses() if hasattr(omap, "poses") else {}
+        cells = list(free) + list(walls)
+        if not cells:
+            cv2.putText(tile, "MAP: waiting for telemetry...",
+                        (tw // 2 - 140, th // 2), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.5, (140, 140, 140), 1, cv2.LINE_AA)
+            return tile
+
+        cell_m = max(1e-3, float(omap.cell_m))
+        xs = [c[0] for c in cells] + [
+            int(math.floor(p[0] / cell_m)) for p in poses.values()]
+        ys = [c[1] for c in cells] + [
+            int(math.floor(p[1] / cell_m)) for p in poses.values()]
+        min_x, max_x = min(xs) - 1, max(xs) + 1
+        min_y, max_y = min(ys) - 1, max(ys) + 1
+        plot_x0, plot_y0 = 10, 26
+        plot_w, plot_h = tw - 20, th - 56
+        span_x = max(1, max_x - min_x + 1)
+        span_y = max(1, max_y - min_y + 1)
+        scale = min(plot_w / float(span_x), plot_h / float(span_y))
+        used_w, used_h = span_x * scale, span_y * scale
+        ox = plot_x0 + (plot_w - used_w) * 0.5
+        oy = plot_y0 + (plot_h - used_h) * 0.5
+
+        def to_px(cx: float, cy: float):
+            px = int(round(ox + (cx - min_x + 0.5) * scale))
+            py = int(round(oy + used_h - (cy - min_y + 0.5) * scale))
+            return px, py
+
+        for gx in range(min_x, max_x + 1):
+            x1, y1 = to_px(gx, min_y)
+            x2, y2 = to_px(gx, max_y)
+            cv2.line(tile, (x1, y1), (x2, y2), (38, 40, 46), 1)
+        for gy in range(min_y, max_y + 1):
+            x1, y1 = to_px(min_x, gy)
+            x2, y2 = to_px(max_x, gy)
+            cv2.line(tile, (x1, y1), (x2, y2), (38, 40, 46), 1)
+
+        half = max(1.0, scale * 0.5 - max(1.0, scale * 0.12))
+        for c in free:
+            px, py = to_px(*c)
+            cv2.rectangle(tile, (int(px - half), int(py - half)),
+                          (int(px + half), int(py + half)), (52, 78, 52), -1)
+        for c in walls:
+            px, py = to_px(*c)
+            cv2.rectangle(tile, (int(px - half), int(py - half)),
+                          (int(px + half), int(py + half)), (0, 140, 255), -1)
+
+        for did, (wx, wy) in poses.items():
+            px, py = to_px(wx / cell_m, wy / cell_m)
+            drone = self.coordinator.drones.get(did)
+            selected = did == self.coordinator.selected_drone_id
+            color = (0, 255, 255) if selected else (0, 255, 0)
+            cv2.circle(tile, (px, py), 4, color, -1)
+            yaw = drone.yaw_deg if drone is not None else 0.0
+            psi = math.radians(yaw)
+            fx, fy = math.cos(psi), -math.sin(psi)
+            reach = max(8.0, scale * 0.7)
+            cv2.line(tile, (px, py),
+                     (int(px + fx * reach), int(py - fy * reach)), color, 2)
+            cv2.putText(tile, f"d{did}", (px + 5, py - 5),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.35, color, 1, cv2.LINE_AA)
+
+        summary = omap.summary() if hasattr(omap, "summary") else {}
+        legend_y = th - 28
+        cv2.rectangle(tile, (8, legend_y - 6), (16, legend_y), (52, 78, 52), -1)
+        cv2.putText(tile, "free", (20, legend_y), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.36, (200, 200, 200), 1, cv2.LINE_AA)
+        cv2.rectangle(tile, (66, legend_y - 6), (74, legend_y), (0, 140, 255), -1)
+        cv2.putText(tile, "wall", (78, legend_y), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.36, (200, 200, 200), 1, cv2.LINE_AA)
+        cv2.circle(tile, (124, legend_y - 3), 3, (0, 255, 0), -1)
+        cv2.putText(tile, "drone", (132, legend_y), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.36, (200, 200, 200), 1, cv2.LINE_AA)
+        cv2.putText(
+            tile,
+            f"cells={summary.get('known_cells', 0)} "
+            f"area={summary.get('known_area_m2', 0.0):.1f}m2",
+            (tw - 178, legend_y), cv2.FONT_HERSHEY_SIMPLEX,
+            0.36, (200, 200, 200), 1, cv2.LINE_AA)
+        cv2.rectangle(tile, (1, 1), (tw - 2, th - 2), (90, 90, 120), 2)
+        return tile
+
     def render(self, frames: Dict[int, object], now: Optional[float] = None):
         if now is None:
             now = time.monotonic()
@@ -171,6 +273,8 @@ class HudDashboard:
             frame = frames.get(drone.drone_id)
             selected = drone.drone_id == self.coordinator.selected_drone_id
             tiles.append(self._render_tile(drone, frame, idx, now, selected))
+        if self._show_map:
+            tiles.append(self._render_map_tile(now))
         if not tiles:
             tile = np.zeros((self.cfg.hud_tile_height, self.cfg.hud_tile_width, 3), dtype=np.uint8)
             cv2.putText(tile, "WAITING FOR DRONES...", (40, tile.shape[0] // 2),
@@ -186,9 +290,15 @@ class HudDashboard:
             r, c = divmod(i, cols)
             mosaic[r * th:(r + 1) * th, c * tw:(c + 1) * tw] = tile
         help_text = ("KEYS: A=ARM all  D=DISARM all  S=toggle selected  SPACE=ESTOP  "
-                     "R=autonomous  L=LAND  N/1-9=select  0=clear  Q=quit")
+                     "R=autonomous  L=LAND  N/1-9=select  M=map  0=clear  Q=quit")
         cv2.putText(mosaic, help_text, (8, mosaic.shape[0] - 28),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1, cv2.LINE_AA)
+        if self._snapshot_path and (now - self._last_snapshot) >= 1.0:
+            self._last_snapshot = now
+            try:
+                cv2.imwrite(self._snapshot_path, mosaic)
+            except Exception:
+                pass
         try:
             cv2.imshow(self.window_name, mosaic)
         except cv2.error as exc:
@@ -231,6 +341,8 @@ class HudDashboard:
             coord.land()
         elif key == ord('n'):
             coord.cycle_selected()
+        elif key in (ord('m'), ord('M')):
+            self._show_map = not self._show_map
         elif key == ord('0'):
             coord.set_selected_drone(None)
         elif ord('1') <= key <= ord('9'):

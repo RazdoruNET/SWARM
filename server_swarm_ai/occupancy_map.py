@@ -42,6 +42,9 @@ class OccupancyMap:
     def pose(self, drone_id: int) -> Tuple[float, float]:
         return self._pose.get(drone_id, (0.0, 0.0))
 
+    def poses(self) -> Dict[int, Tuple[float, float]]:
+        return dict(self._pose)
+
     def _cell(self, x: float, y: float) -> Cell:
         return (int(math.floor(x / self.cell_m)),
                 int(math.floor(y / self.cell_m)))
@@ -94,8 +97,10 @@ class OccupancyMap:
             if hit and i == steps:
                 self.wall_cells.add(cell)
                 self.free_cells.discard(cell)
-            elif cell not in self.wall_cells:
+            else:
+                # Free evidence along a ray supersedes a stale wall mark.
                 self.free_cells.add(cell)
+                self.wall_cells.discard(cell)
             last_cell = cell
 
     def summary(self) -> dict:

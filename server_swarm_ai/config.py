@@ -191,6 +191,7 @@ class Config:
 
     # ------------------------------------------------------------------- HUD
     hud_enabled: bool = os.environ.get("SWARM_HUD", "1") != "0"
+    hud_show_map: bool = os.environ.get("SWARM_HUD_MAP", "1") != "0"
     hud_fps: float = _env_float("SWARM_HUD_FPS", 20.0)
     hud_tile_width: int = _env_int("SWARM_HUD_TILE_W", 480)
     hud_tile_height: int = _env_int("SWARM_HUD_TILE_H", 360)

@@ -524,11 +524,15 @@ class SwarmMind:
         pool = [c for c in unknown if c in own] or unknown
         cur = self._clamp_cell(self.maze.point_to_cell(
             drone.position[0], drone.position[1]))
+        # A cell the drone is physically occupying is mapped even if its
+        # centre lies outside the forward camera cone.
+        self._map_seen.add(cur)
         goal = min(pool, key=lambda c: (self._path_len(cur, c), c))
         st = self._routes.setdefault(did, {})
         reached = self._navigate(did, drone, goal, None, now, allow_chase=False)
         if reached and st.get("arrived_goal") != goal:
             st["arrived_goal"] = goal
+            self._map_seen.add(goal)
             self.stats["mapping_cycles"] += 1
         drone.training_assess = False
         drone.autonomous_role = SWARM_ROLE_AUTONOMOUS_MAPPING
