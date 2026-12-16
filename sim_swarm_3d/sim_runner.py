@@ -76,6 +76,7 @@ if str(_SHARED) not in sys.path:
 from maze_builder import Maze, MazeBuilder
 from sim_net_bridge import SwarmNetBridge
 from training_scenario import TrainingScenario
+from air_defense import PvoScenario
 from swarm_intellect import SwarmConfig, SwarmMind
 from swarm_radio import SwarmRadio
 from virtual_drone import (
@@ -179,6 +180,18 @@ def parse_args(argv=None) -> argparse.Namespace:
                          "loop (enables the PYRO-RUN attack)")
     ap.add_argument("--payload-drones", type=int, default=None,
                     help="how many drones carry the pyro payload (default all)")
+    ap.add_argument("--shooters", type=int, default=0,
+                    help="number of armed mannequins that open gunfire bursts "
+                         "on the drones (enables fire-suppression evasion)")
+    ap.add_argument("--no-evade", action="store_true",
+                    help="disable evasive manoeuvres under fire (comparison)")
+    ap.add_argument("--pvo", action="store_true",
+                    help="air-defence scenario: the PVO complex intercepts "
+                         "waves of enemy kamikaze drones attacking the core")
+    ap.add_argument("--pvo-enemies", type=int, default=4,
+                    help="enemy kamikaze drones per wave in --pvo mode (default 4)")
+    ap.add_argument("--pvo-range", type=float, default=26.0,
+                    help="PVO radar / engagement range in metres (default 26)")
     ap.add_argument("--dead-hand", action="store_true",
                     help="start with the mothership offline: the swarm fights "
                          "autonomously on ESP-NOW consensus (dead-hand mode)")
@@ -262,6 +275,12 @@ def run_simulation(args: argparse.Namespace) -> int:
     if args.server or args.no_opponents:
         args.training = False
         args.assault = False
+    elif args.pvo:
+        args.training = False
+        args.assault = False
+        args.standalone = True
+        if args.drones is None:
+            args.drones = 3
     elif not args.training:
         # Default startup: opponents scene (building assault in progress).
         args.assault = True
@@ -393,6 +412,8 @@ def run_simulation(args: argparse.Namespace) -> int:
                 "intercepted", "breaches", "mothership_online", "swarm_leader",
                 "sprint_launches", "last_hit_speed_mps", "max_hit_speed_mps",
                 "pyro_launches", "pyro_detonations", "pyro_hits",
+                "gun_shots", "gun_hits", "evasions",
+                "pvo_enemies", "pvo_intercepts", "pvo_impacts",
             ])
         except OSError as exc:
             log.warning("Cannot open CSV log %s: %s", args.csv_log, exc)
@@ -452,6 +473,8 @@ def run_simulation(args: argparse.Namespace) -> int:
             assault=args.assault,
             assault_headstart=args.assault_headstart,
             ram_sprint=not args.no_ram_sprint,
+            shooters=args.shooters,
+            evade=not args.no_evade,
         )
         # The training autopilot supplies the target; disable the HSV cube
         # detector and hide the normal target cube below the floor.
@@ -467,6 +490,12 @@ def run_simulation(args: argparse.Namespace) -> int:
             print(f"[payload] pyrotechnic charge installed on {len(carriers)} "
                   f"drone(s): {carriers}")
         print(f"[training] {training.status_text()}")
+
+    pvo: Optional[PvoScenario] = None
+    if args.pvo:
+        pvo = PvoScenario(client, maze, rng=random.Random(2024),
+                          enemies=args.pvo_enemies, radar_range=args.pvo_range)
+        print(f"[pvo] {pvo.status_text()}")
 
     # ---------------------------------------- swarm intellect / dead-hand mode
     swarm_cfg_path = args.swarm_model
@@ -679,12 +708,18 @@ def run_simulation(args: argparse.Namespace) -> int:
             else:
                 print(f"[KEY W] Mannequin #{mq.mannequin_id} drops weapon "
                       f"and raises WHITE FLAG")
+        elif key in (ord('f'), ord('F')) and training is not None:
+            training.enemy_fire_enabled = not training.enemy_fire_enabled
+            print(f"[KEY F] Enemy gunfire "
+                  f"{'ON' if training.enemy_fire_enabled else 'OFF'}")
         elif key in (ord('r'), ord('R')):
             respawn_swarm(now)
             if training is not None:
                 training._guidance.clear()
                 if training.assault:
                     training.reset_assault(now)
+            if pvo is not None:
+                pvo.reset(now)
             print("[KEY R] Swarm respawned at launch room")
         elif key in (ord('c'), ord('C')):
             idx = drone_ids.index(selected_id)
@@ -765,8 +800,11 @@ def run_simulation(args: argparse.Namespace) -> int:
                             sim_now >= start_wall + dead_hand_at):
                         dead_hand_done = True
                         set_mothership(False, sim_now)
+                    if pvo is not None:
+                        pvo.update_motion(sim_now, PHYSICS_DT)
                     if training is not None:
                         training.update_motion(sim_now, PHYSICS_DT)
+                        training.update_fire(sim_now, drones.values())
                         if mothership_online:
                             for did, drone in drones.items():
                                 training.guide_drone(drone, sim_now)
@@ -812,6 +850,8 @@ def run_simulation(args: argparse.Namespace) -> int:
                     metrics["swarm_text"] = swarm_mind.status_text()
                 else:
                     metrics["swarm_text"] = ""
+            if pvo is not None:
+                metrics["pvo_text"] = pvo.status_text()
             for did, drone in drones.items():
                 drone._read_pose()
                 if drone.state in (SWARM_STATE_ARMED, SWARM_STATE_AUTONOMOUS_SWARM):
@@ -892,6 +932,19 @@ def run_simulation(args: argparse.Namespace) -> int:
                                 replaceItemUniqueId=ids[i], physicsClientId=client)
                         except Exception:
                             pass
+                # Gunfire tracers and PVO missile trails (short-lived lines).
+                extra_lines = []
+                if training is not None:
+                    extra_lines.extend(training.debug_lines(sim_now))
+                if pvo is not None:
+                    extra_lines.extend(pvo.debug_lines(sim_now))
+                for a, b, col in extra_lines[:64]:
+                    try:
+                        p.addUserDebugLine(
+                            a, b, [float(col[0]), float(col[1]), float(col[2])],
+                            lineWidth=2.5, lifeTime=0.16, physicsClientId=client)
+                    except Exception:
+                        pass
 
             # 8. Observer camera + overlay.
             if gui:
@@ -1015,6 +1068,13 @@ def run_simulation(args: argparse.Namespace) -> int:
                             "" if training is None else training.pyro_launches,
                             "" if training is None else training.pyro_detonations,
                             "" if training is None else training.pyro_hits,
+                            "" if training is None else training.gun_shots,
+                            "" if training is None else training.gun_hits,
+                            "" if training is None else training.evasions,
+                            ("" if pvo is None else
+                             sum(1 for e in pvo.enemies if e.alive)),
+                            "" if pvo is None else pvo.intercepts,
+                            "" if pvo is None else pvo.impacts,
                         ])
                     try:
                         csv_file.flush()
@@ -1104,6 +1164,8 @@ def build_overlay(args, maze: Maze, drones: Dict[int, VirtualDrone], selected_id
         lines.append(str(metrics["training_text"]))
     if metrics.get("swarm_text"):
         lines.append(str(metrics["swarm_text"]))
+    if metrics.get("pvo_text"):
+        lines.append(str(metrics["pvo_text"]))
     return "\n".join(lines)
 
 
@@ -1136,6 +1198,8 @@ def print_console_stats(args, maze: Maze, drones: Dict[int, VirtualDrone],
         print(f"  {metrics['training_text']}")
     if metrics.get("swarm_text"):
         print(f"  {metrics['swarm_text']}")
+    if metrics.get("pvo_text"):
+        print(f"  {metrics['pvo_text']}")
     if final:
         for did in sorted(drones):
             d = drones[did]

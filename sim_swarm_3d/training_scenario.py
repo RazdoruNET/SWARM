@@ -50,6 +50,21 @@ PYRO_DETONATE_PLANE_M = 0.12
 PYRO_FLIGHT_TIMEOUT_S = 2.5
 PYRO_BLAST_RADIUS_M = 1.6
 
+# Enemy gunfire suppression (--shooters N): some armed mannequins fire bursts
+# at the drones; incoming rounds are detected as suppression which triggers
+# evasive manoeuvring on the targeted drone.
+GUN_RANGE_M = 14.0
+GUN_BURST_SHOTS = 4
+GUN_SHOT_INTERVAL_S = 0.11
+GUN_BURST_COOLDOWN_S = 1.5
+GUN_ROUND_SPEED_MPS = 180.0
+GUN_DISPERSION_M = 0.35
+GUN_HIT_RADIUS_M = 0.20
+GUN_SUPPRESS_NEAR_M = 1.6
+GUN_TRACK_TAU_S = 0.42
+GUN_OBS_DELAY_S = 0.45
+TRACER_LIFE_S = 0.16
+
 
 def _wrap_angle(angle: float) -> float:
     while angle > 180.0:
@@ -94,6 +109,20 @@ class Mannequin:
     start_dist_m: float = 0.0
     down: bool = False
     down_until: float = 0.0
+    shooter: bool = False
+    fire_cooldown: float = 0.0
+    burst_left: int = 0
+    burst_next: float = 0.0
+    track_id: int = 0
+    track_x: float = 0.0
+    track_y: float = 0.0
+    track_z: float = 0.0
+    track_vx: float = 0.0
+    track_vy: float = 0.0
+    track_vz: float = 0.0
+    track_time: float = 0.0
+    track_hist: List[Tuple[float, Tuple[float, float, float],
+                           Tuple[float, float, float]]] = field(default_factory=list)
 
 
 class TrainingScenario:
@@ -105,7 +134,9 @@ class TrainingScenario:
                  surrender_distance: float = 2.0,
                  assault: bool = False,
                  assault_headstart: float = 0.35,
-                 ram_sprint: bool = True) -> None:
+                 ram_sprint: bool = True,
+                 shooters: int = 0,
+                 evade: bool = True) -> None:
         self.client = client
         self.maze = maze
         self.rng = rng or random.Random(4242)
@@ -121,6 +152,15 @@ class TrainingScenario:
         self.pyro_detonations = 0
         self.pyro_hits = 0
         self._blasts: List[Tuple[int, float]] = []
+        self.evade_enabled = bool(evade)
+        self.enemy_fire_enabled = int(shooters) > 0
+        self.shooter_count = max(0, int(shooters))
+        self.gun_shots = 0
+        self.gun_hits = 0
+        self.suppressed_events = 0
+        self.evasions = 0
+        self.tracers: List[Tuple[Tuple[float, float, float],
+                                 Tuple[float, float, float], float]] = []
         self.mothership_online = True
         self.patrol_paused = False
         self.armed_hits = 0
@@ -188,6 +228,10 @@ class TrainingScenario:
 
         if self.assault:
             self._create_objective_marker()
+        if self.shooter_count > 0:
+            armed = [m for m in self.mannequins if m.armed]
+            for mq in armed[:self.shooter_count]:
+                mq.shooter = True
         self._guidance: Dict[int, Dict[str, object]] = {}
         self._selected = 0
 
@@ -316,6 +360,15 @@ class TrainingScenario:
         self.pyro_launches = 0
         self.pyro_detonations = 0
         self.pyro_hits = 0
+        self.gun_shots = 0
+        self.gun_hits = 0
+        self.suppressed_events = 0
+        self.evasions = 0
+        self.tracers.clear()
+        for mq in self.mannequins:
+            mq.burst_left = 0
+            mq.fire_cooldown = 0.0
+            mq.track_id = 0
         for body_id, _ in self._blasts:
             try:
                 p.removeBody(body_id, physicsClientId=self.client)
@@ -845,6 +898,188 @@ class TrainingScenario:
             print(f"[TRAINING] PYRO-LOOP d{drone.drone_id} at {dist:.1f} m "
                   f"v={speed:.1f} m/s", flush=True)
 
+    def _muzzle_pos(self, mq: Mannequin) -> Tuple[float, float, float]:
+        wx, wy = self._local_to_world(mq, 0.46, -0.16)
+        return (wx, wy, 1.05)
+
+    def _suppress_drone(self, drone, mq: Mannequin, sim_now: float) -> None:
+        """Drone detects incoming fire and starts evasive manoeuvring."""
+        if hasattr(drone, "is_evading") and drone.is_evading(sim_now):
+            return
+        self.suppressed_events += 1
+        if not self.evade_enabled:
+            return
+        if hasattr(drone, "trigger_evasion") and drone.trigger_evasion(sim_now):
+            self.evasions += 1
+            print(f"[FIRE] d{drone.drone_id} detects gunfire from mannequin "
+                  f"#{mq.mannequin_id} -> EVASIVE MANOEUVRE", flush=True)
+
+    def _select_gun_target(self, mq: Mannequin, drones):
+        best = None
+        best_dist = 1e18
+        mx, my, mz = self._muzzle_pos(mq)
+        for d in drones:
+            dist = math.sqrt((d.position[0] - mx) ** 2 +
+                             (d.position[1] - my) ** 2 +
+                             (d.position[2] - mz) ** 2)
+            if dist > GUN_RANGE_M or dist < 0.8:
+                continue
+            try:
+                res = p.rayTest([mx, my, mz], list(d.position),
+                                physicsClientId=self.client)
+            except Exception:
+                res = []
+            if res and res[0][0] not in (-1, d.body_id):
+                continue
+            if dist < best_dist:
+                best_dist = dist
+                best = d
+        return best, best_dist
+
+    def update_fire(self, sim_now: float, drones) -> None:
+        """Enemy gunfire bursts and suppression detection (--shooters N)."""
+        if self.tracers:
+            self.tracers = [t for t in self.tracers if t[2] >= sim_now]
+        if not self.enemy_fire_enabled:
+            return
+        drones = list(drones)
+        if not drones:
+            return
+        for mq in self.mannequins:
+            if not mq.shooter or not self.is_threat(mq):
+                mq.burst_left = 0
+                mq.track_id = 0
+                mq.track_hist.clear()
+                continue
+            # Continuous target tracking (also between bursts) so the gunner
+            # has a full delayed-observation history when it fires.
+            target = next((d for d in drones
+                           if d.drone_id == mq.track_id), None)
+            if target is not None:
+                mx, my, mz = self._muzzle_pos(mq)
+                seen = False
+                try:
+                    res = p.rayTest([mx, my, mz], list(target.position),
+                                    physicsClientId=self.client)
+                    seen = (not res) or res[0][0] in (-1, target.body_id)
+                except Exception:
+                    seen = True
+                dist = math.sqrt((target.position[0] - mx) ** 2 +
+                                 (target.position[1] - my) ** 2 +
+                                 (target.position[2] - mz) ** 2)
+                if (not seen or dist > GUN_RANGE_M or dist < 0.8):
+                    target = None
+            if target is None:
+                target, best_dist = self._select_gun_target(mq, drones)
+                if target is None:
+                    mq.track_id = 0
+                    mq.burst_left = 0
+                    mq.track_hist.clear()
+                    continue
+                mq.track_id = target.drone_id
+                mq.track_hist.clear()
+            else:
+                best_dist = math.sqrt(
+                    (target.position[0] - self._muzzle_pos(mq)[0]) ** 2 +
+                    (target.position[1] - self._muzzle_pos(mq)[1]) ** 2 +
+                    (target.position[2] - self._muzzle_pos(mq)[2]) ** 2)
+            mq.track_hist.append((sim_now, tuple(target.position),
+                                  tuple(target.velocity)))
+            cutoff = sim_now - 1.5
+            if mq.track_hist and mq.track_hist[0][0] < cutoff:
+                mq.track_hist = [h for h in mq.track_hist if h[0] >= cutoff]
+            if mq.burst_left > 0:
+                if sim_now >= mq.burst_next:
+                    self._fire_shot(mq, sim_now, drones)
+                    mq.burst_left -= 1
+                    mq.burst_next = sim_now + GUN_SHOT_INTERVAL_S
+                    if mq.burst_left <= 0:
+                        mq.fire_cooldown = sim_now + GUN_BURST_COOLDOWN_S
+                continue
+            if sim_now < mq.fire_cooldown:
+                continue
+            mq.yaw_rad = math.atan2(target.position[1] - mq.y,
+                                    target.position[0] - mq.x)
+            self._sync_accessories(mq)
+            mq.burst_left = GUN_BURST_SHOTS
+            mq.burst_next = sim_now
+            mq.fire_cooldown = (sim_now + GUN_BURST_SHOTS * GUN_SHOT_INTERVAL_S
+                                + GUN_BURST_COOLDOWN_S)
+            print(f"[FIRE] mannequin #{mq.mannequin_id} opens fire on "
+                  f"d{target.drone_id} at {best_dist:.1f} m", flush=True)
+
+    def _fire_shot(self, mq: Mannequin, sim_now: float, drones) -> None:
+        target = next((d for d in drones if d.drone_id == mq.track_id), None)
+        if target is None:
+            mq.burst_left = 0
+            return
+        # Gunner extrapolates from a delayed observation: steady flight is
+        # predicted correctly, but acceleration (jinking) over the reaction
+        # delay turns into a growing aim error.
+        obs_t = sim_now - GUN_OBS_DELAY_S
+        sample = None
+        for h in mq.track_hist:
+            if h[0] <= obs_t:
+                sample = h
+            else:
+                break
+        if sample is None:
+            sample = mq.track_hist[0] if mq.track_hist else (
+                sim_now, tuple(target.position), tuple(target.velocity))
+        sample_t, sample_pos, sample_vel = sample
+        mx, my, mz = self._muzzle_pos(mq)
+        dist = math.sqrt((target.position[0] - mx) ** 2 +
+                         (target.position[1] - my) ** 2 +
+                         (target.position[2] - mz) ** 2)
+        horizon = max(0.0, sim_now - sample_t) + dist / GUN_ROUND_SPEED_MPS
+        px = sample_pos[0] + sample_vel[0] * horizon
+        py = sample_pos[1] + sample_vel[1] * horizon
+        pz = sample_pos[2] + sample_vel[2] * horizon
+        sigma = GUN_DISPERSION_M * (1.0 + dist / 30.0)
+        px += self.rng.gauss(0.0, sigma)
+        py += self.rng.gauss(0.0, sigma)
+        pz += self.rng.gauss(0.0, sigma * 0.7)
+        dx, dy, dz = px - mx, py - my, pz - mz
+        norm = math.sqrt(dx * dx + dy * dy + dz * dz) or 1.0
+        dirx, diry, dirz = dx / norm, dy / norm, dz / norm
+        far = mx + dirx * 40.0, my + diry * 40.0, mz + dirz * 40.0
+        end = None
+        try:
+            res = p.rayTest([mx, my, mz], list(far), physicsClientId=self.client)
+            if res and res[0][0] >= 0 and res[0][0] != target.body_id:
+                frac = float(res[0][2])
+                end = (mx + dirx * 40.0 * frac, my + diry * 40.0 * frac,
+                       mz + dirz * 40.0 * frac)
+        except Exception:
+            pass
+        if end is None:
+            end = (mx + dirx * GUN_RANGE_M, my + diry * GUN_RANGE_M,
+                   mz + dirz * GUN_RANGE_M)
+        self.gun_shots += 1
+        self.tracers.append(((mx, my, mz), end, sim_now + TRACER_LIFE_S))
+        for d in drones:
+            rx = d.position[0] - mx
+            ry = d.position[1] - my
+            rz = d.position[2] - mz
+            along = rx * dirx + ry * diry + rz * dirz
+            if along <= 0.0:
+                continue
+            miss = math.sqrt(max(0.0, rx * rx + ry * ry + rz * rz - along * along))
+            if miss <= GUN_HIT_RADIUS_M:
+                self.gun_hits += 1
+                print(f"[FIRE] mannequin #{mq.mannequin_id} HIT d{d.drone_id} "
+                      f"(miss={miss:.2f} m) total={self.gun_hits}", flush=True)
+            if miss <= GUN_SUPPRESS_NEAR_M:
+                self._suppress_drone(d, mq, sim_now)
+
+    def debug_lines(self, sim_now: float):
+        """Active tracers for the 3D debug-line renderer."""
+        out = []
+        for start, end, expire in self.tracers:
+            if expire >= sim_now:
+                out.append((start, end, (1.0, 0.55, 0.05)))
+        return out
+
     def update_pyro(self, sim_now: float, drones) -> None:
         """Detonate released pyrotechnic payloads and expire blast visuals."""
         if self._blasts:
@@ -1188,4 +1423,8 @@ class TrainingScenario:
                      f"threat_progress={progress * 100.0:.0f}% ")
         text += f"mothership={'ON' if self.mothership_online else 'OFFLINE'} "
         text += f"patrol={'PAUSED' if self.patrol_paused else 'ON'}"
+        if self.enemy_fire_enabled or self.gun_shots > 0:
+            text += (f" fire={'ON' if self.enemy_fire_enabled else 'OFF'} "
+                     f"shots={self.gun_shots} gun_hits={self.gun_hits} "
+                     f"evades={self.evasions}")
         return text

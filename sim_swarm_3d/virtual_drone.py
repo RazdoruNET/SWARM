@@ -113,6 +113,9 @@ PAYLOAD_LOOP_THROTTLE = 700.0
 PAYLOAD_LOOP_INVERTED_THROTTLE = 120.0
 PAYLOAD_APPROACH_TILT_DEG = 30.0
 PAYLOAD_APPROACH_ALT_MM = 1300.0
+# Fire suppression evasion: after detecting incoming fire the drone jinks
+# (serpentine roll/pitch/yaw + altitude changes) for a few seconds.
+EVASION_DURATION_S = 2.4
 
 BUMPER_D0_MM = 450.0
 BUMPER_D_MIN_MM = 30.0
@@ -672,6 +675,11 @@ class VirtualDrone:
         self.payload_loop_active = False
         self.payload_loop_start = 0.0
         self.payload_loop_angle = 0.0
+        # Fire-suppression evasion state.
+        self.evading_until = -1e9
+        self.evasion_start = -1e9
+        self.evasion_events = 0
+        self._now = 0.0
         self.policy_weights = None       # learned linear defense policy (3 x 10)
         self.white_flag = WhiteFlagDetection()
         self.dead_hand = False
@@ -1338,9 +1346,44 @@ class VirtualDrone:
         throttle_cmd = self._autonomous_altitude_throttle(dt, 500.0)
         return roll_sp, pitch_sp, yaw_sp, throttle_cmd
 
+    def _evasion_guidance(self, dt: float) -> Tuple[float, float, float, float]:
+        """Unpredictable jinking while under fire: alt, heading, speed change."""
+        t = self._now - self.evasion_start
+        seed = 0.7 * self.drone_id
+        tau2 = 2.0 * math.pi
+        # Square-ish lateral/vertical jinks at ~0.5-0.9 Hz (the rate limit
+        # turns the tanh edges into fast bank reversals) so the airframe
+        # really moves sideways/up-down and breaks the shooter's lead.
+        roll_sp = 34.0 * math.tanh(4.0 * math.sin(tau2 * 0.85 * t + seed))
+        pitch_sp = (-6.0 + 18.0 * math.tanh(
+            4.0 * math.sin(tau2 * 0.65 * t + seed * 0.7 + 1.0)))
+        yaw_sp = 90.0 * math.tanh(3.0 * math.sin(tau2 * 0.50 * t + seed + 2.0))
+        alt_mm = 800.0 + 300.0 * math.tanh(
+            3.0 * math.sin(tau2 * 0.75 * t + 1.1 + seed))
+        throttle_cmd = self._autonomous_altitude_throttle(dt, alt_mm)
+        return (_clamp(roll_sp, -36.0, 36.0),
+                _clamp(pitch_sp, -26.0, 26.0),
+                _clamp(yaw_sp, -140.0, 140.0),
+                throttle_cmd)
+
+    def trigger_evasion(self, now: float,
+                        duration: float = EVASION_DURATION_S) -> bool:
+        """Start/refresh evasive manoeuvring after incoming fire detection."""
+        fresh = now >= self.evading_until - 0.05
+        if fresh:
+            self.evasion_start = now
+        self.evading_until = max(self.evading_until, now + duration)
+        return fresh
+
+    def is_evading(self, now: Optional[float] = None) -> bool:
+        t = self._now if now is None else now
+        return t < self.evading_until
+
     def _training_guidance(self, dt: float, target: Tuple[float, float, float]
                            ) -> Tuple[float, float, float, float]:
         """Velocity/waypoint autopilot used by the mannequin training scenario."""
+        if self._now < self.evading_until:
+            return self._evasion_guidance(dt)
         tx, ty, _tz = target
         dx = tx - self.position[0]
         dy = ty - self.position[1]
@@ -1457,6 +1500,7 @@ class VirtualDrone:
     def step_control(self, now: float, dt: float, radio=None,
                      target_pos: Optional[Tuple[float, float, float]] = None) -> None:
         self._read_pose()
+        self._now = now
         if (now - self.last_tof_time) >= TOF_UPDATE_PERIOD_S:
             self.update_tof(now)
         self._read_pose()
@@ -1902,6 +1946,9 @@ class VirtualDrone:
         self.payload_released = False
         self.payload_detonated = False
         self.payload_release_time = -1e9
+        self.evading_until = -1e9
+        self.evasion_start = -1e9
+        self.evasion_events = 0
         self._read_pose()
         self.update_tof(now)
         if self.payload_installed:
