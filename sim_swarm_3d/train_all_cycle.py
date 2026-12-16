@@ -1,0 +1,758 @@
+#!/usr/bin/env python3
+"""Continuous all-scenario training cycle with rotating locations.
+
+Runs forever (until the process is closed / Ctrl+C) and cycles through every
+combat training scenario one after another:
+
+1. ``assault_guided``      - building-defence assault, central mothership guidance;
+2. ``assault_autonomous``  - same assault in dead-hand mode (SwarmMind, no mothership);
+3. ``assault_fire``        - assault under enemy gunfire (--shooters 2, evasion active);
+4. ``assault_payload``     - assault with the pyrotechnic toss payload;
+5. ``hunt_guided``         - patrol/hunt vs armed mannequins (guided);
+6. ``hunt_autonomous``     - patrol/hunt in dead-hand mode;
+7. ``pvo``                 - air-defence benchmark (PVO turret vs kamikaze waves).
+
+The location (procedural scene) rotates every ``--location-seconds`` (default
+1800 s = 30 minutes) through apartment / stairwell / entrance / outdoor /
+parking / labyrinth_1 / labyrinth_2.
+
+Every scenario is optimised with the Cross-Entropy Method on the onboard
+linear defence policy (10 features -> 3 commands).  Results are written
+incrementally and crash-safely: after every single generation the CEM
+checkpoint, policy weights, state JSON and history CSV are flushed + fsync'd
+and replaced atomically, so even a hard kill (power loss / SIGKILL) keeps all
+completed generations and the next launch resumes exactly where it stopped.
+
+Usage:
+    python train_all_cycle.py                       # forever, 30 min per location
+    python train_all_cycle.py --location-seconds 1800 --population 6
+    python train_all_cycle.py --fresh               # reset the cycle state
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import io
+import json
+import os
+import random
+import signal
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+import numpy as np
+import pybullet as p
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+_SHARED = _HERE.parent / "shared"
+if str(_SHARED) not in sys.path:
+    sys.path.insert(0, str(_SHARED))
+
+from air_defense import PvoScenario
+from maze_builder import MazeBuilder
+from swarm_intellect import SwarmConfig, SwarmMind
+from swarm_radio import SwarmRadio
+from train_policy import default_policy_weights
+from training_scenario import TrainingScenario
+from virtual_drone import VirtualDrone, load_white_flag_classifier
+
+PHYSICS_DT = 0.01
+POLICY_SHAPE = (3, 10)
+ROW_BOUNDS = [(-40.0, 40.0), (-40.0, 40.0), (-260.0, 260.0)]
+
+
+@dataclass
+class ScenarioSpec:
+    key: str
+    regime: str                    # guided / autonomous / pvo
+    assault: bool = True
+    shooters: int = 0
+    payload_drones: int = 0
+    mannequins: Optional[int] = None
+    armed_ratio: float = 1.0
+    surrender_distance: float = 2.0
+    canonical: Optional[str] = None   # canonical policy file updated on improvement
+    description: str = ""
+
+
+SCENARIOS: List[ScenarioSpec] = [
+    ScenarioSpec("assault_guided", "guided", canonical="policy_guided.npz",
+                 description="guided building-defence assault"),
+    ScenarioSpec("assault_autonomous", "autonomous", canonical="policy_autonomous.npz",
+                 description="dead-hand autonomous assault"),
+    ScenarioSpec("assault_fire", "guided", shooters=2,
+                 description="assault under gunfire (evasion active)"),
+    ScenarioSpec("assault_payload", "guided", payload_drones=1,
+                 description="assault with pyrotechnic toss payload"),
+    ScenarioSpec("hunt_guided", "guided", assault=False, mannequins=4,
+                 armed_ratio=0.75, description="hunt armed mannequins (guided)"),
+    ScenarioSpec("hunt_autonomous", "autonomous", assault=False, mannequins=4,
+                 armed_ratio=0.75, description="hunt armed mannequins (dead-hand)"),
+    ScenarioSpec("pvo", "pvo", description="PVO air-defence benchmark"),
+]
+
+LOCATIONS: List[dict] = [
+    {"name": "apartment",   "scene": "apartment",   "seed": 11, "mannequins": 5, "speed": 0.70, "headstart": 0.35},
+    {"name": "stairwell",   "scene": "stairwell",   "seed": 22, "mannequins": 4, "speed": 0.80, "headstart": 0.30},
+    {"name": "entrance",    "scene": "entrance",    "seed": 33, "mannequins": 5, "speed": 0.85, "headstart": 0.35},
+    {"name": "outdoor",     "scene": "outdoor",     "seed": 44, "mannequins": 6, "speed": 0.75, "headstart": 0.35},
+    {"name": "parking",     "scene": "parking",     "seed": 55, "mannequins": 5, "speed": 0.90, "headstart": 0.30},
+    {"name": "labyrinth_1", "scene": "labyrinth_1", "seed": 7,  "mannequins": 5, "speed": 0.75, "headstart": 0.35},
+    {"name": "labyrinth_2", "scene": "labyrinth_2", "seed": 23, "mannequins": 5, "speed": 0.75, "headstart": 0.35},
+]
+
+HISTORY_FIELDS = [
+    "timestamp", "elapsed_s", "step", "scenario", "regime", "location",
+    "generation", "train_best", "train_mean", "val_candidate", "val_current",
+    "accepted", "intercepted", "breaches", "walls", "flags",
+    "gun_shots", "gun_hits", "evasions",
+    "pyro_launches", "pyro_detonations", "pyro_hits",
+    "pvo_intercepts", "pvo_impacts", "episode_seconds", "wall_s",
+]
+
+_STOP = False
+
+
+def _on_signal(signum, _frame) -> None:
+    global _STOP
+    _STOP = True
+    print(f"[cycle] signal {signum} received: finishing current step and "
+          f"saving state ...", flush=True)
+
+
+def stop_requested() -> bool:
+    return _STOP
+
+
+def clip_weights(W: np.ndarray) -> np.ndarray:
+    W = np.asarray(W, dtype=np.float64).reshape(POLICY_SHAPE).copy()
+    for row, (lo, hi) in enumerate(ROW_BOUNDS):
+        W[row] = np.clip(W[row], lo, hi)
+    return W
+
+
+# --------------------------------------------------------------- crash-safety
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+    try:
+        dir_fd = os.open(str(path.parent), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except Exception:
+        pass
+
+
+def save_npz_atomic(path: Path, **arrays) -> None:
+    buf = io.BytesIO()
+    np.savez(buf, **arrays)
+    atomic_write_bytes(path, buf.getvalue())
+
+
+def save_json_atomic(path: Path, obj: dict) -> None:
+    data = json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8")
+    atomic_write_bytes(path, data)
+
+
+def _repair_history(path: Path) -> None:
+    """Drop a possibly truncated last line left by an abrupt kill."""
+    if not path.exists():
+        return
+    try:
+        data = path.read_bytes()
+        if data and not data.endswith(b"\n"):
+            idx = data.rfind(b"\n")
+            path.write_bytes(data[:idx + 1] if idx >= 0 else b"")
+    except Exception:
+        pass
+
+
+def append_history(path: Path, row: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    new_file = not path.exists() or path.stat().st_size == 0
+    with open(path, "a", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=HISTORY_FIELDS,
+                                extrasaction="ignore")
+        if new_file:
+            writer.writeheader()
+            fh.flush()
+            os.fsync(fh.fileno())
+        writer.writerow(row)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+# ------------------------------------------------------------------- episodes
+def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
+                swarm_cfg: SwarmConfig, *, duration: float = 8.0,
+                drones: int = 5, seed_offset: int = 0,
+                render_fpv: bool = True,
+                stop_check: Optional[Callable[[], bool]] = None
+                ) -> Optional[Dict[str, float]]:
+    scene = cond["scene"]
+    seed = int(cond["seed"]) + int(seed_offset)
+    client = p.connect(p.DIRECT)
+    try:
+        p.setGravity(0.0, 0.0, -9.81, physicsClientId=client)
+        p.setTimeStep(PHYSICS_DT, physicsClientId=client)
+        p.setPhysicsEngineParameter(
+            fixedTimeStep=PHYSICS_DT, numSolverIterations=50, numSubSteps=1,
+            physicsClientId=client)
+        maze = MazeBuilder(client).build(scene, seed=seed)
+        for bid in (maze.wall_ids | maze.obstacle_ids):
+            try:
+                p.changeDynamics(bid, -1, restitution=0.45,
+                                 lateralFriction=0.55, physicsClientId=client)
+            except Exception:
+                pass
+        for bid in maze.floor_ids:
+            try:
+                p.changeDynamics(bid, -1, restitution=0.15,
+                                 lateralFriction=0.7, physicsClientId=client)
+            except Exception:
+                pass
+        for bid in (maze.wall_ids | maze.obstacle_ids | maze.floor_ids):
+            try:
+                p.setCollisionFilterGroupMask(bid, -1, 1, 5, physicsClientId=client)
+            except Exception:
+                pass
+        if maze.target_id is not None:
+            try:
+                p.setCollisionFilterGroupMask(maze.target_id, -1, 1, 5,
+                                              physicsClientId=client)
+            except Exception:
+                pass
+        count = int(spec.mannequins or cond["mannequins"])
+        sc = TrainingScenario(
+            client, maze, rng=random.Random(seed * 13 + 5),
+            count=count, armed_ratio=spec.armed_ratio,
+            mannequin_speed=float(cond["speed"]),
+            surrender_distance=spec.surrender_distance,
+            assault=spec.assault,
+            assault_headstart=float(cond["headstart"]),
+            ram_sprint=True, shooters=spec.shooters, evade=True)
+        maze.set_target_position((0.0, 0.0, -10.0))
+        spawn = maze.spawn_positions(drones)
+        drone_list: List[VirtualDrone] = []
+        for i in range(drones):
+            d = VirtualDrone(i + 1, client, spawn[i],
+                             random_seed=(i + 1) * 7919 + maze.seed)
+            d.mission.flags = 0
+            if weights is not None:
+                d.policy_weights = np.asarray(weights, dtype=np.float64).copy()
+            d.force_autonomous(0.0)
+            drone_list.append(d)
+        if spec.payload_drones > 0:
+            for d in drone_list[:max(0, spec.payload_drones)]:
+                d.install_pyro_payload()
+        drones_map = {d.drone_id: d for d in drone_list}
+
+        mind: Optional[SwarmMind] = None
+        radio = SwarmRadio(range_m=8.0)
+        if spec.regime == "autonomous":
+            sc.mothership_online = False
+            mind = SwarmMind(maze, sc, list(drones_map.keys()),
+                             launch_xy=maze.start_center, config=swarm_cfg)
+            for d in drone_list:
+                d.force_dead_hand(0.0)
+
+        renderer = p.ER_TINY_RENDERER
+        t = 0.0
+        next_fpv = 0.0
+        while t < duration:
+            if stop_check is not None and stop_check():
+                return None
+            t += PHYSICS_DT
+            sc.update_motion(t, PHYSICS_DT)
+            sc.update_fire(t, drone_list)
+            if spec.regime == "guided":
+                for d in drone_list:
+                    sc.guide_drone(d, t)
+            else:
+                sc.update_surrender(t, drone_list)
+                if mind is not None:
+                    mind.update(t, PHYSICS_DT, drones_map, radio)
+            for d in drone_list:
+                d.step_control(t, PHYSICS_DT, None, (0.0, 0.0, -10.0))
+            p.stepSimulation(physicsClientId=client)
+            for d in drone_list:
+                sc.check_hits(d, t)
+                d.update_contacts(maze, t)
+            sc.update_pyro(t, drone_list)
+            if render_fpv and t >= next_fpv:
+                for d in drone_list:
+                    if d.training_assess and not d.white_flag.found:
+                        frame = d.render_fpv(320, 240, renderer=renderer)
+                        if frame is not None:
+                            d.process_camera_frame(frame, t)
+                            sc.observe_white_flag(d, t)
+                            next_fpv = t + 0.2
+            if sc.breaches >= 4:
+                break
+
+        walls = float(sum(d.wall_touches for d in drone_list))
+        flags = float(sc.white_flag_recognitions)
+        hits = float(sc.intercepted if spec.assault else sc.armed_hits)
+        breaches = float(sc.breaches if spec.assault else 0.0)
+        reward = (15.0 * hits - 25.0 * breaches - 0.3 * walls + 20.0 * flags
+                  - 0.8 * float(sc.gun_hits) + 4.0 * float(sc.pyro_hits))
+        return {
+            "reward": float(reward),
+            "intercepted": hits,
+            "breaches": breaches,
+            "walls": walls,
+            "flags": flags,
+            "gun_shots": float(sc.gun_shots),
+            "gun_hits": float(sc.gun_hits),
+            "evasions": float(sc.evasions),
+            "pyro_launches": float(sc.pyro_launches),
+            "pyro_detonations": float(sc.pyro_detonations),
+            "pyro_hits": float(sc.pyro_hits),
+            "time": float(t),
+        }
+    finally:
+        try:
+            p.disconnect(physicsClientId=client)
+        except Exception:
+            pass
+
+
+def run_pvo_episode(cond: dict, enemies: int, duration: float = 25.0,
+                    seed_offset: int = 0,
+                    stop_check: Optional[Callable[[], bool]] = None
+                    ) -> Optional[Dict[str, float]]:
+    seed = int(cond["seed"]) + int(seed_offset)
+    client = p.connect(p.DIRECT)
+    try:
+        p.setGravity(0.0, 0.0, -9.81, physicsClientId=client)
+        p.setTimeStep(PHYSICS_DT, physicsClientId=client)
+        p.setPhysicsEngineParameter(
+            fixedTimeStep=PHYSICS_DT, numSolverIterations=50, numSubSteps=1,
+            physicsClientId=client)
+        maze = MazeBuilder(client).build(cond["scene"], seed=seed)
+        pvo = PvoScenario(client, maze, rng=random.Random(seed * 3 + 1),
+                          enemies=enemies)
+        t = 0.0
+        while t < duration:
+            if stop_check is not None and stop_check():
+                return None
+            t += PHYSICS_DT
+            pvo.update_motion(t, PHYSICS_DT)
+            p.stepSimulation(physicsClientId=client)
+        return {
+            "reward": float(10.0 * pvo.intercepts - 10.0 * pvo.impacts),
+            "pvo_intercepts": float(pvo.intercepts),
+            "pvo_impacts": float(pvo.impacts),
+            "pvo_fired": float(pvo.missiles_fired),
+            "time": float(t),
+        }
+    finally:
+        try:
+            p.disconnect(physicsClientId=client)
+        except Exception:
+            pass
+
+
+# --------------------------------------------------------------- persistence
+def load_state(path: Path) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+
+
+def load_scenario_checkpoint(path: Path) -> Optional[dict]:
+    if not path.exists():
+        return None
+    try:
+        data = np.load(str(path))
+        out = {
+            "mean": clip_weights(data["mean"]),
+            "sigma": np.asarray(data["sigma"], dtype=np.float64).reshape(POLICY_SHAPE),
+            "generation": int(data["generation"]),
+            "best_reward": float(data["best_reward"]),
+            "best_weights": clip_weights(data["best_weights"]),
+        }
+        if "policy_weights" in data.files:
+            out["policy_weights"] = clip_weights(data["policy_weights"])
+        else:
+            out["policy_weights"] = out["mean"].copy()
+        if "policy_val_reward" in data.files:
+            out["policy_val_reward"] = float(data["policy_val_reward"])
+        return out
+    except Exception as exc:
+        print(f"[cycle] cannot read checkpoint {path.name}: {exc}; "
+              f"will start this scenario from the base policy", flush=True)
+        return None
+
+
+def load_base_policy(models_dir: Path, regime: str) -> np.ndarray:
+    names = (["policy_guided.npz", "defense_policy.npz"] if regime == "guided"
+             else ["policy_autonomous.npz", "policy_guided.npz", "defense_policy.npz"])
+    for name in names:
+        path = models_dir / name
+        if path.exists():
+            try:
+                w = np.load(str(path))["weights"]
+                if w.shape == POLICY_SHAPE:
+                    print(f"[cycle] base policy for {regime}: {path.name}", flush=True)
+                    return clip_weights(w)
+            except Exception:
+                pass
+    print(f"[cycle] base policy for {regime}: built-in heuristic", flush=True)
+    return clip_weights(default_policy_weights())
+
+
+def save_policy_file(path: Path, weights: np.ndarray, spec: ScenarioSpec,
+                     cond: dict, generation: int, val_reward: float) -> None:
+    save_npz_atomic(
+        path, weights=np.asarray(weights, dtype=np.float64),
+        mode=spec.regime, selected=np.array("cycle"),
+        val_reward=np.array(val_reward),
+        generation=np.array(generation),
+        location=np.array(cond["name"]),
+        scenario=np.array(spec.key))
+
+
+# --------------------------------------------------------------- CEM step
+def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
+                     swarm_cfg: SwarmConfig, scenario_index: int,
+                     models_dir: Path, elapsed_fn: Callable[[], float]
+                     ) -> Optional[dict]:
+    gen = int(ckpt["generation"]) + 1
+    mean = clip_weights(ckpt["mean"])
+    sigma = np.asarray(ckpt["sigma"], dtype=np.float64).reshape(POLICY_SHAPE)
+    best_reward = float(ckpt["best_reward"])
+    best_weights = clip_weights(ckpt["best_weights"])
+    policy_weights = clip_weights(ckpt["policy_weights"])
+    policy_val_reward = float(ckpt.get("policy_val_reward", -1e18))
+
+    rng = np.random.RandomState(
+        (args.seed * 131 + scenario_index * 1009 + gen * 37) % (2 ** 31 - 1))
+    train_cond = dict(cond)
+    train_cond["seed"] = int(cond["seed"]) + 1000 * (gen % 4) + 17
+    val_cond = dict(cond)
+    val_cond["seed"] = int(cond["seed"]) + 555
+
+    ep_kwargs = dict(duration=args.episode_seconds, drones=args.drones,
+                     stop_check=stop_requested)
+    candidates: List[np.ndarray] = [clip_weights(mean)]
+    if np.max(np.abs(policy_weights - mean)) > 1e-9:
+        candidates.append(policy_weights.copy())
+    while len(candidates) < args.population:
+        noise = sigma * rng.randn(*POLICY_SHAPE)
+        candidates.append(clip_weights(mean + noise))
+
+    t0 = time.time()
+    results: List[Dict[str, float]] = []
+    for cand in candidates:
+        stats = run_episode(spec, cand, train_cond, swarm_cfg,
+                            seed_offset=0, **ep_kwargs)
+        if stats is None:
+            return None
+        results.append(stats)
+        if stats["reward"] > best_reward:
+            best_reward = stats["reward"]
+            best_weights = cand.copy()
+
+    order = sorted(range(len(candidates)),
+                   key=lambda i: results[i]["reward"], reverse=True)
+    elites_count = max(1, min(args.elites, len(candidates)))
+    elite_weights = np.stack([candidates[i] for i in order[:elites_count]], axis=0)
+    mean = clip_weights(elite_weights.mean(axis=0))
+    sigma = np.maximum(0.15, elite_weights.std(axis=0) + 0.6 * sigma)
+    best_stats = results[order[0]]
+    mean_reward = sum(r["reward"] for r in results) / max(1, len(results))
+
+    # Validation: the new mean is accepted only if it is not worse than the
+    # previously selected policy on the same held-out episode.
+    candidate_weights = clip_weights(mean)
+    val_candidate = run_episode(spec, candidate_weights, val_cond, swarm_cfg,
+                                seed_offset=0, **ep_kwargs)
+    if val_candidate is None:
+        return None
+    val_current = run_episode(spec, policy_weights, val_cond, swarm_cfg,
+                              seed_offset=0, **ep_kwargs)
+    if val_current is None:
+        return None
+    accepted = val_candidate["reward"] >= val_current["reward"]
+    if accepted:
+        policy_weights = candidate_weights.copy()
+        policy_val_reward = float(val_candidate["reward"])
+
+    # Crash-safe persistence: checkpoint, policy, canonical model (if any).
+    cycle_dir = models_dir / "cycle"
+    save_npz_atomic(
+        cycle_dir / f"checkpoint_{spec.key}.npz",
+        mean=mean, sigma=sigma, generation=np.array(gen),
+        best_weights=best_weights, best_reward=np.array(best_reward),
+        policy_weights=policy_weights,
+        policy_val_reward=np.array(policy_val_reward),
+        location=np.array(cond["name"]))
+    save_policy_file(cycle_dir / f"policy_{spec.key}.npz", policy_weights,
+                     spec, cond, gen, policy_val_reward)
+    if spec.canonical:
+        save_policy_file(models_dir / spec.canonical, policy_weights,
+                         spec, cond, gen, policy_val_reward)
+
+    wall_s = time.time() - t0
+    print(f"[cycle] {spec.key:17s} loc={cond['name']:11s} gen={gen:4d} "
+          f"train best={best_stats['reward']:+6.1f} mean={mean_reward:+6.1f} "
+          f"val new={val_candidate['reward']:+6.1f} cur={val_current['reward']:+6.1f} "
+          f"{'ACCEPT' if accepted else 'keep'} "
+          f"(int={best_stats['intercepted']:.0f} breach={best_stats['breaches']:.0f} "
+          f"flags={best_stats['flags']:.0f} walls={best_stats['walls']:.0f} "
+          f"fire={best_stats['gun_hits']:.0f} pyro={best_stats['pyro_hits']:.0f}) "
+          f"[{wall_s:.0f}s, elapsed {elapsed_fn():.0f}s]", flush=True)
+    return {
+        "generation": gen, "mean": mean, "sigma": sigma,
+        "best_reward": best_reward, "best_weights": best_weights,
+        "policy_weights": policy_weights,
+        "policy_val_reward": policy_val_reward,
+        "row": {
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "elapsed_s": round(elapsed_fn(), 1),
+            "scenario": spec.key, "regime": spec.regime,
+            "location": cond["name"], "generation": gen,
+            "train_best": round(best_stats["reward"], 2),
+            "train_mean": round(mean_reward, 2),
+            "val_candidate": round(val_candidate["reward"], 2),
+            "val_current": round(val_current["reward"], 2),
+            "accepted": int(accepted),
+            "intercepted": int(best_stats["intercepted"]),
+            "breaches": int(best_stats["breaches"]),
+            "walls": int(best_stats["walls"]),
+            "flags": int(best_stats["flags"]),
+            "gun_shots": int(best_stats["gun_shots"]),
+            "gun_hits": int(best_stats["gun_hits"]),
+            "evasions": int(best_stats["evasions"]),
+            "pyro_launches": int(best_stats["pyro_launches"]),
+            "pyro_detonations": int(best_stats["pyro_detonations"]),
+            "pyro_hits": int(best_stats["pyro_hits"]),
+            "pvo_intercepts": "", "pvo_impacts": "",
+            "episode_seconds": round(args.episode_seconds, 1),
+            "wall_s": round(wall_s, 1),
+        },
+    }
+
+
+def run_pvo_stage(cond: dict, args, elapsed_fn: Callable[[], float]
+                  ) -> Optional[dict]:
+    t0 = time.time()
+    rows = []
+    for rep in range(3):
+        stats = run_pvo_episode(cond, args.pvo_enemies, duration=25.0,
+                                seed_offset=rep * 97,
+                                stop_check=stop_requested)
+        if stats is None:
+            return None
+        rows.append(stats)
+    avg_int = sum(r["pvo_intercepts"] for r in rows) / len(rows)
+    avg_imp = sum(r["pvo_impacts"] for r in rows) / len(rows)
+    wall_s = time.time() - t0
+    print(f"[cycle] {'pvo':17s} loc={cond['name']:11s} "
+          f"intercepts={avg_int:.1f} impacts={avg_imp:.1f} "
+          f"[{wall_s:.0f}s, elapsed {elapsed_fn():.0f}s]", flush=True)
+    return {
+        "row": {
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "elapsed_s": round(elapsed_fn(), 1),
+            "scenario": "pvo", "regime": "pvo",
+            "location": cond["name"], "generation": 0,
+            "train_best": round(10.0 * avg_int - 10.0 * avg_imp, 2),
+            "train_mean": "", "val_candidate": "", "val_current": "",
+            "accepted": "",
+            "intercepted": "", "breaches": "", "walls": "", "flags": "",
+            "gun_shots": "", "gun_hits": "", "evasions": "",
+            "pyro_launches": "", "pyro_detonations": "", "pyro_hits": "",
+            "pvo_intercepts": round(avg_int, 1),
+            "pvo_impacts": round(avg_imp, 1),
+            "episode_seconds": 25.0,
+            "wall_s": round(wall_s, 1),
+        }
+    }
+
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Continuous all-scenario training cycle with rotating locations")
+    ap.add_argument("--models-dir", default=str(_HERE / "models"))
+    ap.add_argument("--location-seconds", type=float, default=1800.0,
+                    help="seconds per location before switching scene (default 1800 = 30 min)")
+    ap.add_argument("--population", type=int, default=6)
+    ap.add_argument("--elites", type=int, default=2)
+    ap.add_argument("--episode-seconds", type=float, default=8.0)
+    ap.add_argument("--drones", type=int, default=5)
+    ap.add_argument("--pvo-enemies", type=int, default=4)
+    ap.add_argument("--seed", type=int, default=31)
+    ap.add_argument("--max-steps", type=int, default=0,
+                    help="stop after N cycle steps (0 = never, run until closed)")
+    ap.add_argument("--fresh", action="store_true",
+                    help="reset the cycle state, history and checkpoints")
+    ap.add_argument("--vision-model",
+                    default=str(_HERE / "models" / "white_flag_mlp.npz"))
+    ap.add_argument("--swarm-model",
+                    default=str(_HERE / "models" / "swarm_mind.npz"))
+    return ap.parse_args(argv)
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    models_dir = Path(args.models_dir)
+    cycle_dir = models_dir / "cycle"
+    cycle_dir.mkdir(parents=True, exist_ok=True)
+    state_path = cycle_dir / "cycle_state.json"
+    history_path = cycle_dir / "cycle_history.csv"
+    ckpt_paths = {s.key: cycle_dir / f"checkpoint_{s.key}.npz" for s in SCENARIOS}
+
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+
+    if args.fresh:
+        for pth in [state_path, history_path, *ckpt_paths.values()]:
+            try:
+                if pth.exists():
+                    pth.unlink()
+            except Exception:
+                pass
+        for pth in cycle_dir.glob("policy_*.npz"):
+            try:
+                pth.unlink()
+            except Exception:
+                pass
+        print("[cycle] --fresh: previous cycle state, history and "
+              "checkpoints removed", flush=True)
+
+    _repair_history(history_path)
+
+    if args.vision_model and Path(args.vision_model).exists():
+        if load_white_flag_classifier(args.vision_model):
+            print(f"[cycle] white-flag MLP loaded: {args.vision_model}", flush=True)
+    swarm_cfg = (SwarmConfig.load(args.swarm_model)
+                 if args.swarm_model and Path(args.swarm_model).exists()
+                 else SwarmConfig())
+    base_policies = {
+        "guided": load_base_policy(models_dir, "guided"),
+        "autonomous": load_base_policy(models_dir, "autonomous"),
+    }
+
+    state = load_state(state_path)
+    scenario_idx = int(state.get("scenario_idx", 0)) % len(SCENARIOS)
+    location_idx = int(state.get("location_idx", 0)) % len(LOCATIONS)
+    location_start_epoch = float(state.get("location_start_epoch", time.time()))
+    total_steps = int(state.get("total_steps", 0))
+    session_started = float(state.get("session_started_epoch", time.time()))
+    now = time.time()
+    if args.location_seconds > 0 and now - location_start_epoch >= args.location_seconds:
+        blocks = int((now - location_start_epoch) // args.location_seconds)
+        location_idx = (location_idx + blocks) % len(LOCATIONS)
+        location_start_epoch += blocks * args.location_seconds
+    if state:
+        print(f"[cycle] RESUMING: step={total_steps} "
+              f"scenario={SCENARIOS[scenario_idx].key} "
+              f"location={LOCATIONS[location_idx]['name']} "
+              f"(next location change in "
+              f"{max(0.0, location_start_epoch + args.location_seconds - now):.0f}s)",
+              flush=True)
+    else:
+        print(f"[cycle] starting new all-scenario training cycle: "
+              f"scenarios={[s.key for s in SCENARIOS]} "
+              f"locations={[c['name'] for c in LOCATIONS]} "
+              f"location_seconds={args.location_seconds:.0f}", flush=True)
+
+    def save_state(status: str = "running") -> None:
+        save_json_atomic(state_path, {
+            "scenario_idx": scenario_idx,
+            "location_idx": location_idx,
+            "location_start_epoch": location_start_epoch,
+            "total_steps": total_steps,
+            "session_started_epoch": session_started,
+            "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "status": status,
+            "pid": os.getpid(),
+            "scenario": SCENARIOS[scenario_idx].key,
+            "location": LOCATIONS[location_idx]["name"],
+        })
+
+    def elapsed() -> float:
+        return time.time() - session_started
+
+    save_state("started")
+    exited_cleanly = False
+    try:
+        while not stop_requested():
+            now = time.time()
+            if args.location_seconds > 0 and now - location_start_epoch >= args.location_seconds:
+                blocks = int((now - location_start_epoch) // args.location_seconds)
+                location_idx = (location_idx + blocks) % len(LOCATIONS)
+                location_start_epoch += blocks * args.location_seconds
+                print(f"[cycle] LOCATION ROTATED ({args.location_seconds:.0f}s "
+                      f"block) -> {LOCATIONS[location_idx]['name']} "
+                      f"(scene={LOCATIONS[location_idx]['scene']})", flush=True)
+                save_state()
+            spec = SCENARIOS[scenario_idx]
+            cond = LOCATIONS[location_idx]
+            print(f"[cycle] step={total_steps + 1} scenario={spec.key} "
+                  f"regime={spec.regime} location={cond['name']} "
+                  f"...", flush=True)
+            if spec.regime == "pvo":
+                result = run_pvo_stage(cond, args, elapsed)
+            else:
+                ckpt = load_scenario_checkpoint(ckpt_paths[spec.key])
+                if ckpt is None:
+                    base = base_policies.get(spec.regime, base_policies["guided"])
+                    sigma = np.zeros(POLICY_SHAPE, dtype=np.float64)
+                    sigma[0:2, :] = 1.0
+                    sigma[2, :] = 10.0
+                    ckpt = {
+                        "mean": base.copy(), "sigma": sigma, "generation": 0,
+                        "best_reward": -1e18, "best_weights": base.copy(),
+                        "policy_weights": base.copy(),
+                        "policy_val_reward": -1e18,
+                    }
+                    print(f"[cycle] {spec.key}: new training state "
+                          f"(starting from base policy)", flush=True)
+                else:
+                    print(f"[cycle] {spec.key}: resuming generation "
+                          f"{ckpt['generation']} from checkpoint", flush=True)
+                result = train_generation(spec, cond, ckpt, args, swarm_cfg,
+                                          scenario_idx, models_dir, elapsed)
+            if result is None:
+                print("[cycle] interrupted mid-step; completed previous "
+                      "generations are already saved", flush=True)
+                break
+            result["row"]["step"] = total_steps + 1
+            append_history(history_path, result["row"])
+            total_steps += 1
+            scenario_idx = (scenario_idx + 1) % len(SCENARIOS)
+            save_state()
+            if args.max_steps and total_steps >= args.max_steps:
+                print(f"[cycle] --max-steps {args.max_steps} reached", flush=True)
+                break
+        exited_cleanly = True
+    except KeyboardInterrupt:
+        exited_cleanly = True
+        print("[cycle] KeyboardInterrupt: state saved, exiting", flush=True)
+    finally:
+        save_state("stopped" if not exited_cleanly or stop_requested() else "finished")
+        print(f"[cycle] stopped at step {total_steps}; artifacts: "
+              f"{cycle_dir} (history={history_path.name})", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

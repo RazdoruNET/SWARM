@@ -32,3 +32,6 @@ sim_swarm_3d/*.mp4
 # OS files
 .DS_Store
 Thumbs.db
+
+# Continuous training cycle working dir (checkpoints, history, logs)
+sim_swarm_3d/models/cycle/

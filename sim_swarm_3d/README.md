@@ -77,6 +77,53 @@ generation counter from the checkpoint (or, if only a previous
 generation numbering).  New results are appended to the same history.
 Use `--fresh` to explicitly ignore previous state and train from scratch.
 
+## Continuous all-scenario training cycle (`train_all_cycle.py`)
+
+`train_all_cycle.py` runs **forever** (until the process/window is closed) and
+cycles through every training scenario one after another, changing the
+location every `--location-seconds` (default **1800 s = 30 min**):
+
+1. `assault_guided` — building-defence assault, mothership guidance;
+2. `assault_autonomous` — same assault in dead-hand mode (SwarmMind, ESP-NOW);
+3. `assault_fire` — assault under enemy gunfire (`--shooters 2`, evasion on);
+4. `assault_payload` — assault with the pyrotechnic toss payload;
+5. `hunt_guided` — patrol/hunt vs armed mannequins (guided);
+6. `hunt_autonomous` — patrol/hunt in dead-hand mode;
+7. `pvo` — PVO air-defence benchmark (turret vs kamikaze waves, no policy).
+
+Locations rotate through `apartment → stairwell → entrance → outdoor →
+parking → labyrinth_1 → labyrinth_2`.  Each scenario keeps its own CEM search
+state (mean/sigma/best) and a validation-protected policy; `assault_guided`
+and `assault_autonomous` also update the canonical `models/policy_guided.npz`
+/ `models/policy_autonomous.npz` when the new mean is not worse on a held-out
+episode of the current location.  Every generation logs `train best/mean`,
+`val new/cur`, `ACCEPT/keep` and the episode metrics (hits, breaches, flags,
+walls, gun hits, pyro hits, PVO intercepts).
+
+**Crash-safe persistence (survives even a hard kill / power loss):** after
+*every* single generation the script atomically replaces (write tmp → fsync →
+`os.replace`) the CEM checkpoint (`models/cycle/checkpoint_<scenario>.npz`),
+the scenario policy (`models/cycle/policy_<scenario>.npz`), the canonical
+policy (when improved) and `models/cycle/cycle_state.json`, and appends +
+fsyncs one row to `models/cycle/cycle_history.csv` (a truncated last line from
+a hard kill is repaired automatically on the next start).  The next launch
+resumes from the stored `scenario_idx`, `location_idx` (with wall-clock
+location rotation), `total_steps` and per-scenario generations — no completed
+generation is ever lost.  `SIGINT`/`SIGTERM` abort the in-flight episode and
+exit cleanly; `kill -9`/window close keeps everything completed so far.
+
+```bash
+python train_all_cycle.py                      # infinite; 30 min per location
+python train_all_cycle.py --population 6 --elites 2 --episode-seconds 8
+python train_all_cycle.py --fresh              # reset cycle state and start over
+# stop: Ctrl+C / SIGTERM / kill -9 — state is already on disk; rerun to resume
+```
+
+Artifacts: `models/cycle/cycle_history.csv`, `cycle_state.json` (includes PID
+and current scenario/location), `checkpoint_*.npz`, `policy_*.npz`; the console
+log can be redirected (`> models/cycle/cycle.log 2>&1`, already ignored by
+git).
+
 ## Dead hand: autonomous swarm without the mothership
 
 The combat sortie has a "dead hand" failsafe for the case when the mothership
@@ -410,4 +457,5 @@ Server HUD hotkeys (see `server_swarm_ai/hud_dashboard.py`): `A` arm all,
 | `swarm_radio.py` | ESP-NOW beacon/mission exchange, RSSI by distance, mutual data, multi-hop `SwarmRelayPacket` to server |
 | `maze_builder.py` | Procedural closed mazes, rooms with columns/crates, launch room, movable target |
 | `air_defense.py` | ПВО scenario: AA/SAM turret, guided interceptors, waves of enemy kamikaze drones |
+| `train_all_cycle.py` | Continuous all-scenario training cycle with 30-min location rotation and crash-safe checkpoints/history |
 | `sim_runner.py` | PyBullet loop, scheduling, metrics, hotkeys, debug rays/overlay |
