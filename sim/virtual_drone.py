@@ -689,6 +689,9 @@ class VirtualDrone:
         self.dead_hand = False
         self.dead_hand_since = 0.0
         self.autonomous_role = SWARM_ROLE_AUTONOMOUS_SEARCH
+        # Mixed-role swarm: 'ram', 'pyro' or 'scout'.
+        self.swarm_role = "ram"
+        self.cam_fps_override = None
 
         # Metrics.
         self.wall_touches = 0
@@ -1236,6 +1239,8 @@ class VirtualDrone:
         """Return (fps, quality, frame_size, width, height, cv_quality)."""
         if self.state == SWARM_STATE_AUTONOMOUS_SWARM or self.standalone:
             fps, quality, frame_size = 15, 12, CAM_FRAME_SIZE_QVGA
+            if self.cam_fps_override is not None:
+                fps = max(1, int(round(float(self.cam_fps_override))))
         elif self.cam_cfg.received:
             fps = int(_clamp(self.cam_cfg.target_fps, 1, 30))
             quality = int(_clamp(self.cam_cfg.jpeg_quality, 1, 63))

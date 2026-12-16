@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import math
 import os
+import subprocess
+import sys
 import time
 from typing import Dict, Optional
 
@@ -48,6 +50,21 @@ class HudDashboard:
         self._show_map = bool(getattr(cfg, "hud_show_map", True))
         self._snapshot_path = os.environ.get("SWARM_HUD_SNAPSHOT", "")
         self._last_snapshot = 0.0
+        try:
+            self._initial_w = max(160, int(os.environ.get("SWARM_HUD_WINDOW_W", "800")))
+        except ValueError:
+            self._initial_w = 800
+        try:
+            self._initial_h = max(120, int(os.environ.get("SWARM_HUD_WINDOW_H", "458")))
+        except ValueError:
+            self._initial_h = 458
+        self._window_pos = os.environ.get("SWARM_HUD_POS", "")
+        self._window_moved = False
+        self._window_rect = None
+        self._last_window_query = -10.0
+        self._quartz_python = None
+        if sys.platform == "darwin":
+            self._quartz_python = self._find_quartz_python()
         self._video_path = os.environ.get("SWARM_HUD_VIDEO", "")
         try:
             self._video_fps = max(1.0, float(os.environ.get("SWARM_HUD_VIDEO_FPS", "15")))
@@ -61,10 +78,84 @@ class HudDashboard:
         if not self._window_created and not self.headless:
             try:
                 cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
+                cv2.resizeWindow(self.window_name, self._initial_w,
+                                 self._initial_h)
                 self._window_created = True
             except Exception as exc:
                 log.warning("OpenCV GUI unavailable (%s); HUD disabled", exc)
                 self.headless = True
+
+    @staticmethod
+    def _find_quartz_python():
+        """Locate a Python interpreter able to query native macOS window
+        bounds (used to make the tile grid follow manual window resizes)."""
+        try:
+            import shutil
+            candidates = [shutil.which("python3"), "/usr/local/bin/python3",
+                          "/usr/bin/python3"]
+            me = os.path.abspath(sys.executable)
+            for cand in candidates:
+                if not cand or os.path.abspath(cand) == me:
+                    continue
+                try:
+                    proc = subprocess.run(
+                        [cand, "-c", "import Quartz"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, timeout=2.0)
+                    if proc.returncode == 0:
+                        return cand
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return None
+
+    def _window_content_size(self):
+        if self._quartz_python and sys.platform == "darwin":
+            now = time.monotonic()
+            if now - self._last_window_query >= 0.4:
+                self._last_window_query = now
+                code = (
+                    "import Quartz,sys\n"
+                    "pid=int(sys.argv[1])\n"
+                    "for w in Quartz.CGWindowListCopyWindowInfo("
+                    "Quartz.kCGWindowListOptionOnScreenOnly,"
+                    "Quartz.kCGNullWindowID):\n"
+                    "    if w.get('kCGWindowOwnerPID')==pid:\n"
+                    "        b=w['kCGWindowBounds']\n"
+                    "        print(int(b['Width']), int(b['Height']))\n"
+                    "        break\n"
+                )
+                try:
+                    out = subprocess.check_output(
+                        [self._quartz_python, "-c", code, str(os.getpid())],
+                        timeout=0.5, text=True).strip()
+                    if out:
+                        bw_s, bh_s = out.split()[:2]
+                        bw, bh = int(bw_s), int(bh_s)
+                        if bw > 80 and bh > 80:
+                            # subtract the title bar to get the content area
+                            self._window_rect = (bw, max(80, bh - 30))
+                except Exception:
+                    pass
+        if self._window_rect:
+            return self._window_rect
+        return (self._initial_w, self._initial_h)
+
+    def _adaptive_grid(self, count: int, aspect: float):
+        """Pick columns/rows whose mosaic aspect best matches the window."""
+        th, tw = self.cfg.hud_tile_height, self.cfg.hud_tile_width
+        footer_h = 48
+        aspect = max(0.05, min(20.0, aspect))
+        best = None
+        for cols in range(1, count + 1):
+            rows = int(math.ceil(count / float(cols)))
+            mosaic_aspect = (cols * tw) / float(rows * th + footer_h)
+            empty = cols * rows - count
+            score = abs(math.log(mosaic_aspect / aspect)) + empty * 0.05
+            if best is None or score < best[0]:
+                best = (score, cols, rows)
+        return (best[1], best[2]) if best else (1, count)
 
     def _write_video_frame(self, mosaic) -> None:
         if not self._video_path:
@@ -341,18 +432,26 @@ class HudDashboard:
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (180, 180, 180), 2, cv2.LINE_AA)
             tiles = [tile]
 
-        cols = 1 if len(tiles) == 1 else (2 if len(tiles) <= 4 else 3)
-        rows = int(math.ceil(len(tiles) / float(cols)))
+        win_w, win_h = self._window_content_size()
+        aspect = win_w / float(max(1, win_h))
+        cols, rows = self._adaptive_grid(len(tiles), aspect)
         th, tw = self.cfg.hud_tile_height, self.cfg.hud_tile_width
         footer_h = 48
         mosaic = np.zeros((rows * th + footer_h, cols * tw, 3), dtype=np.uint8)
         for i, tile in enumerate(tiles):
             r, c = divmod(i, cols)
             mosaic[r * th:(r + 1) * th, c * tw:(c + 1) * tw] = tile
-        help_text = ("KEYS: A=ARM all  D=DISARM all  S=toggle selected  SPACE=ESTOP  "
-                     "R=autonomous  L=LAND  N/1-9=select  M=map  0=clear  Q=quit")
+        if cols == 1:
+            help_text = "A/D arm  S sel  SPACE estop  R auto  L land  M map  Q quit"
+            help_scale = 0.32
+        else:
+            help_text = ("KEYS: A=ARM all  D=DISARM all  S=toggle selected  "
+                         "SPACE=ESTOP  R=autonomous  L=LAND  N/1-9=select  "
+                         "M=map  0=clear  Q=quit")
+            help_scale = 0.45
         cv2.putText(mosaic, help_text, (8, mosaic.shape[0] - 28),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1, cv2.LINE_AA)
+                    cv2.FONT_HERSHEY_SIMPLEX, help_scale, (200, 200, 200), 1,
+                    cv2.LINE_AA)
         if self._snapshot_path and (now - self._last_snapshot) >= 1.0:
             self._last_snapshot = now
             try:
@@ -360,8 +459,19 @@ class HudDashboard:
             except Exception:
                 pass
         self._write_video_frame(mosaic)
+        display = mosaic
+        if display.shape[1] != win_w or display.shape[0] != win_h:
+            display = cv2.resize(mosaic, (max(1, int(win_w)), max(1, int(win_h))),
+                                 interpolation=cv2.INTER_AREA)
         try:
-            cv2.imshow(self.window_name, mosaic)
+            cv2.imshow(self.window_name, display)
+            if not self._window_moved and self._window_pos:
+                try:
+                    x_s, y_s = self._window_pos.split(",", 1)
+                    cv2.moveWindow(self.window_name, int(x_s), int(y_s))
+                    self._window_moved = True
+                except Exception:
+                    pass
         except cv2.error as exc:
             log.warning("OpenCV imshow failed (%s); HUD disabled", exc)
             self.headless = True

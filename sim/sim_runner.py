@@ -138,6 +138,10 @@ def parse_args(argv=None) -> argparse.Namespace:
                     help="observer camera: top (ceiling transparent), "
                          "third (chase) or fpv (hotkey V cycles)")
     ap.add_argument("--maze-seed", type=int, default=None)
+    ap.add_argument("--maze-scale", type=float, default=1.0,
+                    help="scale maze grid dimensions (e.g. 2.24 = ~5x area)")
+    ap.add_argument("--cam-fps", type=float, default=None,
+                    help="override simulated camera FPS for all drones")
     ap.add_argument("--server-ip", default="127.0.0.1")
     ap.add_argument("--video-port", type=int, default=SWARM_UDP_PORT_VIDEO)
     ap.add_argument("--telemetry-port", type=int, default=SWARM_UDP_PORT_TELEM)
@@ -192,6 +196,12 @@ def parse_args(argv=None) -> argparse.Namespace:
                          "loop (enables the PYRO-RUN attack)")
     ap.add_argument("--payload-drones", type=int, default=None,
                     help="how many drones carry the pyro payload (default all)")
+    ap.add_argument("--ram-drones", type=int, default=None,
+                    help="number of ram-attack drones in the mixed-role swarm")
+    ap.add_argument("--pyro-drones", type=int, default=None,
+                    help="number of pyro/firecracker drones in the mixed-role swarm")
+    ap.add_argument("--scout-drones", type=int, default=None,
+                    help="number of scout drones in the mixed-role swarm")
     ap.add_argument("--shooters", type=int, default=0,
                     help="number of armed mannequins that open gunfire bursts "
                          "on the drones (enables fire-suppression evasion)")
@@ -269,8 +279,8 @@ def _camera_pose(mode: str, drone: VirtualDrone, maze: Maze,
                  third_distance: float):
     """Return (target, distance, yaw, pitch, fov) for the observer camera."""
     if mode == "top":
-        dist = max(maze.width, maze.height) * 0.82 + 2.0
-        return (0.0, 0.0, 0.4), dist, 0.0, -89.0, 60.0
+        dist = max(maze.width, maze.height) * 1.0 + 2.0
+        return (0.0, 0.0, 0.3), dist, 0.0, -89.0, 60.0
     if mode == "third":
         fx, fy = drone.forward[0], drone.forward[1]
         yaw = math.degrees(math.atan2(-fx, fy))
@@ -342,7 +352,7 @@ def run_simulation(args: argparse.Namespace) -> int:
         args.armed_ratio = 0.67
     if args.mannequin_speed is None:
         args.mannequin_speed = 0.55
-    args.drones = int(max(1, min(5, args.drones)))
+    args.drones = int(max(1, min(25, args.drones)))
     logging.basicConfig(
         level=getattr(logging, str(args.log_level).upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -355,9 +365,12 @@ def run_simulation(args: argparse.Namespace) -> int:
         client = p.connect(p.DIRECT)
     else:
         try:
-            client = p.connect(p.GUI)
+            client = p.connect(p.GUI, options="--width=540 --height=620")
         except Exception:
-            client = p.connect(p.DIRECT)
+            try:
+                client = p.connect(p.GUI)
+            except Exception:
+                client = p.connect(p.DIRECT)
         if client < 0:
             log.warning("PyBullet GUI unavailable, falling back to DIRECT mode")
             client = p.connect(p.DIRECT)
@@ -374,7 +387,7 @@ def run_simulation(args: argparse.Namespace) -> int:
             physicsClientId=client)
         if not headless:
             for flag_name, value in (
-                ("COV_ENABLE_GUI", 1),
+                ("COV_ENABLE_GUI", 0),
                 ("COV_ENABLE_KEYBOARD_SHORTCUTS", 0),
                 ("COV_ENABLE_RENDERING", 1),
             ):
@@ -388,7 +401,8 @@ def run_simulation(args: argparse.Namespace) -> int:
         log.warning("PyBullet configuration warning: %s", exc)
 
     # --------------------------------------------------------------- maze
-    maze: Maze = MazeBuilder(client).build(args.maze, seed=args.maze_seed)
+    maze: Maze = MazeBuilder(client).build(
+        args.maze, seed=args.maze_seed, scale=max(0.2, float(args.maze_scale)))
     print(f"[scene] {maze.name} type={maze.scene_type} seed={maze.seed} "
           f"grid={maze.cols}x{maze.rows} cell={maze.cell_size:.2f} "
           f"ceiling={'yes' if maze.ceiling_collision_id is not None else 'no'}")
@@ -492,6 +506,8 @@ def run_simulation(args: argparse.Namespace) -> int:
             strict_failsafe=args.strict_failsafe,
             random_seed=did * 7919 + maze.seed,
         )
+        if args.cam_fps is not None:
+            drones[did].cam_fps_override = max(1.0, float(args.cam_fps))
 
     def _send_to_server(gateway_id: int, data: bytes, is_relay: bool) -> bool:
         client_net = bridge.clients.get(gateway_id)
@@ -523,6 +539,30 @@ def run_simulation(args: argparse.Namespace) -> int:
         maze.set_target_position((0.0, 0.0, -10.0))
         for d in drones.values():
             d.mission.flags = 0
+        # Mixed-role swarm: ram attackers, pyro/firecracker carriers and
+        # pure scouts. Explicit counts override the automatic split.
+        total = len(drone_ids)
+        n_ram, n_pyro, n_scout = args.ram_drones, args.pyro_drones, args.scout_drones
+        if n_ram is None and n_pyro is None and n_scout is None:
+            n_pyro = max(1, int(round(total * 0.32))) if total >= 3 else 0
+            n_ram = max(1, int(round(total * 0.40))) if total >= 2 else total
+            n_scout = max(0, total - n_ram - n_pyro)
+        else:
+            n_ram = max(0, int(n_ram or 0))
+            n_pyro = max(0, int(n_pyro or 0))
+            n_scout = max(0, int(n_scout or 0))
+            while n_ram + n_pyro + n_scout < total:
+                n_scout += 1
+        roles = (["ram"] * n_ram + ["pyro"] * n_pyro + ["scout"] * n_scout)
+        roles = (roles + ["ram"] * total)[:total]
+        for did, role in zip(drone_ids, roles):
+            drones[did].swarm_role = role
+            if role == "pyro":
+                drones[did].install_pyro_payload()
+        print(f"[roles] ram={roles.count('ram')} pyro={roles.count('pyro')} "
+              f"scout={roles.count('scout')} -> "
+              + " ".join(f"d{d}:{r}" for d, r in zip(drone_ids, roles)),
+              flush=True)
         if args.payload == "pyro":
             carriers = sorted(drones)
             if args.payload_drones is not None:

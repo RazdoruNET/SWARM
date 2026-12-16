@@ -308,7 +308,21 @@ nearest armed mannequin surrender manually.
 python sim_runner.py                               # default: assault, attackers moving
 python sim_runner.py --training --maze labyrinth_1 --mannequins 4 --armed-ratio 0.75
 python sim_runner.py --assault --maze labyrinth_1 --mannequins 5
+# Larger range (~5x area) with a 25-drone mixed-role swarm:
+python sim_runner.py --training --dead-hand --drones 25 --maze apartment \
+    --maze-scale 2.24 --ram-drones 10 --pyro-drones 8 --scout-drones 7 \
+    --cam-fps 1
 ```
+
+`--maze-scale` multiplies the grid dimensions (`2.24` ≈ 5× area). The
+mixed-role swarm assigns each drone a `swarm_role`: `ram` (no payload —
+uses the one-way ram sprint), `pyro` (carries the pyrotechnic charge and
+performs the toss attack) or `scout` (explores/patrols and is never
+assigned to attack a threat). Role counts can be set explicitly with
+`--ram-drones/--pyro-drones/--scout-drones`; otherwise they split
+automatically (≈40 % ram, 32 % pyro, rest scouts). `--cam-fps` caps the
+simulated camera frame rate for large swarms. The HUD tile grid adapts to
+the window aspect ratio (e.g. a tall window stacks tiles vertically).
 
 **Ram sprint (one-way attack).** On the final straight leg the autopilot may
 leave the 45° `ANGLE`-mode limit: when an armed mannequin is 0.6–5 m away,

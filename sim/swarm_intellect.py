@@ -417,7 +417,8 @@ class SwarmMind:
 
         assignment: Dict[int, Optional[int]] = {d: None for d in self.drone_ids}
         active_ids = [d for d in self.drone_ids
-                      if d in drones and d not in self._recon_by_drone]
+                      if d in drones and d not in self._recon_by_drone
+                      and getattr(drones[d], "swarm_role", "") != "scout"]
         free = set(active_ids)
         drone_cells = {
             d: self._clamp_cell(self.maze.point_to_cell(
@@ -754,6 +755,21 @@ class SwarmMind:
                         self._recon_by_drone.pop(did, None)
                         self.stats["recon_completed"] += 1
                     continue
+            if getattr(drone, "swarm_role", "") == "scout":
+                battery = int(getattr(drone, "battery_mv", 0))
+                drone.training_assess = False
+                drone.training_chase = False
+                drone.training_sprint = False
+                self.scenario.update_payload_attack(drone, None, now)
+                self.mode[did] = "SCOUT"
+                if battery > 0 and battery <= self.cfg.rtb_battery_mv:
+                    drone.autonomous_role = SWARM_ROLE_AUTONOMOUS_RTB
+                    self._navigate(did, drone, launch_cell, None, now,
+                                   allow_chase=False)
+                else:
+                    drone.autonomous_role = SWARM_ROLE_AUTONOMOUS_PATROL
+                    self._patrol(did, drone, now)
+                continue
             mqid = assignment.get(did)
             if mqid is not None:
                 mq = self._mq_by_id.get(mqid)
@@ -793,7 +809,7 @@ class SwarmMind:
     # ------------------------------------------------------------- status
     def status_text(self) -> str:
         engaged = sum(1 for m in self.mode.values() if m in ("ENGAGE", "ASSESS"))
-        patrol = sum(1 for m in self.mode.values() if m == "PATROL")
+        patrol = sum(1 for m in self.mode.values() if m in ("PATROL", "SCOUT"))
         rtb = sum(1 for m in self.mode.values() if m == "RTB")
         now = self._last_now
         seen = sum(

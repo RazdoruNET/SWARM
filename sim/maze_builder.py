@@ -170,6 +170,14 @@ class Maze:
             (-0.52, -0.52),
             (0.52, 0.52),
         ]
+        if count > len(offsets):
+            # Larger swarms (e.g. 25 drones) need a denser grid that still
+            # stays inside the 3.4 m launch room.
+            n = max(1, int(math.ceil(math.sqrt(count))))
+            step = min(0.52, 2.8 / float(max(1, n)))
+            half = (n - 1) * 0.5
+            offsets = [((i % n - half) * step, (i // n - half) * step)
+                       for i in range(count)]
         out: List[Tuple[float, float, float]] = []
         for i in range(count):
             dx, dy = offsets[i % len(offsets)]
@@ -292,7 +300,8 @@ class MazeBuilder:
               wall_thickness: float = DEFAULT_WALL_THICKNESS,
               wall_height: float = DEFAULT_WALL_HEIGHT,
               target_z: float = DEFAULT_TARGET_Z,
-              target_size: float = DEFAULT_TARGET_SIZE) -> Maze:
+              target_size: float = DEFAULT_TARGET_SIZE,
+              scale: float = 1.0) -> Maze:
         is_random = name in ("random", "auto", "any")
         if is_random:
             name = random.choice(list(SCENE_NAMES))
@@ -309,16 +318,16 @@ class MazeBuilder:
                 seed = random.SystemRandom().randrange(1, 1_000_000)
             return self._build_scene(
                 base, name, seed, cols, rows, cell_size, wall_thickness,
-                wall_height, target_z, target_size)
+                wall_height, target_z, target_size, scale=scale)
         return self._build_labyrinth(
             name, seed, cols, rows, cell_size, wall_thickness, wall_height,
-            target_z, target_size)
+            target_z, target_size, scale=scale)
 
     def _build_labyrinth(self, name: str, seed: Optional[int],
                          cols: Optional[int], rows: Optional[int],
                          cell_size: float, wall_thickness: float,
                          wall_height: float, target_z: float,
-                         target_size: float) -> Maze:
+                         target_size: float, scale: float = 1.0) -> Maze:
         preset = dict(LAYOUT_PRESETS.get(name, LAYOUT_PRESETS["labyrinth_1"]))
         if name.startswith("seed:"):
             try:
@@ -336,6 +345,11 @@ class MazeBuilder:
             preset["cols"] = int(cols)
         if rows is not None:
             preset["rows"] = int(rows)
+        if scale != 1.0:
+            preset["cols"] = max(3, int(round(preset["cols"] * scale)))
+            preset["rows"] = max(3, int(round(preset["rows"] * scale)))
+            preset["rooms"] = [(r, c) for r, c in preset.get("rooms", [])
+                               if r + 1 < preset["rows"] and c + 1 < preset["cols"]]
 
         cols = preset["cols"]
         rows = preset["rows"]
@@ -447,14 +461,20 @@ class MazeBuilder:
                      cols: Optional[int], rows: Optional[int],
                      cell_size: float, wall_thickness: float,
                      wall_height: float, target_z: float,
-                     target_size: float) -> Maze:
+                     target_size: float, scale: float = 1.0) -> Maze:
         out = base in OUTDOOR_SCENES
         def_cols = {"apartment": 9, "stairwell": 7, "entrance": 9,
                     "outdoor": 11, "parking": 11}[base]
         def_rows = {"apartment": 7, "stairwell": 10, "entrance": 9,
                     "outdoor": 9, "parking": 8}[base]
-        cols = int(cols) if cols is not None else def_cols
-        rows = int(rows) if rows is not None else def_rows
+        if cols is None:
+            cols = max(3, int(round(def_cols * scale)))
+        else:
+            cols = int(cols)
+        if rows is None:
+            rows = max(3, int(round(def_rows * scale)))
+        else:
+            rows = int(rows)
         if cell_size == DEFAULT_CELL_SIZE:
             cell_size = 2.1 if out else 1.7
         if wall_height == DEFAULT_WALL_HEIGHT:
@@ -487,15 +507,17 @@ class MazeBuilder:
     # -------------------------------------------------------------- apartment
     def _build_apartment(self, maze: Maze, rng: random.Random) -> None:
         cols, rows = maze.cols, maze.rows
-        hallway = [(3, c) for c in range(cols)]
-        corridor = [(r, 4) for r in range(rows)]
+        hr = rows // 2
+        hc = cols // 2
+        hallway = [(hr, c) for c in range(cols)]
+        corridor = [(r, hc) for r in range(rows)]
         self._open_rect(maze, hallway)
         self._open_rect(maze, corridor)
         rooms = [
-            [(r, c) for r in range(0, 3) for c in range(0, 4)],
-            [(r, c) for r in range(0, 3) for c in range(5, cols)],
-            [(r, c) for r in range(4, rows) for c in range(0, 4)],
-            [(r, c) for r in range(4, rows) for c in range(5, cols)],
+            [(r, c) for r in range(0, hr) for c in range(0, hc)],
+            [(r, c) for r in range(0, hr) for c in range(hc + 1, cols)],
+            [(r, c) for r in range(hr + 1, rows) for c in range(0, hc)],
+            [(r, c) for r in range(hr + 1, rows) for c in range(hc + 1, cols)],
         ]
         for cells in rooms:
             self._open_rect(maze, cells)
@@ -514,9 +536,10 @@ class MazeBuilder:
             for a, b in doors[:n_doors]:
                 self._open_edge(maze, a, b)
         # Central 2x2 start junction: hallway/corridor crossing.
-        start_cells = [(2, 3), (2, 4), (3, 3), (3, 4)]
+        start_cells = [(hr - 1, hc - 1), (hr - 1, hc),
+                       (hr, hc - 1), (hr, hc)]
         self._open_rect(maze, start_cells)
-        maze.start_center = maze.room_center(2, 3)
+        maze.start_center = maze.room_center(hr - 1, hc - 1)
         self._build_static_geometry(
             maze, APARTMENT_WALL_RGBA, APARTMENT_FLOOR_RGBA,
             APARTMENT_CEILING_RGBA)
