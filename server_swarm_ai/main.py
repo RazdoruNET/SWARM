@@ -240,10 +240,16 @@ class SwarmServerApp:
                 self.hud.render(frames, now)
                 self.hud.poll_keys()
                 if self.hud.quit_requested:
-                    self.stop_event.set()
+                    self._request_stop()
             except Exception:
                 log.exception("HUD update failed")
             await self._sleep_or_stop(period)
+
+    def _request_stop(self) -> None:
+        if self.stop_event is not None:
+            self.stop_event.set()
+        if self.frame_processor is not None:
+            self.frame_processor.stop()
 
     async def _sleep_or_stop(self, seconds: float) -> None:
         if self.stop_event is None:
@@ -265,7 +271,7 @@ class SwarmServerApp:
 
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
-                loop.add_signal_handler(sig, self.stop_event.set)
+                loop.add_signal_handler(sig, self._request_stop)
             except (NotImplementedError, RuntimeError):
                 pass
 

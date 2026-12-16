@@ -48,6 +48,13 @@ class HudDashboard:
         self._show_map = bool(getattr(cfg, "hud_show_map", True))
         self._snapshot_path = os.environ.get("SWARM_HUD_SNAPSHOT", "")
         self._last_snapshot = 0.0
+        self._video_path = os.environ.get("SWARM_HUD_VIDEO", "")
+        try:
+            self._video_fps = max(1.0, float(os.environ.get("SWARM_HUD_VIDEO_FPS", "15")))
+        except (TypeError, ValueError):
+            self._video_fps = 15.0
+        self._video_writer = None
+        self._video_size = None
         self.quit_requested = False
 
     def _ensure_window(self) -> None:
@@ -59,7 +66,40 @@ class HudDashboard:
                 log.warning("OpenCV GUI unavailable (%s); HUD disabled", exc)
                 self.headless = True
 
+    def _write_video_frame(self, mosaic) -> None:
+        if not self._video_path:
+            return
+        try:
+            shape = (mosaic.shape[1], mosaic.shape[0])
+            if self._video_writer is not None and shape != self._video_size:
+                self._video_writer.release()
+                self._video_writer = None
+            if self._video_writer is None:
+                parent = os.path.dirname(self._video_path)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                writer = cv2.VideoWriter(
+                    self._video_path, cv2.VideoWriter_fourcc(*"mp4v"),
+                    self._video_fps, shape)
+                if writer.isOpened():
+                    self._video_writer = writer
+                    self._video_size = shape
+                else:
+                    log.warning("Cannot open HUD video writer %s", self._video_path)
+                    self._video_path = ""
+                    return
+            self._video_writer.write(mosaic)
+        except Exception as exc:
+            log.warning("HUD video write failed: %s", exc)
+            self._video_path = ""
+
     def close(self) -> None:
+        if self._video_writer is not None:
+            try:
+                self._video_writer.release()
+            except Exception:
+                pass
+            self._video_writer = None
         if cv2 is not None and self._window_created:
             try:
                 cv2.destroyWindow(self.window_name)
@@ -299,6 +339,7 @@ class HudDashboard:
                 cv2.imwrite(self._snapshot_path, mosaic)
             except Exception:
                 pass
+        self._write_video_frame(mosaic)
         try:
             cv2.imshow(self.window_name, mosaic)
         except cv2.error as exc:
