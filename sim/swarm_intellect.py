@@ -289,15 +289,24 @@ class SwarmMind:
 
     def _sector_cells(self, did: int) -> List[Tuple[int, int]]:
         if self._sectors is None:
-            cells = sorted(self.scenario.reachable_cells)
+            # Order patrol cells outward from the launch point and deal them
+            # round-robin so every drone starts sweeping near the launch area
+            # instead of walking a contiguous strip from a far map corner.
+            lx, ly = self.launch_xy
+            cells = sorted(
+                self.scenario.reachable_cells,
+                key=lambda c: (math.hypot(
+                    self.maze.cell_center(*c)[0] - lx,
+                    self.maze.cell_center(*c)[1] - ly), c))
             n = max(1, len(self.drone_ids))
-            k = len(cells)
             self._sectors = {}
-            for i, d in enumerate(self.drone_ids):
-                start = (i * k) // n
-                end = ((i + 1) * k) // n
-                block = cells[start:end]
-                self._sectors[d] = block or list(cells)
+            for d in self.drone_ids:
+                self._sectors[d] = []
+            for i, cell in enumerate(cells):
+                self._sectors[self.drone_ids[i % n]].append(cell)
+            for d in self.drone_ids:
+                if not self._sectors[d]:
+                    self._sectors[d] = list(cells)
         cells_out = list(self._sectors.get(did, []))
         for taken in self._takeover.get(did, []):
             cells_out.extend(self._sectors.get(taken, []))

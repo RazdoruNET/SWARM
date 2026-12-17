@@ -93,7 +93,10 @@ location every `--location-seconds` (default **1800 s = 30 min**):
 7. `pvo` — PVO air-defence benchmark (turret vs kamikaze waves, no policy).
 
 Locations rotate through `apartment → stairwell → entrance → outdoor →
-parking → labyrinth_1 → labyrinth_2`.  Each scenario keeps its own CEM search
+parking → labyrinth_1 → labyrinth_2 → underground_parking`.  The
+`underground_parking` entry covers the 200×200 m parking scene (9 attackers,
+long assault head-start, hunt spawns around the launch pad, 70 s PVO episodes
+so the radar tracks waves across the large hall).  Each scenario keeps its own CEM search
 state (mean/sigma/best) and a validation-protected policy; `assault_guided`
 and `assault_autonomous` also update the canonical `models/policy_guided.npz`
 / `models/policy_autonomous.npz` when the new mean is not worse on a held-out
@@ -117,6 +120,8 @@ exit cleanly; `kill -9`/window close keeps everything completed so far.
 python train_all_cycle.py                      # infinite; 30 min per location
 python train_all_cycle.py --show               # + PyBullet viewer window with HUD
 python train_all_cycle.py --population 6 --elites 2 --episode-seconds 8
+python train_all_cycle.py --location underground_parking --until 10:00 \
+    --location-seconds 0 --episode-seconds 20  # one scene, all 7 scenarios, stop at 10:00
 python train_all_cycle.py --fresh              # reset cycle state and start over
 # stop: Ctrl+C / SIGTERM / close the viewer window / kill -9 — state is on disk; rerun to resume
 ```

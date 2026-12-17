@@ -107,6 +107,9 @@ LOCATIONS: List[dict] = [
     {"name": "parking",     "scene": "parking",     "seed": 55, "mannequins": 5, "speed": 0.90, "headstart": 0.30},
     {"name": "labyrinth_1", "scene": "labyrinth_1", "seed": 7,  "mannequins": 5, "speed": 0.75, "headstart": 0.35},
     {"name": "labyrinth_2", "scene": "labyrinth_2", "seed": 23, "mannequins": 5, "speed": 0.75, "headstart": 0.35},
+    {"name": "underground_parking", "scene": "underground_parking", "seed": 7,
+     "mannequins": 9, "speed": 1.6, "headstart": 0.82, "pvo_seconds": 70.0,
+     "hunt_spawn_m": 8.0, "hunt_speed": 0.65},
 ]
 
 HISTORY_FIELDS = [
@@ -119,6 +122,7 @@ HISTORY_FIELDS = [
 ]
 
 _STOP = False
+_STOP_AT: Optional[float] = None
 _VIEW_CLIENT: Optional[int] = None
 _VIEW_HUD: Optional["ShowHud"] = None
 
@@ -132,6 +136,9 @@ def _on_signal(signum, _frame) -> None:
 
 def stop_requested() -> bool:
     global _STOP
+    if not _STOP and _STOP_AT is not None and time.time() >= _STOP_AT:
+        _STOP = True
+        print("[cycle] deadline reached: stopping cleanly", flush=True)
     if not _STOP and _VIEW_CLIENT is not None:
         try:
             if not p.isConnected(physicsClientId=_VIEW_CLIENT):
@@ -327,14 +334,18 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
         if hud is not None:
             hud.begin(maze)
         count = int(spec.mannequins or cond["mannequins"])
+        mannequin_speed = (float(cond["speed"]) if spec.assault
+                           else float(cond.get("hunt_speed", cond["speed"])))
         sc = TrainingScenario(
             client, maze, rng=random.Random(seed * 13 + 5),
             count=count, armed_ratio=spec.armed_ratio,
-            mannequin_speed=float(cond["speed"]),
+            mannequin_speed=mannequin_speed,
             surrender_distance=spec.surrender_distance,
             assault=spec.assault,
             assault_headstart=float(cond["headstart"]),
-            ram_sprint=True, shooters=spec.shooters, evade=True)
+            ram_sprint=True, shooters=spec.shooters, evade=True,
+            spawn_radius_m=(0.0 if spec.assault
+                            else float(cond.get("hunt_spawn_m", 0.0))))
         maze.set_target_position((0.0, 0.0, -10.0))
         spawn = maze.spawn_positions(drones)
         drone_list: List[VirtualDrone] = []
@@ -717,6 +728,7 @@ def run_pvo_stage(cond: dict, args, elapsed_fn: Callable[[], float],
                   ) -> Optional[dict]:
     t0 = time.time()
     rows = []
+    pvo_seconds = float(cond.get("pvo_seconds", 25.0))
     for rep in range(3):
         ctx = {
             "title": (f"TRAIN CYCLE | pvo (air defence) | {cond['name']} | "
@@ -724,7 +736,7 @@ def run_pvo_stage(cond: dict, args, elapsed_fn: Callable[[], float],
             "line3": f"PVO turret vs kamikaze waves (enemies {args.pvo_enemies})",
             "line4": hud_footer,
         }
-        stats = run_pvo_episode(cond, args.pvo_enemies, duration=25.0,
+        stats = run_pvo_episode(cond, args.pvo_enemies, duration=pvo_seconds,
                                 seed_offset=rep * 97,
                                 stop_check=stop_requested,
                                 client=client, hud=hud, hud_ctx=ctx)
@@ -751,7 +763,7 @@ def run_pvo_stage(cond: dict, args, elapsed_fn: Callable[[], float],
             "pyro_launches": "", "pyro_detonations": "", "pyro_hits": "",
             "pvo_intercepts": round(avg_int, 1),
             "pvo_impacts": round(avg_imp, 1),
-            "episode_seconds": 25.0,
+            "episode_seconds": pvo_seconds,
             "wall_s": round(wall_s, 1),
         }
     }
@@ -771,6 +783,12 @@ def parse_args(argv=None):
     ap.add_argument("--seed", type=int, default=31)
     ap.add_argument("--max-steps", type=int, default=0,
                     help="stop after N cycle steps (0 = never, run until closed)")
+    ap.add_argument("--location", default=None,
+                    help="restrict the cycle to one named location/scene "
+                         "(e.g. underground_parking) instead of rotating")
+    ap.add_argument("--until", default=None,
+                    help="stop gracefully at local wall-clock time HH:MM "
+                         "(e.g. 10:00); state is saved")
     ap.add_argument("--fresh", action="store_true",
                     help="reset the cycle state, history and checkpoints")
     ap.add_argument("--show", action="store_true",
@@ -785,7 +803,7 @@ def parse_args(argv=None):
 
 
 def main(argv=None) -> int:
-    global _VIEW_CLIENT, _VIEW_HUD
+    global _VIEW_CLIENT, _VIEW_HUD, _STOP_AT
     args = parse_args(argv)
     models_dir = Path(args.models_dir)
     cycle_dir = models_dir / "cycle"
@@ -847,28 +865,62 @@ def main(argv=None) -> int:
         "autonomous": load_base_policy(models_dir, "autonomous"),
     }
 
+    locations = list(LOCATIONS)
+    if args.location:
+        wanted = str(args.location).split(":", 1)[0]
+        locations = [c for c in LOCATIONS
+                     if c["name"] == args.location or c["scene"] == wanted]
+        if not locations:
+            print(f"[cycle] unknown location '{args.location}'; known: "
+                  f"{[c['name'] for c in LOCATIONS]}", flush=True)
+            return 2
+    stop_at_epoch: Optional[float] = None
+    if args.until:
+        try:
+            hh, mm = (int(v) for v in str(args.until).split(":", 1))
+            now_dt = time.time()
+            lt = time.localtime(now_dt)
+            target_epoch = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday,
+                                        hh, mm, 0, lt.tm_wday, lt.tm_yday, -1))
+            if target_epoch <= now_dt:
+                target_epoch += 86400.0
+            stop_at_epoch = float(target_epoch)
+            _STOP_AT = stop_at_epoch
+            print(f"[cycle] deadline: stop at {args.until} "
+                  f"({time.strftime('%Y-%m-%d %H:%M', time.localtime(stop_at_epoch))})",
+                  flush=True)
+        except Exception:
+            print(f"[cycle] invalid --until '{args.until}' (expected HH:MM)",
+                  flush=True)
+            return 2
+
     state = load_state(state_path)
     scenario_idx = int(state.get("scenario_idx", 0)) % len(SCENARIOS)
-    location_idx = int(state.get("location_idx", 0)) % len(LOCATIONS)
-    location_start_epoch = float(state.get("location_start_epoch", time.time()))
+    if args.location:
+        location_idx = 0
+        location_start_epoch = time.time()
+    else:
+        location_idx = int(state.get("location_idx", 0)) % len(locations)
+        location_start_epoch = float(state.get("location_start_epoch", time.time()))
     total_steps = int(state.get("total_steps", 0))
     session_started = float(state.get("session_started_epoch", time.time()))
     now = time.time()
-    if args.location_seconds > 0 and now - location_start_epoch >= args.location_seconds:
+    if (not args.location and args.location_seconds > 0 and
+            now - location_start_epoch >= args.location_seconds):
         blocks = int((now - location_start_epoch) // args.location_seconds)
-        location_idx = (location_idx + blocks) % len(LOCATIONS)
+        location_idx = (location_idx + blocks) % len(locations)
         location_start_epoch += blocks * args.location_seconds
     if state:
         print(f"[cycle] RESUMING: step={total_steps} "
               f"scenario={SCENARIOS[scenario_idx].key} "
-              f"location={LOCATIONS[location_idx]['name']} "
+              f"location={locations[location_idx]['name']} "
               f"(next location change in "
               f"{max(0.0, location_start_epoch + args.location_seconds - now):.0f}s)",
               flush=True)
     else:
         print(f"[cycle] starting new all-scenario training cycle: "
               f"scenarios={[s.key for s in SCENARIOS]} "
-              f"locations={[c['name'] for c in LOCATIONS]} "
+              f"locations={[c['name'] for c in locations]} "
               f"location_seconds={args.location_seconds:.0f}", flush=True)
 
     def save_state(status: str = "running") -> None:
@@ -882,7 +934,9 @@ def main(argv=None) -> int:
             "status": status,
             "pid": os.getpid(),
             "scenario": SCENARIOS[scenario_idx].key,
-            "location": LOCATIONS[location_idx]["name"],
+            "location": locations[location_idx]["name"],
+            "single_location": bool(args.location),
+            "stop_at_epoch": stop_at_epoch,
         })
 
     def elapsed() -> float:
@@ -897,23 +951,28 @@ def main(argv=None) -> int:
             timer = "location rotation off"
         return (f"step {total_steps + 1} | scenario {scenario_idx + 1}/"
                 f"{len(SCENARIOS)} | location {location_idx + 1}/"
-                f"{len(LOCATIONS)} | {timer} | elapsed {elapsed():.0f}s")
+                f"{len(locations)} | {timer} | elapsed {elapsed():.0f}s")
 
     save_state("started")
     exited_cleanly = False
     try:
         while not stop_requested():
             now = time.time()
-            if args.location_seconds > 0 and now - location_start_epoch >= args.location_seconds:
+            if stop_at_epoch is not None and now >= stop_at_epoch:
+                print(f"[cycle] --until {args.until} reached: stopping cleanly",
+                      flush=True)
+                break
+            if (not args.location and args.location_seconds > 0 and
+                    now - location_start_epoch >= args.location_seconds):
                 blocks = int((now - location_start_epoch) // args.location_seconds)
-                location_idx = (location_idx + blocks) % len(LOCATIONS)
+                location_idx = (location_idx + blocks) % len(locations)
                 location_start_epoch += blocks * args.location_seconds
                 print(f"[cycle] LOCATION ROTATED ({args.location_seconds:.0f}s "
-                      f"block) -> {LOCATIONS[location_idx]['name']} "
-                      f"(scene={LOCATIONS[location_idx]['scene']})", flush=True)
+                      f"block) -> {locations[location_idx]['name']} "
+                      f"(scene={locations[location_idx]['scene']})", flush=True)
                 save_state()
             spec = SCENARIOS[scenario_idx]
-            cond = LOCATIONS[location_idx]
+            cond = locations[location_idx]
             print(f"[cycle] step={total_steps + 1} scenario={spec.key} "
                   f"regime={spec.regime} location={cond['name']} "
                   f"...", flush=True)
@@ -981,6 +1040,10 @@ def main(argv=None) -> int:
             save_state()
             if args.max_steps and total_steps >= args.max_steps:
                 print(f"[cycle] --max-steps {args.max_steps} reached", flush=True)
+                break
+            if stop_at_epoch is not None and time.time() >= stop_at_epoch:
+                print(f"[cycle] --until {args.until} reached: stopping cleanly",
+                      flush=True)
                 break
         exited_cleanly = True
     except KeyboardInterrupt:

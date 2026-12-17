@@ -139,7 +139,8 @@ class TrainingScenario:
                  ram_sprint: bool = True,
                  shooters: int = 0,
                  evade: bool = True,
-                 endless: bool = False) -> None:
+                 endless: bool = False,
+                 spawn_radius_m: float = 0.0) -> None:
         self.client = client
         self.maze = maze
         self.rng = rng or random.Random(4242)
@@ -147,6 +148,7 @@ class TrainingScenario:
         self.surrender_distance = float(surrender_distance)
         self.assault = bool(assault)
         self.endless = bool(endless)
+        self.spawn_radius_m = float(max(0.0, spawn_radius_m))
         self.assault_headstart = float(max(0.0, min(0.8, assault_headstart)))
         self.ram_sprint = bool(ram_sprint)
         self.sprint_launches = 0
@@ -203,7 +205,9 @@ class TrainingScenario:
             if self.assault:
                 cell = self._assault_entry_cell(occupied=used)
             else:
-                cell = self._pick_cell(start_cell, used, min_dist_cells=2)
+                cell = self._pick_cell(start_cell, used, min_dist_cells=2,
+                                       near_xy=maze.start_center,
+                                       max_dist_m=self.spawn_radius_m)
             used.add(cell)
             cx, cy = maze.cell_center(*cell)
             body_id = self._create_mannequin_body(armed_flags[i], cx, cy)
@@ -472,7 +476,9 @@ class TrainingScenario:
     def _pick_cell(self, avoid_cell: Optional[Tuple[int, int]], used: set,
                    min_dist_cells: int = 0,
                    avoid_xy: Optional[Tuple[float, float]] = None,
-                   min_dist_m: float = 0.0) -> Tuple[int, int]:
+                   min_dist_m: float = 0.0,
+                   near_xy: Optional[Tuple[float, float]] = None,
+                   max_dist_m: float = 0.0) -> Tuple[int, int]:
         candidates = []
         for r in range(self.maze.rows):
             for c in range(self.maze.cols):
@@ -486,6 +492,10 @@ class TrainingScenario:
                 if avoid_xy is not None:
                     cx, cy = self.maze.cell_center(r, c)
                     if math.hypot(cx - avoid_xy[0], cy - avoid_xy[1]) < min_dist_m:
+                        continue
+                if near_xy is not None and max_dist_m > 0.0:
+                    cx, cy = self.maze.cell_center(r, c)
+                    if math.hypot(cx - near_xy[0], cy - near_xy[1]) > max_dist_m:
                         continue
                 candidates.append((r, c))
         if not candidates:
