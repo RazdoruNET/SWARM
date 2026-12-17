@@ -669,6 +669,10 @@ class VirtualDrone:
         self.training_chase = False
         self.training_assess = False
         self.training_sprint = False
+        # CQB tactics overlays: aim-while-moving, full-speed sweep and tag.
+        self.training_face: Optional[Tuple[float, float]] = None
+        self.cqb_speed_mps: Optional[float] = None
+        self.cqb_tactic = ""
         # Special pyrotechnic payload (installed via --payload pyro).
         self.payload_installed = False
         self.payload_body_id = -1
@@ -1388,6 +1392,12 @@ class VirtualDrone:
         dy = ty - self.position[1]
         dist = math.hypot(dx, dy)
         yaw_des = math.degrees(math.atan2(-dy, dx))
+        face = getattr(self, "training_face", None)
+        if face is not None and not self.training_chase:
+            fdx = float(face[0]) - self.position[0]
+            fdy = float(face[1]) - self.position[1]
+            if math.hypot(fdx, fdy) > 1e-3:
+                yaw_des = math.degrees(math.atan2(-fdy, fdx))
         yaw_err = _wrap_deg(yaw_des - self.yaw_cw_deg)
         vel = self.velocity
 
@@ -1470,6 +1480,9 @@ class VirtualDrone:
             kp, kd, vmax = 2.8, 0.8, 1.6
         else:
             kp, kd, vmax = 2.2, 1.0, 1.35
+            cqb_v = getattr(self, "cqb_speed_mps", None)
+            if cqb_v:
+                vmax = _clamp(float(cqb_v), 0.3, 1.75)
         vdx = kp * dx - kd * vel[0]
         vdy = kp * dy - kd * vel[1]
         spd = math.hypot(vdx, vdy)
@@ -1930,6 +1943,9 @@ class VirtualDrone:
         self.training_chase = False
         self.training_assess = False
         self.training_sprint = False
+        self.training_face = None
+        self.cqb_speed_mps = None
+        self.cqb_tactic = ""
         self.dead_hand = False
         self.dead_hand_since = 0.0
         self.autonomous_role = SWARM_ROLE_AUTONOMOUS_SEARCH

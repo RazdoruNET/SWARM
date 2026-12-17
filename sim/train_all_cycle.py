@@ -447,6 +447,7 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
             "pyro_launches": float(sc.pyro_launches),
             "pyro_detonations": float(sc.pyro_detonations),
             "pyro_hits": float(sc.pyro_hits),
+            "cqb": dict(sc.cqb.stats),
             "time": float(t),
         }
     finally:
@@ -681,13 +682,22 @@ def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
                          spec, cond, gen, policy_val_reward)
 
     wall_s = time.time() - t0
+    cqb_s = best_stats.get("cqb", {})
+    cqb_txt = (f" cqb[rooms={cqb_s.get('rooms_cleared', 0)} "
+               f"slice={cqb_s.get('slices', 0)} "
+               f"breach={cqb_s.get('breaches', 0)} "
+               f"carousel={cqb_s.get('carousel', 0)} "
+               f"bound={cqb_s.get('bounded', 0)} "
+               f"bypass={cqb_s.get('bypasses', 0)}]"
+               if cqb_s else "")
     print(f"[cycle] {spec.key:17s} loc={cond['name']:11s} gen={gen:4d} "
           f"train best={best_stats['reward']:+6.1f} mean={mean_reward:+6.1f} "
           f"val new={val_candidate['reward']:+6.1f} cur={val_current['reward']:+6.1f} "
           f"{'ACCEPT' if accepted else 'keep'} "
           f"(int={best_stats['intercepted']:.0f} breach={best_stats['breaches']:.0f} "
           f"flags={best_stats['flags']:.0f} walls={best_stats['walls']:.0f} "
-          f"fire={best_stats['gun_hits']:.0f} pyro={best_stats['pyro_hits']:.0f}) "
+          f"fire={best_stats['gun_hits']:.0f} pyro={best_stats['pyro_hits']:.0f})"
+          f"{cqb_txt} "
           f"[{wall_s:.0f}s, elapsed {elapsed_fn():.0f}s]", flush=True)
     return {
         "generation": gen, "mean": mean, "sigma": sigma,

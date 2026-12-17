@@ -444,6 +444,43 @@ CSV log contains `armed_hits`, `white_flag_found`, `white_flags_recognized`,
 `pyro_detonations`, `pyro_hits`, `gun_shots`, `gun_hits`, `evasions`,
 `pvo_enemies`, `pvo_intercepts` and `pvo_impacts` columns.
 
+### CQB / special-forces swarm movement (`cqb_tactics.py`)
+
+Both guided (`TrainingScenario.guide_drone`) and autonomous (`SwarmMind`)
+training movement now use a tactical planner instead of random point-to-point
+wandering.  It works automatically in every training/assault scene and on
+`underground_parking`:
+
+* **Full-speed structured sweep** — `TacticalMap` decomposes the reachable area
+  into sections, rooms, corridors and lanes.  Drones are paired by sorted
+  drone ID (`1+2`, `3+4`, singleton for odd counts); each pair gets a shared
+  serpentine/lane sweep queue, so the swarm covers every cell en route to
+  contact instead of drifting.
+* **Door work and room entry** — the planner finds door edges/groups, forms a
+  two-drone stack beside the door, then generates `slicing the pie` arcs
+  (slow, weapon/camera locked on the opening) before entry.  Entry tactics are
+  selected from room geometry and contacts: `buttonhook` for the #1 point
+  drone in a hot/closed room, `corner` for the wing drone covering the
+  remaining sector, `diagonal` for small rooms, `cross` for multi-door rooms
+  and `limited_penetration` when contact is likely and the room is large.
+  Room cells are split by lateral side relative to the entry axis so each
+  drone owns a separate sector.
+* **Corridor movement** — pairs use formation offsets, `snake`/`ёлочка`
+  weaving on long straight runs, cover-to-cover `bound` short holds, and
+  `carousel` pressure when holding a chokepoint.
+* **Breach / stairwell / bypass** — a `breach` hold (0.55 s) is inserted at
+  the stack when a room contains contacts; `stairwell` landings get a short
+  hold; `weighted_path` shifts the route to a longer but lower-danger corridor
+  (`bypass`) when contacts cover the direct route.
+* **Sweep fallback** — with no remaining threats, `next_sweep_order()` drives
+  drones through their assigned vehicle/lane sweep cells.
+
+The live training status reports `cqb[bounded=… breaches=… bypasses=…
+carousel=… rooms_cleared=… slices=… zones_entered=…]`, and the training cycle
+console adds `cqb[rooms=… slice=… breach=… carousel=… bound=… bypass=…]` to each
+episode line.  Larger transit sections use a quick pass (`pass`) rather than
+room-by-room clearing so parking-lot routes stay compact.
+
 ### Training pipeline: learned vision + learned defense policy
 
 Full training loop built on the simulator (numpy only, no external ML stack):

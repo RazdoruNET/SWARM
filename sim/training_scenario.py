@@ -24,6 +24,11 @@ from typing import Deque, Dict, List, Optional, Sequence, Set, Tuple
 
 import pybullet as p
 
+from cqb_tactics import (
+    CqbPlanner,
+    advance_waypoints,
+    apply_waypoint,
+)
 from swarm_vision import DEFAULT_HALF_FOV_DEG, in_camera_cone
 
 # One-way ramming sprint: enabled only on the short final straight leg while
@@ -188,6 +193,8 @@ class TrainingScenario:
 
         start_cell = maze.point_to_cell(*maze.start_center)
         self.reachable_cells: Set[Tuple[int, int]] = self._reachable_from(start_cell)
+        self.cqb = CqbPlanner(maze, self.reachable_cells,
+                              launch_xy=getattr(maze, "start_center", None))
         self.objective_cell: Tuple[int, int] = start_cell
         self.objective_xy: Tuple[float, float] = maze.start_center
         self.objective_marker_id: int = -1
@@ -1254,9 +1261,13 @@ class TrainingScenario:
               f"({point[0]:+.2f},{point[1]:+.2f},{point[2]:.2f}) "
               f"blast={PYRO_BLAST_RADIUS_M:.1f}m hits={hit_count}", flush=True)
 
+    def _cqb_contacts(self) -> List[Tuple[float, float]]:
+        return [(m.x, m.y) for m in self.mannequins if self.is_threat(m)]
+
     def guide_drone(self, drone, sim_now: float) -> None:
         """Set ``drone.training_target`` to the next waypoint / mannequin."""
         did = drone.drone_id
+        self.cqb.register_drone(did)
         state = self._guidance.get(did)
         if state is None:
             state = {
@@ -1264,6 +1275,8 @@ class TrainingScenario:
                 "target_cell": None,
                 "waypoints": [],
                 "wp_index": 0,
+                "hold_until": 0.0,
+                "cqb_tactic": "",
                 "replan_at": -1e9,
             }
             self._guidance[did] = state
@@ -1335,21 +1348,36 @@ class TrainingScenario:
                     mq = cand
                     path = cpath
             if mq is None:
-                # No armed threats left: hand control to the onboard swarm
-                # exploration task (five ToF rangefinders, autonomous_nav).
-                drone.training_target = None
+                # No armed threats left: keep sweeping the whole map with
+                # CQB clearing lanes at full speed (not random wandering).
+                self.swarm_task_active = True
                 drone.training_assess = False
                 drone.training_chase = False
                 drone.training_sprint = False
                 drone.payload_run = False
                 state["target_id"] = None
                 state["target_cell"] = None
-                state["waypoints"] = []
-                state["wp_index"] = 0
-                if not self.swarm_task_active:
-                    self.swarm_task_active = True
-                    print("[TRAINING] no armed threats remain -> SWARM_TASK "
-                          "(autonomous maze exploration with 5x ToF)", flush=True)
+                idx, hold, wp = advance_waypoints(
+                    state.get("waypoints") or [], int(state.get("wp_index", 0)),
+                    drone.position, sim_now, float(state.get("hold_until", 0.0)))
+                state["wp_index"] = idx
+                state["hold_until"] = hold
+                if wp is None:
+                    order = self.cqb.next_sweep_order(
+                        did, drone, sim_now, contacts=self._cqb_contacts())
+                    if order is not None and order.waypoints:
+                        state["waypoints"] = order.waypoints
+                        state["wp_index"] = 0
+                        state["hold_until"] = 0.0
+                        state["cqb_tactic"] = order.tactic
+                        idx, hold, wp = advance_waypoints(
+                            order.waypoints, 0, drone.position, sim_now, 0.0)
+                        state["wp_index"] = idx
+                        state["hold_until"] = hold
+                if wp is not None:
+                    apply_waypoint(drone, wp, state.get("cqb_tactic", ""))
+                else:
+                    drone.training_target = None
                 return
             self.swarm_task_active = False
             target_cell = (mq.row, mq.col)
@@ -1357,14 +1385,13 @@ class TrainingScenario:
                     target_cell != state.get("target_cell")):
                 state["target_id"] = mq.mannequin_id
                 state["target_cell"] = target_cell
-                # Build waypoint list from the current cell centre (if not
-                # already there) through every cell on the BFS route.
-                centers = [self.maze.cell_center(*cell) for cell in path]
-                if centers and math.hypot(centers[0][0] - drone.position[0],
-                                          centers[0][1] - drone.position[1]) < 0.35:
-                    centers = centers[1:]
-                state["waypoints"] = centers
+                order = self.cqb.route_order(
+                    did, drone, target_cell, sim_now,
+                    contacts=self._cqb_contacts(), goal_xy=(mq.x, mq.y))
+                state["waypoints"] = order.waypoints
                 state["wp_index"] = 0
+                state["hold_until"] = 0.0
+                state["cqb_tactic"] = order.tactic
             state["replan_at"] = sim_now + 0.5
 
         target_mq = next((m for m in self.mannequins
@@ -1378,19 +1405,13 @@ class TrainingScenario:
             return
 
         drone.training_assess = False
-        waypoints: List[Tuple[float, float]] = state.get("waypoints", [])  # type: ignore
-        wp_index = int(state.get("wp_index", 0))
-        while wp_index < len(waypoints):
-            wx, wy = waypoints[wp_index]
-            if math.hypot(wx - drone.position[0], wy - drone.position[1]) <= 0.30:
-                wp_index += 1
-            else:
-                break
+        wp_index, hold_until, wp = advance_waypoints(
+            state.get("waypoints") or [], int(state.get("wp_index", 0)),
+            drone.position, sim_now, float(state.get("hold_until", 0.0)))
         state["wp_index"] = wp_index
-        if wp_index < len(waypoints):
-            wx, wy = waypoints[wp_index]
-            drone.training_target = (wx, wy, 0.55)
-            drone.training_chase = False
+        state["hold_until"] = hold_until
+        if wp is not None:
+            apply_waypoint(drone, wp, state.get("cqb_tactic", ""))
             # The sprint may fire from the corridor approach as soon as the
             # mannequin is close and in clear view.
             self.update_payload_attack(drone, target_mq, sim_now)
@@ -1399,6 +1420,11 @@ class TrainingScenario:
             # Final leg: chase the moving armed mannequin and ram it.
             drone.training_target = (target_mq.x, target_mq.y, 0.55)
             drone.training_chase = True
+            try:
+                drone.training_face = None
+                drone.cqb_speed_mps = None
+            except Exception:
+                pass
             self.update_payload_attack(drone, target_mq, sim_now)
             self.update_attack_sprint(drone, target_mq)
 
@@ -1522,6 +1548,9 @@ class TrainingScenario:
                 text += "endless=ON "
             if len(self.entry_groups) > 1:
                 text += f"directions={len(self.entry_groups)} "
+        cqb_bits = self.cqb.stats_text()
+        if cqb_bits:
+            text += f"cqb[{cqb_bits}] "
         text += f"mothership={'ON' if self.mothership_online else 'OFFLINE'} "
         text += f"patrol={'PAUSED' if self.patrol_paused else 'ON'}"
         if self.enemy_fire_enabled or self.gun_shots > 0:

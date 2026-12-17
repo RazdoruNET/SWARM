@@ -72,6 +72,11 @@ from resilient_tasking import (
     MissionLease,
     ResilientTasking,
 )
+from cqb_tactics import (
+    CqbPlanner,
+    advance_waypoints,
+    apply_waypoint,
+)
 from swarm_vision import (
     DEFAULT_HALF_FOV_DEG,
     SharedVisibility,
@@ -149,6 +154,12 @@ class SwarmMind:
         self.drone_ids = [int(d) for d in drone_ids]
         self.launch_xy = launch_xy or maze.start_center
         self.cfg = config or SwarmConfig()
+        self.cqb = CqbPlanner(
+            maze, getattr(scenario, "reachable_cells", None),
+            launch_xy=self.launch_xy)
+        for did in self.drone_ids:
+            self.cqb.register_drone(did)
+        self._sweep_state: Dict[int, dict] = {}
         self.objective_xy = getattr(scenario, "objective_xy", maze.start_center)
         self._mq_by_id = {m.mannequin_id: m for m in scenario.mannequins}
 
@@ -241,6 +252,9 @@ class SwarmMind:
         self._next_recon_id = 1
         self._current_assignment = {d: None for d in self.drone_ids}
         self._takeover = {}
+        if hasattr(self, "cqb"):
+            self.cqb.reset()
+        self._sweep_state = {}
         self.resilience = ResilientTasking(
             self.drone_ids,
             degrade_hold_s=self.cfg.degrade_hold_s,
@@ -547,6 +561,13 @@ class SwarmMind:
         return assignment
 
     # --------------------------------------------------------- guidance
+    def _cqb_contacts(self, now: float) -> List[Tuple[float, float]]:
+        out: List[Tuple[float, float]] = []
+        for c in self.contacts.values():
+            if now - float(c.get("ts", 0.0)) <= self.cfg.contact_ttl_s:
+                out.append((float(c["x"]), float(c["y"])))
+        return out
+
     def _navigate(self, did: int, drone, goal_cell: Tuple[int, int],
                   mq, now: float, allow_chase: bool) -> bool:
         st = self._routes.setdefault(did, {})
@@ -554,26 +575,21 @@ class SwarmMind:
             drone.position[0], drone.position[1]))
         key = (goal_cell, mq.mannequin_id if mq is not None else None)
         if st.get("key") != key or now >= st.get("replan_at", 0.0):
-            path = self.scenario.bfs_path(cur, goal_cell)
-            centers = [self.maze.cell_center(*c) for c in path]
-            if centers and math.hypot(centers[0][0] - drone.position[0],
-                                      centers[0][1] - drone.position[1]) < 0.35:
-                centers = centers[1:]
-            st.update(key=key, waypoints=centers, wp_index=0,
+            order = self.cqb.route_order(
+                did, drone, goal_cell, now,
+                contacts=self._cqb_contacts(now),
+                goal_xy=((mq.x, mq.y) if mq is not None else None))
+            st.update(key=key, waypoints=order.waypoints, wp_index=0,
+                      hold_until=0.0, cqb_tactic=order.tactic,
                       replan_at=now + 0.6)
-        wps: List[Tuple[float, float]] = st.get("waypoints", [])  # type: ignore
-        idx = int(st.get("wp_index", 0))
-        while idx < len(wps):
-            wx, wy = wps[idx]
-            if math.hypot(wx - drone.position[0], wy - drone.position[1]) <= 0.32:
-                idx += 1
-            else:
-                break
+        wps = st.get("waypoints", [])
+        idx, hold_until, wp = advance_waypoints(
+            wps, int(st.get("wp_index", 0)), drone.position, now,
+            float(st.get("hold_until", 0.0)))
         st["wp_index"] = idx
-        if idx < len(wps):
-            wx, wy = wps[idx]
-            drone.training_target = (wx, wy, 0.55)
-            drone.training_chase = False
+        st["hold_until"] = hold_until
+        if wp is not None:
+            apply_waypoint(drone, wp, st.get("cqb_tactic", ""))
             target_mq = mq if allow_chase else None
             self.scenario.update_payload_attack(drone, target_mq, now)
             self.scenario.update_attack_sprint(drone, target_mq)
@@ -581,6 +597,11 @@ class SwarmMind:
         if mq is not None and allow_chase:
             drone.training_target = (mq.x, mq.y, 0.55)
             drone.training_chase = True
+            try:
+                drone.training_face = None
+                drone.cqb_speed_mps = None
+            except Exception:
+                pass
             self.scenario.update_payload_attack(drone, mq, now)
             self.scenario.update_attack_sprint(drone, mq)
         else:
@@ -592,17 +613,34 @@ class SwarmMind:
         return True
 
     def _patrol(self, did: int, drone, now: float) -> None:
-        cells = self._sector_cells(did)
-        if not cells:
-            cells = sorted(self.scenario.reachable_cells) or [(0, 0)]
-        idx = self._patrol_idx.get(did, 0) % len(cells)
-        goal = cells[idx]
-        st = self._routes.setdefault(did, {})
-        reached = self._navigate(did, drone, goal, None, now, allow_chase=False)
-        if reached and st.get("arrived_goal") != goal:
-            st["arrived_goal"] = goal
-            self._patrol_idx[did] = (idx + 1) % len(cells)
-            self.stats["patrol_cycles"] += 1
+        st = self._sweep_state.setdefault(did, {
+            "waypoints": [], "wp_index": 0, "hold_until": 0.0,
+            "cqb_tactic": ""})
+        idx, hold_until, wp = advance_waypoints(
+            st.get("waypoints") or [], int(st.get("wp_index", 0)),
+            drone.position, now, float(st.get("hold_until", 0.0)))
+        st["wp_index"] = idx
+        st["hold_until"] = hold_until
+        if wp is None:
+            order = self.cqb.next_sweep_order(
+                did, drone, now, contacts=self._cqb_contacts(now))
+            if order is not None and order.waypoints:
+                st["waypoints"] = order.waypoints
+                st["wp_index"] = 0
+                st["hold_until"] = 0.0
+                st["cqb_tactic"] = order.tactic
+                idx, hold_until, wp = advance_waypoints(
+                    order.waypoints, 0, drone.position, now, 0.0)
+                st["wp_index"] = idx
+                st["hold_until"] = hold_until
+                self.stats["patrol_cycles"] += 1
+        if wp is not None:
+            apply_waypoint(drone, wp, st.get("cqb_tactic", ""))
+            drone.training_sprint = False
+            self.scenario.update_payload_attack(drone, None, now)
+        else:
+            # Fallback for degenerate maps: no navigation target
+            drone.training_target = None
 
     # ------------------------------------------------------ mapping / recon
     def start_map_setup(self) -> None:
@@ -1031,4 +1069,4 @@ class SwarmMind:
                 f"evade={fsm_counts[FSM_EVADE]} "
                 f"land={fsm_counts[FSM_LAND]}] "
                 f"msg tx={self.stats['tx_messages']} rx={self.stats['rx_messages']} "
-                f"relay={self.stats['relayed_contacts']}")
+                f"relay={self.stats['relayed_contacts']} cqb[{self.cqb.stats_text()}]")
