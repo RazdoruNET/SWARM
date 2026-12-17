@@ -29,6 +29,7 @@ try:
     from .net_udp import NetworkEngine
     from .swarm_coordinator import SwarmCoordinator
     from .vision_engine import VisionEngine
+    from .web_console import WebConsole
     from .wifi_sensing import WifiSensingEngine
 except ImportError:
     from frame_assembler import AssembledFrame, FrameAssembler
@@ -36,6 +37,7 @@ except ImportError:
     from net_udp import NetworkEngine
     from swarm_coordinator import SwarmCoordinator
     from vision_engine import VisionEngine
+    from web_console import WebConsole
     from wifi_sensing import WifiSensingEngine
 
 log = logging.getLogger("server")
@@ -138,6 +140,10 @@ class SwarmServerApp:
             ip, data, cfg.control_port)
 
         self.frame_processor: Optional[FrameProcessor] = None
+        self.web = WebConsole(
+            cfg, self.coordinator, self.wifi_sensing,
+            frames_getter=lambda: (self.frame_processor.frames
+                                   if self.frame_processor is not None else {}))
         self.stop_event: Optional[asyncio.Event] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._auto_arm_since: Optional[float] = None
@@ -166,6 +172,9 @@ class SwarmServerApp:
             st = self.wifi_sensing.summary(now)
             log.info("[CSI] %s links=%d active=%d max_score=%.3f",
                      event, st["links"], st["active_links"], st["max_score"])
+            self.web.add_event(
+                "csi", f"{event}: линков {st['links']}, активных "
+                       f"{st['active_links']}, score {st['max_score']:.3f}")
 
     def _on_relay(self, info: dict, addr: Tuple[str, int]) -> None:
         # Reassembled telemetry/cam-status relay payloads are already routed by
@@ -315,12 +324,14 @@ class SwarmServerApp:
                 pass
 
         await self.network.start()
+        web_ok = await self.web.start()
         if self.cfg.auth_key == DEFAULT_AUTH_KEY:
             log.warning("SWARM_AUTH_KEY is using the insecure default value; "
                         "set a unique shared key on server and drones")
-        log.info("SWARM server started: vision=%s classic=%s hud=%s",
+        log.info("SWARM server started: vision=%s classic=%s hud=%s web=%s",
                  self.vision.mode, self.cfg.classic_mode,
-                 "on" if (self.cfg.hud_enabled and not self.hud.headless) else "off")
+                 "on" if (self.cfg.hud_enabled and not self.hud.headless) else "off",
+                 f"{self.cfg.web_host}:{self.web.bound_port}" if web_ok else "off")
 
         tasks = [
             asyncio.create_task(self.frame_processor.run(), name="vision"),
@@ -339,6 +350,7 @@ class SwarmServerApp:
             if self.frame_processor is not None:
                 self.frame_processor.close()
             self.network.stop()
+            await self.web.stop()
             self.hud.close()
             self.coordinator.save_map()
             log.info("SWARM server stopped")
@@ -351,6 +363,12 @@ def parse_args(argv=None):
     parser.add_argument("--classic-mode", choices=["hsv", "aruco"], default=None,
                         help="override config.classic_mode")
     parser.add_argument("--no-hud", action="store_true", help="disable OpenCV HUD")
+    parser.add_argument("--no-web", action="store_true",
+                        help="disable the LAN web operator console")
+    parser.add_argument("--web-host", default=None,
+                        help="web console bind host (default SWARM_WEB_HOST)")
+    parser.add_argument("--web-port", type=int, default=None,
+                        help="web console port (default SWARM_WEB_PORT)")
     parser.add_argument("--map-file", default=None,
                         help="override SWARM_MAP_FILE (prebuilt map JSON)")
     parser.add_argument("--auto-arm", action="store_true",
@@ -374,6 +392,12 @@ def main(argv=None) -> int:
         cfg.classic_mode = args.classic_mode
     if args.no_hud:
         cfg.hud_enabled = False
+    if args.no_web:
+        cfg.web_enabled = False
+    if args.web_host:
+        cfg.web_host = args.web_host
+    if args.web_port is not None:
+        cfg.web_port = args.web_port
     if args.map_file:
         cfg.map_file = args.map_file
     if args.auto_arm:

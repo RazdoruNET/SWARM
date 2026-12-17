@@ -226,6 +226,13 @@ class Config:
     csi_min_frames: int = _env_int("SWARM_CSI_MIN_FRAMES", 8)
     csi_score_interval_s: float = _env_float("SWARM_CSI_SCORE_INTERVAL_S", 0.05)
 
+    # ----------------------------------------------------------- web console
+    # Lightweight HTTP operator console for the LAN (http://<host>:<port>).
+    # No authentication: expose only inside a trusted local network.
+    web_enabled: bool = os.environ.get("SWARM_WEB", "1") != "0"
+    web_host: str = os.environ.get("SWARM_WEB_HOST", "0.0.0.0")
+    web_port: int = _env_int("SWARM_WEB_PORT", 8080)
+
     # ------------------------------------------------------------------- HUD
     hud_enabled: bool = os.environ.get("SWARM_HUD", "1") != "0"
     hud_show_map: bool = os.environ.get("SWARM_HUD_MAP", "1") != "0"

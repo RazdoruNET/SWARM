@@ -233,6 +233,14 @@ M4 (RL, CW)  = T + roll + pitch - yaw
 - **Сервер (`server/wifi_sensing.py`):** по каждому линку считает нормированный RMS флуктуаций амплитуд в скользящем окне `SWARM_CSI_WINDOW_S` (1.5 с) и доминирующую доплеровскую частоту; `score >= SWARM_CSI_MOTION_THRESHOLD` (0.03) → `motion`, удержание `SWARM_CSI_PRESENCE_TIMEOUT_S` (3 с) → `presence`, линк истекает через `SWARM_CSI_LINK_TIMEOUT_S` (2 с). События `motion_start/end`, `presence_start/end` пишутся в лог, статус `RF IDLE/PRESENCE/MOTION` выводится в HUD на плитке карты. Отключается `SWARM_CSI=0`, порт — `SWARM_CSI_PORT`.
 - **Ограничения:** уверенно — движение за гипсокартоном/деревом на 1–5 м; кирпич — только движение вблизи; бетон/статика/дыхание — нет; «скелет» (WiFi DensePose) ESP32 SISO не воспроизводит. В полёте пропеллеры дают сильный шум — сенсить в статике/на парковке, калибровать порог по пустой комнате.
 
+#### 3.4.5 Веб-консоль оператора (локальная сеть)
+
+- **Доступ:** сервер поднимает встроенный HTTP-сервер на `SWARM_WEB_HOST:SWARM_WEB_PORT` (по умолчанию `0.0.0.0:8080`), консоль открывается с любого устройства в локальной сети: `http://<ip-матки>:8080/`. Отключается `SWARM_WEB=0`, `--no-web`, порт/адрес — `--web-port` / `--web-host` или `SWARM_WEB_PORT` / `SWARM_WEB_HOST`.
+- **Что показывает:** список бортов (статус, фаза, АКБ, высота, курс, FPS, возраст линка, цель/трекер), видео выбранного борта (`/api/frame/<id>.jpg`), ToF-дальномеры, глобальная карта (`OccupancyMap` + позиции бортов + контакты/противники), состояние и линки Wi-Fi CSI, журнал событий и веб-команд.
+- **Управление:** кнопки и пери-бортовые действия — `ARM ALL`, `DISARM ALL`, `E-STOP`, `LAND ALL`, `AUTONOMOUS`, `Toggle selected`, выбор/цикл борта, `ARM/DISARM/LAND` для выбранного борта. Используются те же методы `SwarmCoordinator`, что и в OpenCV HUD; каждое действие логируется.
+- **API (JSON):** `GET /api/state` — полный снимок состояния, `GET /api/health`, `GET /api/frame/<id>.jpg`, `POST /api/control` с `{"action": "...", "drone_id": ...}` (действия: `arm_all`, `disarm_all`, `estop_all`, `land_all`, `force_autonomous_all`, `toggle_selected`, `cycle_selected`, `select`, `select_index`, `arm_drone`, `disarm_drone`, `land_drone`).
+- **Безопасность:** веб-консоль не имеет аутентификации и предназначена только для доверенной локальной сети (не пробрасывать порт наружу). Для управления бортами по-прежнему используется подписанный HMAC канал UDP 5602; веб-интерфейс лишь вызывает `SwarmCoordinator` на матке.
+
 ### 3.5 Бюджет задержек (целевые значения)
 
 | Звено | Оценка |
@@ -366,6 +374,9 @@ Failsafe — **latching**: автоматического возврата в `A
 │   ├── vision_engine.py           # classic HSV/ArUco и YOLO-детектор
 │   ├── swarm_coordinator.py       # реестр бортов, PID-наведение, общий контакт, watchdog
 │   ├── occupancy_map.py           # глобальная карта из ToF + dead reckoning
+│   ├── wifi_sensing.py            # Wi-Fi CSI: движение/присутствие по линкам
+│   ├── web_console.py             # LAN веб-консоль: HTTP API + статика UI
+│   ├── web/                       # index.html / app.js / style.css (без CDN)
 │   └── hud_dashboard.py           # операторский HUD: плитки, телеметрия, карта, видео
 ├── /sim                           # цифровой двойник роя (PyBullet SITL)
 │   ├── README.md                  # запуск, сцены, модули симулятора

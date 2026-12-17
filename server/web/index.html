@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SWARM — диспетчерская матки</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">◈</span>
+      <div>
+        <h1>SWARM</h1>
+        <div class="sub">диспетчерская матки</div>
+      </div>
+    </div>
+    <div class="top-status">
+      <div id="conn" class="pill pill-bad">нет связи</div>
+      <div id="clock" class="clock">--:--:--</div>
+    </div>
+  </header>
+
+  <main>
+    <section class="card controls">
+      <div class="row">
+        <button class="btn btn-arm" data-action="arm_all">ARM ALL</button>
+        <button class="btn btn-disarm" data-action="disarm_all">DISARM ALL</button>
+        <button class="btn btn-estop" data-action="estop_all">E-STOP</button>
+        <button class="btn btn-land" data-action="land_all">LAND ALL</button>
+        <button class="btn" data-action="force_autonomous_all">AUTONOMOUS</button>
+        <button class="btn" data-action="toggle_selected">Toggle selected</button>
+        <button class="btn" data-action="cycle_selected">Следующий борт</button>
+      </div>
+      <div id="flash" class="flash"></div>
+    </section>
+
+    <section class="grid">
+      <div class="card fleet">
+        <div class="card-head">
+          <h2>Борт</h2>
+          <span id="fleet-count" class="muted"></span>
+        </div>
+        <div id="fleet" class="fleet-list"></div>
+      </div>
+
+      <div class="card video">
+        <div class="card-head">
+          <h2>Видео <span id="video-title" class="muted"></span></h2>
+          <span id="video-fps" class="muted"></span>
+        </div>
+        <div class="video-box">
+          <img id="video" alt="видео с борта">
+          <div id="video-empty" class="video-empty">нет кадров</div>
+        </div>
+        <div id="tof" class="tof"></div>
+        <div id="detect" class="detect muted"></div>
+      </div>
+
+      <div class="card map">
+        <div class="card-head">
+          <h2>Карта</h2>
+          <span id="map-info" class="muted"></span>
+        </div>
+        <canvas id="map-canvas"></canvas>
+        <div class="legend">
+          <span><i class="sw sw-free"></i>свободно</span>
+          <span><i class="sw sw-wall"></i>стена</span>
+          <span><i class="sw sw-drone"></i>борт</span>
+          <span><i class="sw sw-enemy"></i>цель/контакт</span>
+        </div>
+      </div>
+
+      <div class="card csi">
+        <div class="card-head">
+          <h2>Wi-Fi CSI</h2>
+          <span id="csi-state" class="pill pill-idle">—</span>
+        </div>
+        <div id="csi-stats" class="csi-stats"></div>
+        <div class="table-wrap">
+          <table id="csi-table">
+            <thead>
+              <tr>
+                <th>RX</th><th>TX MAC</th><th>score</th><th>пик, Гц</th>
+                <th>выборка</th><th>RSSI</th><th>возраст</th>
+              </tr>
+            </thead>
+            <tbody id="csi-body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card events">
+        <div class="card-head">
+          <h2>Журнал</h2>
+          <span class="muted">последние события</span>
+        </div>
+        <div id="events" class="events-list"></div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

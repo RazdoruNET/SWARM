@@ -234,6 +234,28 @@ class WifiSensingEngine:
     def max_score(self) -> float:
         return max((b.score for b in self.links.values()), default=0.0)
 
+    def links_summary(self, now: Optional[float] = None) -> List[dict]:
+        out: List[dict] = []
+        for buf in self.links.values():
+            age = None
+            if now is not None:
+                age = round(max(0.0, now - buf.last_seen), 3)
+            out.append({
+                "rx_id": buf.rx_id,
+                "tx_mac": buf.tx_mac,
+                "score": round(buf.score, 4),
+                "motion": buf.motion,
+                "peak_hz": round(buf.peak_hz, 2),
+                "frames": len(buf.amps),
+                "n_subcarriers": buf.n_subcarriers,
+                "rssi_dbm": buf.rssi_dbm,
+                "channel": buf.channel,
+                "sample_hz": round(buf.sample_hz, 1),
+                "last_seen_age_s": age,
+            })
+        out.sort(key=lambda item: item["score"], reverse=True)
+        return out
+
     def summary(self, now: Optional[float] = None) -> dict:
         active_links = sum(1 for b in self.links.values() if b.motion)
         max_score = self.max_score()
