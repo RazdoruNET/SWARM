@@ -12,6 +12,8 @@ Scene types (``--maze``):
 * ``entrance``   - apartment-building entrance hall with mailboxes/elevator;
 * ``outdoor``    - fenced yard with trees and benches (no ceiling);
 * ``parking``    - open-air parking lot with cars, lamps and trees;
+* ``underground_parking`` - 200x200 m underground parking: two car halls
+  separated by columns, parking sections and north utility rooms;
 * ``random``     - pick a random scene type and random seed every run.
 
 Indoor scenes have a ceiling.  The ceiling is split into a collision body
@@ -91,11 +93,17 @@ CAR_COLORS = [
     (0.55, 0.55, 0.58, 1.0), (0.10, 0.38, 0.30, 1.0),
     (0.72, 0.55, 0.12, 1.0),
 ]
+UNDERGROUND_WALL_RGBA = (0.36, 0.37, 0.39, 1.0)
+UNDERGROUND_FLOOR_RGBA = (0.15, 0.16, 0.17, 1.0)
+UNDERGROUND_CEILING_RGBA = (0.10, 0.11, 0.12, 1.0)
+UNDERGROUND_COLUMN_RGBA = (0.58, 0.58, 0.60, 1.0)
 
-INDOOR_SCENES = ("labyrinth", "apartment", "stairwell", "entrance")
+INDOOR_SCENES = ("labyrinth", "apartment", "stairwell", "entrance",
+                 "underground_parking")
 OUTDOOR_SCENES = ("outdoor", "parking")
 SCENE_NAMES = ("labyrinth_1", "labyrinth_2", "labyrinth_3", "testing_arena",
-               "apartment", "stairwell", "entrance", "outdoor", "parking")
+               "apartment", "stairwell", "entrance", "outdoor", "parking",
+               "underground_parking")
 
 
 def _wrap_deg(a: float) -> float:
@@ -130,6 +138,10 @@ class Maze:
         self.open_north: List[List[bool]] = [[False] * cols for _ in range(rows)]
         self.room_cells: Set[Tuple[int, int]] = set()
         self.room_centers: List[Tuple[float, float]] = []
+        # Optional attack entry groups (one list per direction / gate).
+        self.entry_groups: List[List[Tuple[int, int]]] = []
+        # Optional named parking sectors for scene diagnostics.
+        self.sections: List[dict] = []
         self.start_center: Tuple[float, float] = (0.0, 0.0)
 
         self.wall_ids: Set[int] = set()
@@ -308,7 +320,8 @@ class MazeBuilder:
             if seed is None:
                 seed = random.SystemRandom().randrange(1, 1_000_000)
         base = name.split(":", 1)[0]
-        if base in ("apartment", "stairwell", "entrance", "outdoor", "parking"):
+        if base in ("apartment", "stairwell", "entrance", "outdoor", "parking",
+                    "underground_parking"):
             if ":" in name:
                 try:
                     seed = int(name.split(":", 1)[1])
@@ -464,9 +477,11 @@ class MazeBuilder:
                      target_size: float, scale: float = 1.0) -> Maze:
         out = base in OUTDOOR_SCENES
         def_cols = {"apartment": 9, "stairwell": 7, "entrance": 9,
-                    "outdoor": 11, "parking": 11}[base]
+                    "outdoor": 11, "parking": 11,
+                    "underground_parking": 50}[base]
         def_rows = {"apartment": 7, "stairwell": 10, "entrance": 9,
-                    "outdoor": 9, "parking": 8}[base]
+                    "outdoor": 9, "parking": 8,
+                    "underground_parking": 50}[base]
         if cols is None:
             cols = max(3, int(round(def_cols * scale)))
         else:
@@ -476,11 +491,14 @@ class MazeBuilder:
         else:
             rows = int(rows)
         if cell_size == DEFAULT_CELL_SIZE:
-            cell_size = 2.1 if out else 1.7
+            if base == "underground_parking":
+                cell_size = 4.0  # 50 x 50 cells = 200 x 200 m
+            else:
+                cell_size = 2.1 if out else 1.7
         if wall_height == DEFAULT_WALL_HEIGHT:
             wall_height = {"apartment": 2.6, "stairwell": 4.6,
                            "entrance": 3.0, "outdoor": 1.4,
-                           "parking": 1.15}[base]
+                           "parking": 1.15, "underground_parking": 3.0}[base]
         maze = Maze(self.client, name, seed, cols, rows, cell_size,
                     wall_thickness, wall_height)
         maze.target_z = target_z
@@ -497,6 +515,8 @@ class MazeBuilder:
             self._build_outdoor(maze, rng)
         elif base == "parking":
             self._build_parking(maze, rng)
+        elif base == "underground_parking":
+            self._build_underground_parking(maze, rng)
 
         self._build_target(maze, target_size)
         override = getattr(maze, "_candidate_override", None)
@@ -772,6 +792,147 @@ class MazeBuilder:
             (maze.cell_center(r, c)[0], maze.cell_center(r, c)[1], maze.target_z)
             for r in lane_rows for c in range(cols)
         ]
+
+    # ------------------------------------------------------ underground parking
+    def _build_underground_parking(self, maze: Maze, rng: random.Random) -> None:
+        """200 x 200 m underground parking (50 x 50 cells of 4 m).
+
+        Layout:
+          * north strip rows 0..4 - five utility rooms with doors to the
+            service corridor (row 5);
+          * rows 7..45, cols 2..23 - west car hall (sections A north / B south);
+          * rows 7..45, cols 26..47 - east car hall (sections C north / D south);
+          * cols 24..25 - central lane with a structural column line dividing
+            the two halls;
+          * rows 46..49 - south service lane; the launch/objective pad is at
+            the map centre cell (25, 25);
+          * three attack entry groups: WEST (col 1), EAST (col 48) and SOUTH
+            (row 47..48) so enemies can come from three directions.
+        """
+        cols, rows = maze.cols, maze.rows
+        self._open_all(maze)
+
+        # 1. North utility rooms (rows 0..4), one door each to the corridor.
+        room_row_count = 5
+        rooms = [
+            ("Электрощитовая", 1, 9),
+            ("Венткамера", 10, 19),
+            ("Склад", 20, 29),
+            ("Мастерская", 30, 39),
+            ("Диспетчерская", 40, 48),
+        ]
+        for _name, c0, c1 in rooms:
+            cells = [(r, c) for r in range(room_row_count)
+                     for c in range(c0, c1 + 1)]
+            maze.room_cells.update(cells)
+            maze.room_centers.append(self._cells_center(maze, cells))
+            if c0 > 0:
+                for r in range(room_row_count):
+                    maze.open_east[r][c0 - 1] = False
+            if c1 < cols - 1:
+                for r in range(room_row_count):
+                    maze.open_east[r][c1] = False
+            door_col = (c0 + c1) // 2
+            for c in range(c0, c1 + 1):
+                maze.open_north[room_row_count - 1][c] = (c == door_col)
+
+        # 2. Concrete shell: floor, ceiling and all partition walls.
+        self._build_static_geometry(
+            maze, UNDERGROUND_WALL_RGBA, UNDERGROUND_FLOOR_RGBA,
+            UNDERGROUND_CEILING_RGBA)
+
+        start_cell = (rows // 2, cols // 2)
+        maze.start_center = maze.cell_center(*start_cell)
+        self._add_marker_pad(maze, maze.start_center)
+
+        # 3. Two car halls split into four named sections.
+        hall_specs = [
+            ("A", 7, 25, 2, 23),
+            ("B", 26, 45, 2, 23),
+            ("C", 7, 25, 26, 47),
+            ("D", 26, 45, 26, 47),
+        ]
+        for name, r0, r1, c0, c1 in hall_specs:
+            cells = [(r, c) for r in range(r0, r1 + 1)
+                     for c in range(c0, c1 + 1)]
+            maze.sections.append({"name": name, "cells": cells})
+            maze.room_centers.append(self._cells_center(maze, cells))
+
+        # Central column line separating the west and east halls (x = 0).
+        for r in range(9, 45, 3):
+            _cx, cy = maze.cell_center(r, cols // 2)
+            self._add_cylinder((0.0, cy, maze.wall_height * 0.5), 0.45,
+                               maze.wall_height, UNDERGROUND_COLUMN_RGBA, maze)
+        # Hazard floor stripe along the hall divider.
+        self._add_visual_box((0.0, 0.0, 0.012),
+                             (0.10, maze.height * 0.37, 0.006),
+                             (0.95, 0.80, 0.15, 1.0))
+
+        # Structural columns on the hall grid intersections (cheap collision
+        # cylinders; they sit on cell corners so BFS cell-centre paths clear).
+        for _name, r0, r1, c0, c1 in hall_specs:
+            for r in range(r0 + 2, r1, 4):
+                for c in range(c0 + 3, c1, 5):
+                    x = maze.x0 + c * maze.cell_size
+                    y = maze.y0 + r * maze.cell_size
+                    self._add_cylinder((x, y, maze.wall_height * 0.5), 0.28,
+                                       maze.wall_height,
+                                       UNDERGROUND_COLUMN_RGBA, maze)
+
+        # Parked cars in bay rows; occupied cells are closed for BFS.
+        bay_rows = list(range(10, 46, 4))
+        for _name, r0, r1, c0, c1 in hall_specs:
+            for r in bay_rows:
+                if r < r0 or r > r1:
+                    continue
+                for c in range(c0 + 1, c1):
+                    if rng.random() >= 0.24:
+                        continue
+                    cx, cy = maze.cell_center(r, c)
+                    self._add_parking_car(maze, rng, cx, cy)
+                    self._block_cell(maze, r, c)
+
+        # 4. Utility room clutter (off the door axis, cells stay navigable).
+        for _name, c0, c1 in rooms:
+            for c, r, ox in ((c0 + 1, 1, 1.1), (c1 - 1, 1, -1.1),
+                             (c0 + 1, 3, 1.1), (c1 - 1, 3, -1.1)):
+                if r >= room_row_count:
+                    continue
+                cx, cy = maze.cell_center(r, c)
+                self._add_box((cx + ox, cy, 0.35), (0.30, 0.30, 0.35),
+                              CRATE_RGBA, "obstacle", maze)
+
+        # 5. Three attack directions: WEST, EAST and SOUTH perimeter lanes.
+        reachable = self._reachable_cells(maze, start_cell)
+        west = sorted(c for c in reachable
+                      if c[1] <= 1 and 12 <= c[0] <= 38)
+        east = sorted(c for c in reachable
+                      if c[1] >= cols - 2 and 12 <= c[0] <= 38)
+        south = sorted(c for c in reachable
+                       if c[0] >= rows - 3 and 12 <= c[1] <= 38)
+        maze.entry_groups = [west, east, south]
+
+        lane_candidates = []
+        for r in range(6, rows - 1):
+            for c in range(0, cols):
+                if (r, c) in reachable and (r % 4 in (0, 1, 2)):
+                    lane_candidates.append(
+                        (maze.cell_center(r, c)[0],
+                         maze.cell_center(r, c)[1], maze.target_z))
+        if lane_candidates:
+            maze._candidate_override = lane_candidates
+
+    def _add_parking_car(self, maze: Maze, rng: random.Random,
+                         x: float, y: float) -> None:
+        """Car parked perpendicular to the driving lane (long axis along Y)."""
+        color = rng.choice(CAR_COLORS)
+        body_half = (0.86, 1.78, 0.48)
+        self._add_box((x, y, 0.08 + body_half[2]), body_half, color,
+                      "obstacle", maze)
+        cabin_half = (0.72, 1.02, 0.30)
+        self._add_box((x, y + 0.1,
+                       0.08 + 2 * body_half[2] + cabin_half[2] - 0.05),
+                      cabin_half, (0.10, 0.12, 0.15, 1.0), "obstacle", maze)
 
     # ---------------------------------------------------------- scene props
     def _add_marker_pad(self, maze: Maze, center: Tuple[float, float]) -> None:

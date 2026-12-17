@@ -41,6 +41,7 @@ every run, so every launch produces a different layout:
 | `entrance` | Apartment-building entrance hall (mailboxes, columns, bench) |
 | `outdoor` | Fenced yard with trees, benches and bushes (no ceiling) |
 | `parking` | Open-air parking lot with parked cars, bay lines, lamps, trees |
+| `underground_parking` | 200×200 m underground parking: two car halls (sections A–D) split by a column line, parked cars, five north utility rooms, three attack entry directions (W/E/S) |
 
 You can force a reproducible layout with `--maze apartment:1234` (any scene
 name followed by `:seed`) or `--maze-seed 1234`.
@@ -305,7 +306,11 @@ Two behaviours are available:
   attackers are replaced by a new wave from the perimeter, so the defense
   keeps running.  Defaults for `--assault`: `--drones 3 --mannequins 5
   --armed-ratio 1.0 --mannequin-speed 0.7`.  Hotkey `R` restarts the waves and
-  resets the counters.
+  resets the counters.  On scenes with `entry_groups` (e.g.
+  `underground_parking`) respawns rotate through the entry directions
+  round-robin (WEST/EAST/SOUTH); `--endless-enemies` disables automatic
+  white-flag surrender so every attacker must be neutralised/breached and
+  respawns indefinitely.
 
 One armed mannequin is the **white-flag** mannequin: when the drone closes
 within `--surrender-distance` (default 2.0 m) it drops its weapon onto the

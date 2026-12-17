@@ -15,8 +15,8 @@ mannequin opponents; in server mode virtual drones register themselves over
 UDP 5600/5601 and receive commands on 5602.
 
 Scenes (``--maze``): labyrinth_1/2/3, testing_arena, apartment, stairwell,
-entrance, outdoor, parking, seed:N or ``random`` (default: random scene type
-and random seed every run).
+entrance, outdoor, parking, underground_parking (200x200 m), seed:N or
+``random`` (default: random scene type and random seed every run).
 
 Hotkeys (PyBullet window):
     B - toggle simulated server link loss (ControlPacket blackhole)
@@ -131,8 +131,9 @@ def parse_args(argv=None) -> argparse.Namespace:
                     help="number of drones (1..5); default 1, or 3 for training")
     ap.add_argument("--maze", default="random",
                     help="scene: labyrinth_1/2/3, testing_arena, apartment, "
-                         "stairwell, entrance, outdoor, parking, seed:N or "
-                         "random (default; new layout each run)")
+                         "stairwell, entrance, outdoor, parking, "
+                         "underground_parking, seed:N or random "
+                         "(default; new layout each run)")
     ap.add_argument("--camera-mode", default="top",
                     choices=("top", "third", "fpv"),
                     help="observer camera: top (ceiling transparent), "
@@ -184,6 +185,9 @@ def parse_args(argv=None) -> argparse.Namespace:
                     help="building-assault scenario (implies --training): "
                          "mannequins advance on the building core and the "
                          "swarm must stop the invasion (default at startup)")
+    ap.add_argument("--endless-enemies", action="store_true",
+                    help="assault: endless respawns from every entry direction "
+                         "(disables automatic white-flag surrender)")
     ap.add_argument("--assault-headstart", type=float, default=0.35,
                     help="fraction of the route attackers already advanced at "
                          "start / after R (0 = start from the perimeter)")
@@ -533,6 +537,7 @@ def run_simulation(args: argparse.Namespace) -> int:
             ram_sprint=not args.no_ram_sprint,
             shooters=args.shooters,
             evade=not args.no_evade,
+            endless=args.endless_enemies,
         )
         # The training autopilot supplies the target; disable the HSV cube
         # detector and hide the normal target cube below the floor.

@@ -138,13 +138,15 @@ class TrainingScenario:
                  assault_headstart: float = 0.35,
                  ram_sprint: bool = True,
                  shooters: int = 0,
-                 evade: bool = True) -> None:
+                 evade: bool = True,
+                 endless: bool = False) -> None:
         self.client = client
         self.maze = maze
         self.rng = rng or random.Random(4242)
         self.mannequin_speed = float(mannequin_speed)
         self.surrender_distance = float(surrender_distance)
         self.assault = bool(assault)
+        self.endless = bool(endless)
         self.assault_headstart = float(max(0.0, min(0.8, assault_headstart)))
         self.ram_sprint = bool(ram_sprint)
         self.sprint_launches = 0
@@ -188,6 +190,8 @@ class TrainingScenario:
         self.objective_xy: Tuple[float, float] = maze.start_center
         self.objective_marker_id: int = -1
         self.entry_cells: List[Tuple[int, int]] = []
+        self.entry_groups: List[List[Tuple[int, int]]] = []
+        self._assault_group_cursor = 0
         self.assault_span: float = 1.0
         if self.assault:
             self._init_assault_geometry(count)
@@ -196,14 +200,15 @@ class TrainingScenario:
         self.mannequins: List[Mannequin] = []
         surrender_assigned = False
         for i in range(count):
-            if self.assault and i < len(self.entry_cells):
-                cell = self.entry_cells[i]
+            if self.assault:
+                cell = self._assault_entry_cell(occupied=used)
             else:
                 cell = self._pick_cell(start_cell, used, min_dist_cells=2)
             used.add(cell)
             cx, cy = maze.cell_center(*cell)
             body_id = self._create_mannequin_body(armed_flags[i], cx, cy)
-            can_surrender = bool(armed_flags[i] and not surrender_assigned)
+            can_surrender = bool(armed_flags[i] and not surrender_assigned and
+                                 not self.endless)
             if can_surrender:
                 surrender_assigned = True
             mq = Mannequin(
@@ -242,14 +247,34 @@ class TrainingScenario:
         return math.hypot(x - self.objective_xy[0], y - self.objective_xy[1])
 
     def _init_assault_geometry(self, count: int) -> None:
-        cells = [(r, c) for r in range(self.maze.rows)
-                 for c in range(self.maze.cols)
-                 if (r, c) != self.objective_cell and
-                 (r, c) in self.reachable_cells]
-        cells.sort(key=lambda rc: self._dist_to_objective(
-            *self.maze.cell_center(*rc)), reverse=True)
-        self.entry_cells = cells[:max(count + 2, 6)]
-        far = cells[0] if cells else self.objective_cell
+        groups: List[List[Tuple[int, int]]] = []
+        for grp in getattr(self.maze, "entry_groups", None) or []:
+            valid = [c for c in grp
+                     if c in self.reachable_cells and c != self.objective_cell]
+            if valid:
+                groups.append(valid)
+        if groups:
+            self.entry_groups = groups
+            self.entry_cells = []
+            for i in range(max(len(g) for g in groups)):
+                for grp in groups:
+                    cell = grp[i % len(grp)]
+                    if cell not in self.entry_cells:
+                        self.entry_cells.append(cell)
+                if len(self.entry_cells) >= max(count + 2, 6):
+                    break
+        else:
+            cells = [(r, c) for r in range(self.maze.rows)
+                     for c in range(self.maze.cols)
+                     if (r, c) != self.objective_cell and
+                     (r, c) in self.reachable_cells]
+            cells.sort(key=lambda rc: self._dist_to_objective(
+                *self.maze.cell_center(*rc)), reverse=True)
+            self.entry_cells = cells[:max(count + 2, 6)]
+            self.entry_groups = [self.entry_cells] if self.entry_cells else []
+        far_cells = [c for grp in self.entry_groups for c in grp] or self.entry_cells
+        far = max(far_cells, key=lambda rc: self._dist_to_objective(
+            *self.maze.cell_center(*rc))) if far_cells else self.objective_cell
         self.assault_span = max(1.0, self._dist_to_objective(
             *self.maze.cell_center(*far)))
 
@@ -299,10 +324,21 @@ class TrainingScenario:
         except Exception:
             pass
 
-    def _assault_entry_cell(self, avoid_xy: Optional[Tuple[float, float]] = None
-                            ) -> Tuple[int, int]:
-        occupied = {(m.row, m.col) for m in self.mannequins}
-        candidates = [c for c in self.entry_cells if c not in occupied]
+    def _assault_entry_cell(self, avoid_xy: Optional[Tuple[float, float]] = None,
+                            occupied: Optional[set] = None) -> Tuple[int, int]:
+        if occupied is None:
+            occupied = {(m.row, m.col) for m in self.mannequins}
+        groups = self.entry_groups or ([self.entry_cells] if self.entry_cells
+                                       else [[self.objective_cell]])
+        candidates: List[Tuple[int, int]] = []
+        n = len(groups)
+        for _ in range(n):
+            grp = groups[self._assault_group_cursor % n]
+            self._assault_group_cursor = (self._assault_group_cursor + 1) % n
+            free = [c for c in grp if c not in occupied]
+            if free:
+                candidates = free
+                break
         if not candidates:
             candidates = self.entry_cells or [self.objective_cell]
         if avoid_xy is not None:
@@ -335,10 +371,7 @@ class TrainingScenario:
         """Restart the assault wave from the perimeter (hotkey R)."""
         used: set = set()
         for mq in self.mannequins:
-            cell = next((c for c in self.entry_cells if c not in used),
-                        self.entry_cells[0] if self.entry_cells else mq.entry_cell)
-            if cell is None:
-                continue
+            cell = self._assault_entry_cell(occupied=used)
             used.add(cell)
             mq.entry_cell = cell
             mq.surrendered = False
@@ -409,6 +442,11 @@ class TrainingScenario:
         return nbrs
 
     def bfs_path(self, start: Tuple[int, int], goal: Tuple[int, int]) -> List[Tuple[int, int]]:
+        if self.reachable_cells and start not in self.reachable_cells:
+            # A drone hovering over a parked car / blocked cell still needs a
+            # route: snap the start to the nearest navigable cell.
+            start = min(self.reachable_cells,
+                        key=lambda c: (abs(c[0] - start[0]) + abs(c[1] - start[1]), c))
         if start == goal:
             return [start]
         queue: Deque[Tuple[int, int]] = deque([start])
@@ -719,7 +757,7 @@ class TrainingScenario:
         return mq
 
     def _auto_surrender_near(self, drone, sim_now: float) -> bool:
-        if self.surrender_distance <= 0.0:
+        if self.endless or self.surrender_distance <= 0.0:
             return False
         happened = False
         for mq in self.mannequins:
@@ -796,6 +834,8 @@ class TrainingScenario:
             f"conf={det.confidence:.2f} -> NON-THREAT")
         print(f"[TRAINING] {self.last_white_flag_text}", flush=True)
         drone.training_assess = False
+        if self.endless and self.assault:
+            self._respawn_attacker(mq, sim_now, count_wave=True)
         for st in self._guidance.values():
             st["replan_at"] = -1e9
         return True
@@ -1468,6 +1508,10 @@ class TrainingScenario:
             text += (f"assault=ON intercepted={self.intercepted} "
                      f"breached={self.breaches} waves={self.assault_waves} "
                      f"threat_progress={progress * 100.0:.0f}% ")
+            if self.endless:
+                text += "endless=ON "
+            if len(self.entry_groups) > 1:
+                text += f"directions={len(self.entry_groups)} "
         text += f"mothership={'ON' if self.mothership_online else 'OFFLINE'} "
         text += f"patrol={'PAUSED' if self.patrol_paused else 'ON'}"
         if self.enemy_fire_enabled or self.gun_shots > 0:
