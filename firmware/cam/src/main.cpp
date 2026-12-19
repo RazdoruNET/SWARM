@@ -512,7 +512,8 @@ static void videoTxTaskLoop(void *arg) {
     /* Pace video chunks so the weak uplink keeps headroom for telemetry,
      * CamStatus and CSI. Without pacing the TX queue saturates, sendto()
      * starts failing for every packet and the server drops the drone link. */
-    uint32_t chunk_gap_ms = 200u;
+    uint32_t chunk_gap_ms = 500u;
+    uint32_t ok_streak = 0u;
     for (;;) {
         CamFrameMeta meta;
         if (!cam.receiveFrame(meta, pdMS_TO_TICKS(100))) {
@@ -561,9 +562,10 @@ static void videoTxTaskLoop(void *arg) {
                 /* TX queue is full: stop this frame, slow down and let the
                  * Wi-Fi driver drain so small critical packets still fit. */
                 send_ok = false;
+                ok_streak = 0u;
                 chunk_gap_ms = (chunk_gap_ms * 3u) / 2u;
-                if (chunk_gap_ms > 700u) {
-                    chunk_gap_ms = 700u;
+                if (chunk_gap_ms > 1500u) {
+                    chunk_gap_ms = 1500u;
                 }
                 break;
             }
@@ -572,9 +574,12 @@ static void videoTxTaskLoop(void *arg) {
         }
         cam.releaseSlot(meta.slot);
         if (!send_ok) {
-            vTaskDelay(pdMS_TO_TICKS(150));
-        } else if (chunk_gap_ms > 120u) {
-            chunk_gap_ms = (chunk_gap_ms * 95u) / 100u;
+            vTaskDelay(pdMS_TO_TICKS(300));
+        } else if (++ok_streak >= 4u) {
+            ok_streak = 0u;
+            if (chunk_gap_ms > 150u) {
+                chunk_gap_ms = (chunk_gap_ms * 90u) / 100u;
+            }
         }
     }
 }
