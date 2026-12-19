@@ -178,6 +178,8 @@ class SwarmServerApp:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._auto_arm_since: Optional[float] = None
         self._auto_armed = False
+        self._video_fps = max(1, int(cfg.search_fps))
+        self._video_next_eval = 0.0
 
     # ------------------------------------------------------------- callbacks
     def _on_video(self, data: bytes, addr: Tuple[str, int]) -> None:
@@ -242,6 +244,25 @@ class SwarmServerApp:
         except ValueError:
             return
 
+    def _update_adaptive_video(self, now: float) -> None:
+        """Bound video latency by adjusting the CAM capture rate (1..base fps).
+
+        With a congested 2.4 GHz uplink, sending faster than the link drains
+        builds a multi-second queue in the radio; lowering target_fps keeps
+        the queue empty at the cost of a lower frame rate.
+        """
+        lat = self.frame_processor.last_latency_s if self.frame_processor else None
+        if lat is None or now < self._video_next_eval:
+            self.coordinator.video_fps_override = self._video_fps
+            return
+        self._video_next_eval = now + 3.0
+        base = max(1, int(self.cfg.search_fps))
+        if lat > 1.2 and self._video_fps > 1:
+            self._video_fps -= 1
+        elif lat < 0.5 and self._video_fps < base:
+            self._video_fps += 1
+        self.coordinator.video_fps_override = self._video_fps
+
     # ---------------------------------------------------------------- loops
     async def _control_loop(self) -> None:
         period = 1.0 / max(1.0, self.cfg.control_hz)
@@ -249,6 +270,7 @@ class SwarmServerApp:
         while self.stop_event is not None and not self.stop_event.is_set():
             now = time.monotonic()
             try:
+                self._update_adaptive_video(now)
                 self.coordinator.tick(now)
             except Exception:
                 log.exception("coordinator tick failed")

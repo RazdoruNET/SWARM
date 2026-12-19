@@ -515,7 +515,7 @@ static void videoTxTaskLoop(void *arg) {
     /* Frame-level pacing keeps the weak uplink below saturation while always
      * sending the freshest queued frame (older ones are dropped) so the video
      * delay stays low. Adaptive: backs off on sendto() failures. */
-    uint32_t frame_gap_ms = 420u;
+    uint32_t frame_gap_ms = 300u;
     uint32_t next_send_ms = 0u;
     for (;;) {
         CamFrameMeta meta;
@@ -598,8 +598,8 @@ static void videoTxTaskLoop(void *arg) {
             next_send_ms = millis() + frame_gap_ms;
         } else {
             next_send_ms = millis() + frame_gap_ms;
-            if (frame_gap_ms > 320u) {
-                frame_gap_ms = (frame_gap_ms * 97u) / 100u;
+            if (frame_gap_ms > 120u) {
+                frame_gap_ms = (frame_gap_ms * 95u) / 100u;
             }
         }
     }
@@ -985,7 +985,7 @@ static void netTaskLoop(void *arg) {
                 last_wifi_retry_ms = now;
                 WiFi.begin(CAM_STA_SSID, CAM_STA_PASS);
                 esp_wifi_set_ps(WIFI_PS_NONE);
-                WiFi.setTxPower(WIFI_POWER_17dBm);
+                WiFi.setTxPower(WIFI_POWER_19_5dBm);
             }
         }
 
@@ -1208,8 +1208,10 @@ static bool wifiInit() {
 #endif
     WiFi.setSleep(false);
     esp_wifi_set_ps(WIFI_PS_NONE);
-    /* Moderate TX power: avoids supply sag/brown-out on long camera streams. */
-    WiFi.setTxPower(WIFI_POWER_17dBm);
+    /* 802.11b-only + full TX power: the 2.4 GHz channel here is crowded, and
+     * OFDM/N rates collapse into heavy retries with multi-second latency. */
+    esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B);
+    WiFi.setTxPower(WIFI_POWER_19_5dBm);
 
     bool ap_ok = true;
 #if CAM_ENABLE_SOFTAP

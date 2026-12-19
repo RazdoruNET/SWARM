@@ -211,6 +211,8 @@ class SwarmCoordinator:
         self.recon_requests: List[dict] = []
         # SITL scenario feed: opponent markers on the command-centre map.
         self.opponents: Dict[int, dict] = {}
+        # Adaptive camera rate driven by measured capture->server latency.
+        self.video_fps_override: Optional[int] = None
 
     # -------------------------------------------------------------- registry
     def _ensure_drone(self, drone_id: int, ip: str = "") -> DroneState:
@@ -782,6 +784,8 @@ class SwarmCoordinator:
         tracking = (d.drone_id == self.active_tracker_id and d.target_found and
                     not d.force_autonomous)
         cfg = self.cfg.build_cam_config(d.drone_id, tracking)
+        if self.video_fps_override is not None:
+            cfg.target_fps = max(1, min(60, int(self.video_fps_override)))
         cfg.seq = d.cam_config_seq
         cfg.timestamp_ms = int(now * 1000.0) & 0xFFFFFFFF
         d.cam_config_seq = (d.cam_config_seq + 1) & 0xFFFF

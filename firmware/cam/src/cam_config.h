@@ -74,7 +74,7 @@
 #define CAM_CSI_ENABLE              1
 #endif
 #ifndef CAM_PROMISCUOUS_ENABLE
-#define CAM_PROMISCUOUS_ENABLE      0
+#define CAM_PROMISCUOUS_ENABLE      1
 #endif
 #ifndef CAM_CSI_PROBE_HZ
 #define CAM_CSI_PROBE_HZ            100
@@ -83,7 +83,7 @@
 /* CSI uplink budget: each packet is 154 B and shares the weak 2.4 GHz uplink
  * with video/telemetry. 20 Hz is enough for the 1.5 s Doppler window. */
 #ifndef CAM_CSI_UPLOAD_HZ
-#define CAM_CSI_UPLOAD_HZ           5
+#define CAM_CSI_UPLOAD_HZ           3
 #endif
 #define CAM_CSI_UPLOAD_PERIOD_MS    (1000u / (uint32_t)CAM_CSI_UPLOAD_HZ)
 
