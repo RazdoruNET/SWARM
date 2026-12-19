@@ -199,7 +199,7 @@ MAG_DETECT_STRUCT = struct.Struct("<IBBBBHIHhhhHH")
 MAG_UNIFIED_STRUCT = struct.Struct("<IBBBBBBBBHIHhhhhHHHH")
 RPM_TELEMETRY_STRUCT = struct.Struct("<IBBBBHI4HH")
 RADAR_TRACK_STRUCT = struct.Struct("<I8BHIIiiihhiiHH")
-RADAR_STATUS_STRUCT = struct.Struct("<I8BHIIiiHHBBhhIH")
+RADAR_STATUS_STRUCT = struct.Struct("<I8BHIiiHHBBhhIH")
 
 assert CONTROL_STRUCT.size == 24
 assert TELEMETRY_STRUCT.size == 86
