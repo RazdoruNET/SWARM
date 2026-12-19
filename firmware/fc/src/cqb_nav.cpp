@@ -520,6 +520,9 @@ CqbNavOutput CqbNav::update(const CqbNavInput &in, const CqbTarget *target) {
         have_target_ = true;
         target_rx_ms_ = (target->rx_ms != 0) ? target->rx_ms : in.now_ms;
     }
+    if (have_target_ && target_rx_ms_ == 0) {
+        target_rx_ms_ = in.now_ms;
+    }
 
     const bool target_fresh = have_target_ &&
         (uint32_t)(in.now_ms - target_rx_ms_) <= command_timeout_ms_;

@@ -21,6 +21,10 @@
 #include "swarm_espnow.h"
 #include "swarm_ir.h"
 #include "wifi_csi.h"
+#include "preflight.h"
+#include "case_autostart.h"
+#include "cam_safety.h"
+#include "solo_mode.h"
 
 /* -------------------------------------------------------------------------- */
 /*  Shared state                                                              */
@@ -138,6 +142,40 @@ static SwarmIr ir;
 static WifiCsi wifi_csi;
 #endif
 
+/* ---- Preflight / case autostart / safety button / pouch / solo mode ---- */
+static bool g_uart_ok = false;
+static bool g_espnow_ok = false;
+static CamPreflight g_preflight;
+static bool g_preflight_logged = false;
+static uint8_t g_preflight_logged_status = 0xFFu;
+static uint8_t g_preflight_logged_failed = 0xFFu;
+static uint32_t g_preflight_retry_ms = 0;
+static CaseAutostart g_case_autostart;
+static CaseAutostartOutput g_case_out;
+static DebouncedInput g_case_open_input;
+static bool g_case_open_configured = false;
+static PouchState g_pouch;
+static bool g_pouch_configured = false;
+static bool g_pouch_stowed = false;
+static RedButtonEstop g_red_button;
+static bool g_red_button_configured = false;
+static volatile bool g_estop_latched = false;
+static volatile bool g_safety_block_controls = false;
+static bool g_server_reset_pending = false;
+static bool g_server_estop_active = false;
+static uint16_t g_local_estop_seq = 0;
+static uint32_t g_last_estop_tx_ms = 0;
+static uint16_t g_case_arm_seq = 0;
+static uint32_t g_last_case_arm_log_ms = 0;
+static SoloMode g_solo;
+static SoloOutput g_solo_out;
+static volatile bool g_solo_active = false;
+static volatile bool g_solo_force_autonomous = false;
+static volatile bool g_solo_suppress_server = false;
+static uint8_t g_solo_logged_state = 0xFFu;
+static uint32_t g_last_solo_radar_tx_ms = 0;
+static uint32_t g_last_solo_arm_tx_ms = 0;
+
 /* -------------------------------------------------------------------------- */
 /*  Helpers                                                                   */
 /* -------------------------------------------------------------------------- */
@@ -237,6 +275,113 @@ static TelemetryPacket getTelemetry(bool &have) {
     have = g_have_telemetry;
     taskEXIT_CRITICAL(&g_state_mux);
     return t;
+}
+
+static PreflightInput buildPreflightInput(uint32_t now) {
+    PreflightInput in;
+    in.camera_ok = cam.camOk();
+    in.camera_frames = cam.capturedFrames();
+
+    TelemetryPacket telem;
+    bool have_telem = false;
+    uint32_t telem_ms = 0;
+    taskENTER_CRITICAL(&g_state_mux);
+    telem = g_telemetry;
+    have_telem = g_have_telemetry;
+    telem_ms = g_telemetry_ms;
+    taskEXIT_CRITICAL(&g_state_mux);
+    in.telemetry_valid = have_telem;
+    in.telemetry_age_ms = have_telem ? (uint32_t)(now - telem_ms) : 0xFFFFFFFFu;
+    in.telemetry_flags = have_telem ? telem.flags : 0;
+    in.battery_mv = have_telem ? telem.battery_mv : 0;
+    uint8_t tof_valid = 0;
+    if (have_telem) {
+        for (int i = 0; i < (int)SWARM_TOF_COUNT; ++i) {
+            if (telem.dist_mm[i] != SWARM_TOF_NONE && telem.dist_mm[i] != 0) {
+                ++tof_valid;
+            }
+        }
+    }
+    in.tof_valid_count = tof_valid;
+    in.uart_initialized = g_uart_ok;
+    in.wifi_connected = (WiFi.status() == WL_CONNECTED);
+    const uint32_t last_ctrl = g_last_server_control_ms;
+    if (last_ctrl != 0u) {
+        const uint32_t server_age = (uint32_t)(now - last_ctrl);
+        in.server_link_ok = server_age <= g_preflight.config().server_timeout_ms;
+        in.server_age_ms = server_age;
+    } else {
+        in.server_link_ok = false;
+        in.server_age_ms = 0xFFFFFFFFu;
+    }
+    in.espnow_ready = g_espnow_ok;
+    in.espnow_peers = swarm.neighborCount();
+    return in;
+}
+
+static void logPreflightResult(const PreflightResult &r, uint32_t now,
+                               bool force) {
+    if (!force && g_preflight_logged &&
+        r.status == g_preflight_logged_status &&
+        r.failed_checks == g_preflight_logged_failed) {
+        return;
+    }
+    g_preflight_logged = true;
+    g_preflight_logged_status = r.status;
+    g_preflight_logged_failed = r.failed_checks;
+    Serial.printf("[PREFLIGHT] status=%s failed=0x%02X battery=%umV "
+                  "tof=%u peers=%d age_ms=%lu\n",
+                  CamPreflight::statusName(r.status),
+                  (unsigned)r.failed_checks,
+                  (unsigned)r.battery_mv,
+                  (unsigned)r.tof_valid_count,
+                  (int)r.espnow_peers,
+                  (unsigned long)(now - r.updated_ms));
+    if (r.failed_checks != 0u) {
+        for (uint8_t i = 0; i < (uint8_t)PREFLIGHT_CHECK_COUNT; ++i) {
+            if ((r.failed_checks & PREFLIGHT_CHECK_BIT(i)) != 0u) {
+                Serial.printf("[PREFLIGHT] missing=%s\n",
+                              CamPreflight::checkName(i));
+            }
+        }
+    }
+}
+
+static void sendLocalEstopPacket(uint32_t now, uint16_t seq) {
+    ControlPacket ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
+    ctrl.magic = SWARM_MAGIC_CTRL;
+    ctrl.version = SWARM_VERSION;
+    ctrl.drone_id = g_drone_id;
+    /* FC only treats LOCAL_GUIDE packets as local control; the ESTOP flag
+     * inside that local slot is latched by the FC. */
+    ctrl.flags = (uint8_t)(CTRL_FLAG_LOCAL_GUIDE | CTRL_FLAG_ESTOP);
+    ctrl.reserved = 0;
+    ctrl.seq = seq;
+    ctrl.timestamp_ms = now;
+    ctrl.roll = 0;
+    ctrl.pitch = 0;
+    ctrl.yaw_rate = 0;
+    ctrl.throttle = 0;
+    uart.sendControl(ctrl);
+}
+
+static void sendCaseIdleArmPacket(uint32_t now) {
+    ControlPacket ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
+    ctrl.magic = SWARM_MAGIC_CTRL;
+    ctrl.version = SWARM_VERSION;
+    ctrl.drone_id = g_drone_id;
+    ctrl.flags = (uint8_t)(CTRL_FLAG_ARM | CTRL_FLAG_ANGLE_MODE |
+                           CTRL_FLAG_ALT_HOLD);
+    ctrl.reserved = 0;
+    ctrl.seq = g_case_arm_seq++;
+    ctrl.timestamp_ms = now;
+    ctrl.roll = 0;
+    ctrl.pitch = 0;
+    ctrl.yaw_rate = 0;
+    ctrl.throttle = 0;
+    uart.sendControl(ctrl);
 }
 
 static SharedDetection getDetection() {
@@ -686,7 +831,11 @@ static void cameraTaskLoop(void *arg) {
                 }
             }
 
-            if (det.found && !non_threat) {
+            if (g_safety_block_controls) {
+                /* Red-button E-STOP / transport pouch: never overwrite the
+                 * local ESTOP control slot with guidance packets. */
+                was_found = false;
+            } else if (det.found && !non_threat) {
                 was_found = true;
                 if ((uint32_t)(millis() - last_guide_ms) >= 50u) {
                     ControlPacket ctrl;
@@ -837,10 +986,43 @@ static void handleServerControl(const ControlPacket &ctrl,
         return; /* duplicate or replayed control packet */
     }
     g_last_server_control_ms = rx_ms;
+    g_server_estop_active = (ctrl.flags & CTRL_FLAG_ESTOP) != 0;
+    if ((ctrl.reserved & CAM_CTRL_RESERVED_ESTOP_RESET) != 0) {
+        g_server_reset_pending = true;
+    }
     if ((ctrl.flags & CTRL_FLAG_TARGET_FOUND) != 0) {
         g_last_target_alert_ms = rx_ms;
     }
-    uart.sendControl(ctrl);
+
+    /* Solo mode is authoritative while active: ignore non-ESTOP server
+     * guidance, but keep stamping the link timestamp so the state machine
+     * exits back to server-guided flight as soon as the link returns. */
+    if (g_solo_suppress_server && !g_server_estop_active) {
+        return;
+    }
+
+    ControlPacket fwd = ctrl;
+    fwd.reserved = (uint8_t)(fwd.reserved & ~CAM_CTRL_RESERVED_ESTOP_RESET);
+
+    if (g_estop_latched || g_pouch_stowed || !g_pouch.armAllowed()) {
+        /* Local safety latch always wins over server guidance. */
+        fwd.flags = (uint8_t)((fwd.flags & ~CTRL_FLAG_ARM) | CTRL_FLAG_ESTOP);
+        fwd.throttle = 0;
+        fwd.roll = 0;
+        fwd.pitch = 0;
+        fwd.yaw_rate = 0;
+    } else if ((fwd.flags & CTRL_FLAG_ARM) != 0) {
+        const uint32_t now_ms = millis();
+        const PreflightInput pin = buildPreflightInput(now_ms);
+        const PreflightResult pr = g_preflight.armCheck(pin, now_ms);
+        logPreflightResult(pr, now_ms, false);
+        if (pr.status != PREFLIGHT_PASS) {
+            fwd.flags = (uint8_t)(fwd.flags & ~CTRL_FLAG_ARM);
+            Serial.printf("[PREFLIGHT] ARM blocked failed=0x%02X\n",
+                          (unsigned)pr.failed_checks);
+        }
+    }
+    uart.sendControl(fwd);
 
     if (!via_relay && auth_tag != nullptr &&
         ctrl.drone_id == SWARM_DRONE_ID_BROADCAST) {
@@ -894,6 +1076,11 @@ static void handleServerDatagram(const uint8_t *buf, int len) {
             cfg.drone_id != (uint8_t)g_drone_id) {
             return;
         }
+        if ((cfg.reserved & CAM_CFG_RESERVED_ESTOP_RESET) != 0) {
+            g_server_reset_pending = true;
+        }
+        cfg.reserved = (uint16_t)(cfg.reserved &
+                                  ~CAM_CFG_RESERVED_ESTOP_RESET);
         taskENTER_CRITICAL(&g_cfg_mux);
         g_cam_cfg = cfg;
         taskEXIT_CRITICAL(&g_cfg_mux);
@@ -1240,6 +1427,46 @@ static void netTaskLoop(void *arg) {
     for (;;) {
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(CAM_NET_TICK_MS));
         uint32_t now = millis();
+        bool case_open_now = true;
+
+        /* ---- Physical safety inputs: pouch/stow + red E-STOP button ---- */
+        {
+            if (g_case_open_configured) {
+                case_open_now = g_case_open_input.update(
+                    digitalRead(CAM_CASE_OPEN_GPIO), now);
+            }
+            bool stowed_now = (CAM_POUCH_FORCE_STOWED != 0);
+#if defined(CAM_POUCH_GPIO) && (CAM_POUCH_GPIO >= 0)
+            if (g_pouch_configured) {
+                g_pouch.update(digitalRead(CAM_POUCH_GPIO), now);
+                stowed_now = g_pouch.stowed();
+            }
+#endif
+            if (stowed_now != g_pouch_stowed) {
+                Serial.printf("[POUCH] %s\n",
+                              stowed_now ? "STOWED -> arm blocked"
+                                         : "OPEN -> arm allowed");
+            }
+            g_pouch_stowed = stowed_now;
+
+            if (g_red_button_configured) {
+                const bool just = g_red_button.update(
+                    digitalRead(CAM_RED_BUTTON_GPIO), now);
+                if (just) {
+                    Serial.println("[ESTOP] red button pressed -> "
+                                   "local E-STOP latched");
+                }
+                if (g_red_button.latched() &&
+                    (g_red_button.justLatched() ||
+                     (uint32_t)(now - g_last_estop_tx_ms) >=
+                         CAM_RED_BUTTON_ESTOP_REPEAT_MS)) {
+                    sendLocalEstopPacket(now, g_local_estop_seq++);
+                    g_last_estop_tx_ms = now;
+                }
+            }
+            g_estop_latched = g_red_button.latched();
+            g_safety_block_controls = g_estop_latched || g_pouch_stowed;
+        }
 
         /* ---- Receive server UDP datagrams ---- */
         uint8_t rxbuf[1600];
@@ -1258,6 +1485,20 @@ static void netTaskLoop(void *arg) {
                xQueueReceive(g_relay_ctrl_queue, &relay_msg, 0) == pdTRUE) {
             handleServerControl(relay_msg.pkt, nullptr, relay_msg.rx_ms, true);
         }
+
+        /* ---- Explicit server/operator E-STOP reset (requires release) ---- */
+        {
+            const bool reset_done = g_red_button.applyReset(
+                g_server_reset_pending, g_server_estop_active, now);
+            g_server_reset_pending = false;
+            if (reset_done) {
+                Serial.println("[ESTOP] reset: button released + explicit "
+                               "server/operator reset");
+            }
+            g_estop_latched = g_red_button.latched();
+            g_safety_block_controls = g_estop_latched || g_pouch_stowed;
+        }
+
         /* handleServerDatagram stamps g_last_server_control_ms with millis()
          * during the receive loop; refresh now so the unsigned age check
          * below never underflows (which caused SERVER_GUIDED/AUTONOMOUS
@@ -1324,25 +1565,63 @@ static void netTaskLoop(void *arg) {
             dead_hand_latched = true;
             Serial.println("[DEAD-HAND] mothership link lost -> latched");
         }
-        const uint8_t req_mode = server_ok ? RUN_SERVER_GUIDED : RUN_AUTONOMOUS;
-        if (req_mode != g_cam_mode_request) {
-            g_cam_mode_request = req_mode;
-            Serial.printf("[MODE] -> %s\n",
-                          (req_mode == RUN_SERVER_GUIDED) ? "SERVER_GUIDED"
-                                                          : "AUTONOMOUS_SWARM");
-        }
-        if (req_mode != last_mode) {
-            last_mode = req_mode;
-            if (req_mode == RUN_AUTONOMOUS) {
-                MissionLeasePacket lease;
-                if (getMissionLease(lease, millis()) && lease.altitude_layer_mm > 0) {
-                    g_altitude_layer_mm = lease.altitude_layer_mm;
-                } else {
-                    g_altitude_layer_mm =
-                        (uint16_t)(350u + ((uint32_t)g_drone_id % 3u) * 150u);
+
+        /* ---- Preflight self-test: boot sequence + retry for case launch ---- */
+        {
+            const uint32_t pnow = millis();
+            const PreflightInput pin = buildPreflightInput(pnow);
+            PreflightResult pr;
+            if (!g_preflight.bootLatched()) {
+                pr = g_preflight.pollBoot(pin, pnow);
+            } else {
+                pr = g_preflight.result();
+                const bool retry = g_case_autostart.config().enabled &&
+                    !g_pouch_stowed && !g_estop_latched &&
+                    pr.status != PREFLIGHT_PASS &&
+                    (uint32_t)(pnow - g_preflight_retry_ms) >=
+                        CAM_PREFLIGHT_RETRY_MS;
+                if (retry) {
+                    g_preflight_retry_ms = pnow;
+                    pr = g_preflight.armCheck(pin, pnow);
                 }
-                Serial.printf("[MODE] altitude layer=%u mm\n",
-                              (unsigned)g_altitude_layer_mm);
+            }
+            logPreflightResult(pr, pnow, false);
+        }
+
+        /* ---- Case / transport auto-start sequence ---- */
+        {
+            CaseAutostartInput cin;
+            cin.stowed = g_pouch_stowed;
+            cin.case_open = case_open_now;
+            cin.estop_latched = g_estop_latched;
+            const PreflightResult pr = g_preflight.result();
+            cin.preflight_status = pr.status;
+            cin.server_link_ok = server_ok;
+            cin.start_authorized = true;
+            const uint8_t prev_state = g_case_out.state;
+            g_case_out = g_case_autostart.update(cin, now);
+            if (g_case_out.state != prev_state) {
+                Serial.printf("[CASE] %s -> %s (%s)\n",
+                              CaseAutostart::stateName(prev_state),
+                              CaseAutostart::stateName(g_case_out.state),
+                              g_case_out.reason);
+            }
+            if (g_case_out.request_arm && !g_estop_latched &&
+                !g_pouch_stowed && case_open_now) {
+                const PreflightInput pin = buildPreflightInput(now);
+                const PreflightResult arm_pr = g_preflight.armCheck(pin, now);
+                logPreflightResult(arm_pr, now, false);
+                if (arm_pr.status == PREFLIGHT_PASS) {
+                    sendCaseIdleArmPacket(now);
+                    if ((uint32_t)(now - g_last_case_arm_log_ms) >= 2000u) {
+                        g_last_case_arm_log_ms = now;
+                        Serial.println("[CASE] idle ARM sent to FC");
+                    }
+                } else {
+                    Serial.printf("[CASE] ARM blocked by preflight "
+                                  "failed=0x%02X\n",
+                                  (unsigned)arm_pr.failed_checks);
+                }
             }
         }
 
@@ -1389,6 +1668,102 @@ static void netTaskLoop(void *arg) {
             (telem_state == SWARM_STATE_FS_DESCEND) ||
             (telem_state == SWARM_STATE_FS_DISARM) ||
             (telem_state == SWARM_STATE_ERROR);
+
+        /* ---- Solo mode: no server + no fresh swarm neighbours ---- */
+        {
+            SoloInput sin;
+            sin.server_linked = server_ok;
+            sin.fresh_neighbors = swarm.neighborCount();
+            sin.preflight_passed = g_preflight.passed();
+            sin.red_estop_latched = g_estop_latched;
+            sin.stowed = g_pouch_stowed;
+            sin.emergency = emergency;
+            sin.telemetry_armed = have_telem &&
+                (telem_state == SWARM_STATE_ARMED ||
+                 telem_state == SWARM_STATE_AUTONOMOUS_SWARM);
+            const SharedDetection det = getDetection();
+            sin.target_found = det.found &&
+                (uint32_t)(now - det.ms) <= 300u;
+            RadarInterceptPacket radar;
+            bool have_radar = false;
+            uint32_t radar_ms = 0;
+            taskENTER_CRITICAL(&g_radar_mux);
+            radar = g_radar_intercept;
+            have_radar = g_have_radar_intercept;
+            radar_ms = g_radar_intercept_ms;
+            taskEXIT_CRITICAL(&g_radar_mux);
+            sin.radar_intercept_valid = have_radar &&
+                (radar.flags & SWARM_RADAR_INTERCEPT_FLAG_VALID) != 0 &&
+                (radar.flags & SWARM_RADAR_INTERCEPT_FLAG_ENGAGE) != 0 &&
+                (uint32_t)(now - radar_ms) <= CAM_SOLO_RADAR_TTL_MS;
+            g_solo_out = g_solo.update(sin, now);
+            if (g_solo_logged_state != g_solo_out.state) {
+                g_solo_logged_state = g_solo_out.state;
+                Serial.printf("[SOLO] %s (%s) role=%u priority=%u\n",
+                              SoloMode::stateName(g_solo_out.state),
+                              g_solo_out.reason,
+                              (unsigned)g_solo_out.role,
+                              (unsigned)g_solo_out.priority);
+            }
+            g_solo_active = g_solo_out.active;
+            g_solo_force_autonomous =
+                g_solo_out.active && g_solo_out.local_guidance;
+            g_solo_suppress_server = g_solo_out.suppress_server_control;
+        }
+
+        /* Optional solo auto-arm (CAM_SOLO_AUTO_ARM=1): send idle ARM packets
+         * until the FC reports an armed state, then switch to local guide. */
+        if (g_solo_out.arm_requested && !g_estop_latched &&
+            !g_pouch_stowed && g_solo_out.active) {
+            if ((uint32_t)(now - g_last_solo_arm_tx_ms) >=
+                CAM_CASE_ARM_PERIOD_MS) {
+                const PreflightInput arm_in = buildPreflightInput(now);
+                const PreflightResult arm_pr = g_preflight.armCheck(arm_in, now);
+                logPreflightResult(arm_pr, now, false);
+                if (arm_pr.status == PREFLIGHT_PASS) {
+                    g_last_solo_arm_tx_ms = now;
+                    sendCaseIdleArmPacket(now);
+                }
+            }
+        }
+
+        /* A stowed drone must never fly: if the FC still reports an armed
+         * state, keep the local ESTOP asserted as well. */
+        if (g_pouch_stowed && !g_estop_latched && have_telem &&
+            (telem_state == SWARM_STATE_ARMED ||
+             telem_state == SWARM_STATE_AUTONOMOUS_SWARM ||
+             telem_state == SWARM_STATE_RETURN_TO_CHARGE ||
+             telem_state == SWARM_STATE_FS_DESCEND)) {
+            if ((uint32_t)(now - g_last_estop_tx_ms) >=
+                CAM_RED_BUTTON_ESTOP_REPEAT_MS) {
+                sendLocalEstopPacket(now, g_local_estop_seq++);
+                g_last_estop_tx_ms = now;
+            }
+        }
+
+        const uint8_t req_mode =
+            (server_ok && !g_solo_force_autonomous) ? RUN_SERVER_GUIDED
+                                                    : RUN_AUTONOMOUS;
+        if (req_mode != g_cam_mode_request) {
+            g_cam_mode_request = req_mode;
+            Serial.printf("[MODE] -> %s\n",
+                          (req_mode == RUN_SERVER_GUIDED) ? "SERVER_GUIDED"
+                                                          : "AUTONOMOUS_SWARM");
+        }
+        if (req_mode != last_mode) {
+            last_mode = req_mode;
+            if (req_mode == RUN_AUTONOMOUS) {
+                MissionLeasePacket lease;
+                if (getMissionLease(lease, millis()) && lease.altitude_layer_mm > 0) {
+                    g_altitude_layer_mm = lease.altitude_layer_mm;
+                } else {
+                    g_altitude_layer_mm =
+                        (uint16_t)(350u + ((uint32_t)g_drone_id % 3u) * 150u);
+                }
+                Serial.printf("[MODE] altitude layer=%u mm\n",
+                              (unsigned)g_altitude_layer_mm);
+            }
+        }
         const bool autonomous = (req_mode == RUN_AUTONOMOUS);
 
 #if CAM_IR_ENABLE
@@ -1579,6 +1954,23 @@ static void netTaskLoop(void *arg) {
                 }
             }
         }
+        if (g_solo_active) {
+            /* Existing protocol mapping (no shared change): autonomous +
+             * dead-hand beacon flags, autonomous role, mission mode. */
+            local.role = g_solo_out.role;
+            local.beacon_flags |= g_solo_out.beacon_flags;
+            local.mission_mode_flags |= g_solo_out.mission_mode_flags;
+            if (g_solo_out.target_priority || g_solo_out.radar_priority) {
+                local.mission_mode_flags |= MISSION_FLAG_TARGET_FOUND;
+            }
+        }
+        if (g_estop_latched) {
+            local.role = SWARM_ROLE_EMERGENCY_LAND;
+            local.beacon_flags |= BEACON_FLAG_EMERGENCY_LAND;
+            local.mission_mode_flags =
+                (uint8_t)((local.mission_mode_flags & ~MISSION_MODE_MASK) |
+                          SWARM_MISSION_MODE_EMERGENCY);
+        }
         if (ir_link_active) {
             local.beacon_flags |= BEACON_FLAG_IR_LINK;
             local.mission_mode_flags |= MISSION_FLAG_IR_LINK;
@@ -1615,6 +2007,27 @@ static void netTaskLoop(void *arg) {
             }
         }
 
+        /* ---- Solo mode: keep the last fresh radar intercept alive ---- */
+        if (g_solo_active && g_solo_out.radar_priority &&
+            (uint32_t)(now - g_last_solo_radar_tx_ms) >=
+                CAM_MISSION_TX_PERIOD_MS) {
+            RadarInterceptPacket radar;
+            bool have_radar = false;
+            uint32_t radar_ms = 0;
+            taskENTER_CRITICAL(&g_radar_mux);
+            radar = g_radar_intercept;
+            have_radar = g_have_radar_intercept;
+            radar_ms = g_radar_intercept_ms;
+            taskEXIT_CRITICAL(&g_radar_mux);
+            if (have_radar &&
+                (uint32_t)(now - radar_ms) <= CAM_SOLO_RADAR_TTL_MS) {
+                g_last_solo_radar_tx_ms = now;
+                RadarInterceptPacket fwd = radar;
+                fwd.drone_id = SWARM_DRONE_ID_BROADCAST;
+                uart.sendRadarIntercept(fwd);
+            }
+        }
+
         /* ---- CamStatus heartbeat to server + FC ---- */
         if ((uint32_t)(now - last_status_ms) >= CAM_CAM_STATUS_PERIOD_MS) {
             last_status_ms = now;
@@ -1629,7 +2042,34 @@ static void netTaskLoop(void *arg) {
             st.jpeg_quality = active.jpeg_quality;
             st.frame_size = active.frame_size;
             st.drop_ratio = active.drop_ratio;
-            st.reserved = 0;
+            {
+                const PreflightResult pr = g_preflight.result();
+                uint8_t bits = 0;
+                if (pr.status == PREFLIGHT_PASS) {
+                    bits |= CAM_STATUS_RESERVED_PREFLIGHT_PASS;
+                } else if (pr.status == PREFLIGHT_FAIL) {
+                    bits |= CAM_STATUS_RESERVED_PREFLIGHT_FAIL;
+                }
+                if (g_estop_latched) {
+                    bits |= CAM_STATUS_RESERVED_ESTOP_LATCHED;
+                }
+                if (g_pouch_stowed) {
+                    bits |= CAM_STATUS_RESERVED_STOWED;
+                }
+                if (g_case_autostart.config().enabled) {
+                    bits |= CAM_STATUS_RESERVED_CASE_AUTOSTART;
+                }
+                if (g_solo_active) {
+                    bits |= CAM_STATUS_RESERVED_SOLO_ACTIVE;
+                }
+                if (g_red_button.pressed()) {
+                    bits |= CAM_STATUS_RESERVED_RED_BUTTON_PRESSED;
+                }
+                if (CAM_SOLO_MODE == CAM_SOLO_MODE_FORCED) {
+                    bits |= CAM_STATUS_RESERVED_SOLO_FORCED;
+                }
+                st.reserved = bits;
+            }
             st.seq = cam_status_seq++;
             st.width = cam.frameWidth();
             st.height = cam.frameHeight();
@@ -1795,6 +2235,22 @@ static void netTaskLoop(void *arg) {
         /* ---- LED status ---- */
         updateLed(now, server_ok, WiFi.status() == WL_CONNECTED,
                   autonomous, emergency, targetAlertActive(now));
+
+        {
+            static uint32_t last_safety_log_ms = 0;
+            if ((uint32_t)(now - last_safety_log_ms) >= 5000u) {
+                last_safety_log_ms = now;
+                const PreflightResult pr = g_preflight.result();
+                Serial.printf("[SAFETY] preflight=%s failed=0x%02X estop=%d "
+                              "stowed=%d case=%s solo=%d\n",
+                              CamPreflight::statusName(pr.status),
+                              (unsigned)pr.failed_checks,
+                              (int)g_estop_latched,
+                              (int)g_pouch_stowed,
+                              CaseAutostart::stateName(g_case_out.state),
+                              (int)g_solo_active);
+            }
+        }
     }
 }
 
@@ -1879,7 +2335,9 @@ void setup() {
 
     if (!uart.begin()) {
         Serial.println("[CAM] UART init failed");
+        g_uart_ok = false;
     } else {
+        g_uart_ok = true;
         uart.setCallback(onUartFrame, nullptr);
         uart.startRxTask(CAM_TASK_UART_PRIO, CAM_CORE_NET);
     }
@@ -1906,6 +2364,9 @@ void setup() {
     udpInit();
     if (!swarm.begin((uint8_t)g_wifi_channel, (uint8_t)g_drone_id)) {
         Serial.println("[CAM] ESP-NOW init failed");
+        g_espnow_ok = false;
+    } else {
+        g_espnow_ok = true;
     }
     swarm.setRelayCallback(onRelayPacket, nullptr);
 
@@ -1924,6 +2385,96 @@ void setup() {
         ir.setCallback(onIrFrame, nullptr);
     }
 #endif
+
+    /* ---- Safety pins: red E-STOP button, transport pouch, case lid ---- */
+    g_pouch.configure(CAM_POUCH_ACTIVE_LOW != 0,
+                      (uint32_t)CAM_POUCH_DEBOUNCE_MS,
+                      CAM_POUCH_FORCE_STOWED != 0);
+    g_pouch_configured = false;
+    if ((int)CAM_POUCH_GPIO >= 0) {
+        pinMode((uint8_t)CAM_POUCH_GPIO,
+                (CAM_POUCH_ACTIVE_LOW != 0) ? INPUT_PULLUP : INPUT_PULLDOWN);
+        g_pouch_configured = true;
+    }
+    g_pouch_stowed = (CAM_POUCH_FORCE_STOWED != 0);
+
+    g_red_button.configure(CAM_RED_BUTTON_ACTIVE_LOW != 0,
+                           (uint32_t)CAM_RED_BUTTON_DEBOUNCE_MS);
+    g_red_button_configured = false;
+    if ((int)CAM_RED_BUTTON_GPIO >= 0) {
+        pinMode((uint8_t)CAM_RED_BUTTON_GPIO,
+                (CAM_RED_BUTTON_ACTIVE_LOW != 0) ? INPUT_PULLUP : INPUT_PULLDOWN);
+        g_red_button_configured = true;
+    }
+
+    g_case_open_input.configure(CAM_CASE_OPEN_ACTIVE_LOW != 0,
+                                (uint32_t)CAM_CASE_OPEN_DEBOUNCE_MS);
+    g_case_open_configured = false;
+    if ((int)CAM_CASE_OPEN_GPIO >= 0) {
+        pinMode((uint8_t)CAM_CASE_OPEN_GPIO,
+                (CAM_CASE_OPEN_ACTIVE_LOW != 0) ? INPUT_PULLUP : INPUT_PULLDOWN);
+        g_case_open_configured = true;
+    }
+
+    /* ---- Preflight configuration ---- */
+    {
+        PreflightConfig pcfg;
+        pcfg.min_battery_mv = (uint16_t)CAM_PREFLIGHT_MIN_BATTERY_MV;
+        pcfg.telemetry_timeout_ms = CAM_PREFLIGHT_TELEMETRY_TIMEOUT_MS;
+        pcfg.server_timeout_ms = CAM_PREFLIGHT_SERVER_TIMEOUT_MS;
+        pcfg.boot_timeout_ms = CAM_PREFLIGHT_BOOT_TIMEOUT_MS;
+        pcfg.min_tof_count = (uint8_t)CAM_PREFLIGHT_MIN_TOF_COUNT;
+        pcfg.min_espnow_peers = (uint8_t)CAM_PREFLIGHT_MIN_ESPNOW_PEERS;
+        pcfg.require_wifi = CAM_PREFLIGHT_REQUIRE_WIFI != 0;
+        pcfg.require_server = CAM_PREFLIGHT_REQUIRE_SERVER != 0;
+        pcfg.require_espnow = CAM_PREFLIGHT_REQUIRE_ESPNOW != 0;
+        if (!CAM_PREFLIGHT_ENABLE) {
+            pcfg.require_wifi = false;
+            pcfg.require_server = false;
+            pcfg.require_espnow = false;
+            pcfg.min_battery_mv = 0;
+            pcfg.min_tof_count = 0;
+        }
+        g_preflight.begin(pcfg, millis());
+        Serial.printf("[PREFLIGHT] config min_batt=%umV tof>=%u peers>=%u "
+                      "server=%d wifi=%d timeout=%lums\n",
+                      (unsigned)pcfg.min_battery_mv,
+                      (unsigned)pcfg.min_tof_count,
+                      (unsigned)pcfg.min_espnow_peers,
+                      (int)pcfg.require_server, (int)pcfg.require_wifi,
+                      (unsigned long)pcfg.boot_timeout_ms);
+    }
+
+    /* ---- Case auto-start configuration ---- */
+    {
+        CaseAutostartConfig ccfg;
+        ccfg.enabled = CAM_CASE_AUTOSTART != 0;
+        ccfg.require_server = CAM_CASE_REQUIRE_SERVER != 0;
+        ccfg.require_start = false;
+        ccfg.arm_on_ready = CAM_CASE_ARM_ON_READY != 0;
+        ccfg.start_delay_ms = CAM_CASE_AUTOSTART_DELAY_MS;
+        ccfg.arm_period_ms = CAM_CASE_ARM_PERIOD_MS;
+        g_case_autostart.begin(ccfg, millis());
+        Serial.printf("[CASE] autostart=%d require_server=%d arm=%d\n",
+                      (int)ccfg.enabled, (int)ccfg.require_server,
+                      (int)ccfg.arm_on_ready);
+    }
+
+    /* ---- Solo mode configuration ---- */
+    {
+        SoloConfig scfg;
+        scfg.mode = (uint8_t)CAM_SOLO_MODE;
+        scfg.enter_grace_ms = CAM_SOLO_ENTER_GRACE_MS;
+        scfg.exit_grace_ms = CAM_SOLO_EXIT_GRACE_MS;
+        scfg.radar_ttl_ms = CAM_SOLO_RADAR_TTL_MS;
+        scfg.auto_arm = CAM_SOLO_AUTO_ARM != 0;
+        g_solo.begin(scfg);
+        Serial.printf("[SOLO] mode=%u grace=%lums exit=%lums auto_arm=%d\n",
+                      (unsigned)scfg.mode,
+                      (unsigned long)scfg.enter_grace_ms,
+                      (unsigned long)scfg.exit_grace_ms,
+                      (int)scfg.auto_arm);
+    }
 
     xTaskCreatePinnedToCore([](void *arg) { cameraTaskLoop(arg); }, "cam_capture",
                             CAM_CAMERA_TASK_STACK, nullptr, CAM_TASK_CAMERA_PRIO,

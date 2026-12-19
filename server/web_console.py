@@ -427,6 +427,11 @@ class WebConsole:
             coord.toggle_selected_arm()
         elif action == "estop_all":
             coord.estop_all()
+        elif action == "reset_cam_estop":
+            ids = [drone_id] if drone_id is not None else None
+            if drone_id is not None and drone_id not in coord.drones:
+                raise ValueError("unknown drone_id")
+            coord.reset_cam_estop(ids)
         elif action == "land_all":
             coord.land_all()
         elif action == "force_autonomous_all":

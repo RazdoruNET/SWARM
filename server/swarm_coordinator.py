@@ -72,6 +72,8 @@ from protocol import (
     SWARM_RADAR_INTERCEPT_FLAG_VALID,
     SWARM_LEASE_FLAG_ACTIVE,
     SWARM_LEASE_FLAG_ATTACK_ONLY,
+    SWARM_LEASE_FLAG_CQB,
+    SWARM_CTRL_RESERVED_CAM_ESTOP_RESET,
     SWARM_LEASE_TASK_ATTACK,
     SWARM_LEASE_TASK_PATROL,
     SWARM_LEASE_TASK_RECON,
@@ -194,6 +196,7 @@ class DroneState:
     last_radar_intercept_time: float = 0.0
     dock_seq: int = 0
     last_dock_nav_time: float = 0.0
+    cam_estop_reset_pending: bool = False
     lease_epoch: int = 1
     lease_seq: int = 0
     last_lease_time: float = 0.0
@@ -1306,6 +1309,8 @@ class SwarmCoordinator:
         else:
             task_type = SWARM_LEASE_TASK_ATTACK
             lease_flags = SWARM_LEASE_FLAG_ATTACK_ONLY | SWARM_LEASE_FLAG_ACTIVE
+        if bool(getattr(self.cfg, "cqb_enabled", False)):
+            lease_flags |= SWARM_LEASE_FLAG_CQB
         pkt = MissionLeasePacket(
             drone_id=d.drone_id,
             task_type=task_type,
@@ -1386,15 +1391,27 @@ class SwarmCoordinator:
         d.last_radar_intercept_time = now
         self._send(d, pkt)
 
+    def reset_cam_estop(self, ids: Optional[List[int]] = None) -> List[int]:
+        """Pulse CAM red-button E-STOP reset bit for one or all drones."""
+        targets = self._ids_for_scope(ids)
+        for did in targets:
+            self.drones[did].cam_estop_reset_pending = True
+        log.info("CAM E-STOP reset requested for %s", targets)
+        return targets
+
     def _send_control(self, d: DroneState, now: float, flags: int,
                       roll: float, pitch: float, yaw_rate: float,
                       throttle: float) -> None:
         if self._radar_contact_active(d, now):
             flags |= CTRL_FLAG_RADAR_INTERCEPT
+        reserved = self.battery_policy() & SWARM_BATTERY_POLICY_MASK
+        if d.cam_estop_reset_pending:
+            reserved |= SWARM_CTRL_RESERVED_CAM_ESTOP_RESET
+            d.cam_estop_reset_pending = False
         pkt = ControlPacket(
             drone_id=d.drone_id,
             flags=flags & 0xFF,
-            reserved=(self.battery_policy() & SWARM_BATTERY_POLICY_MASK),
+            reserved=reserved,
             seq=d.control_seq,
             timestamp_ms=int(now * 1000.0) & 0xFFFFFFFF,
             roll=int(_clamp(round(roll), -32768, 32767)),

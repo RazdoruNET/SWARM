@@ -141,6 +141,8 @@ class Config:
     # Low-battery policy: default return-to-charge, operator may select last pass.
     battery_policy: int = _env_int("SWARM_BATTERY_POLICY",
                                    SWARM_BATTERY_POLICY_RETURN_TO_CHARGE)
+    # Enable CQB tactic flag in MissionLeasePacket (FC CQB nav module).
+    cqb_enabled: bool = os.environ.get("SWARM_CQB", "0") == "1"
     # Dock/charging pad guidance broadcast to CAM -> FC (DockNavPacket).
     dock_nav_enabled: bool = os.environ.get("SWARM_DOCK_NAV", "1") != "0"
     dock_id: int = _env_int("SWARM_DOCK_ID", 1)

@@ -62,7 +62,7 @@
 #ifndef FC_CQB_NAV_FORCE
 #define FC_CQB_NAV_FORCE                0
 #endif
-#define FC_LEASE_FLAG_CQB               0x04u
+#define FC_LEASE_FLAG_CQB               0x04u  /* == SWARM_LEASE_FLAG_CQB */
 #define FC_CQB_LEASE_TTL_MS             3000u
 #define TOF_LOSS_MS                     TOF_MAX_AGE_MS
 #define EMERGENCY_LAND_TIMEOUT_MS       3500u
@@ -1218,7 +1218,7 @@ static void fcTaskLoop(void *arg) {
                 bool cqb_engaged = false;
 #if FC_USE_CQB_NAV
                 cqb_engaged = (lease_fresh &&
-                               (lease_pkt.flags & FC_LEASE_FLAG_CQB) != 0) ||
+                               (lease_pkt.flags & SWARM_LEASE_FLAG_CQB) != 0) ||
                               (FC_CQB_NAV_FORCE != 0);
 #endif
 

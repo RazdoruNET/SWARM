@@ -94,22 +94,28 @@ bool RedButtonEstop::applyReset(bool explicit_reset,
     if (explicit_reset) {
         explicit_reset_pending_ = true;
     }
-    if (server_estop_active) {
-        server_estop_seen_ = true;
-        return false;
-    }
     /* Physical release is mandatory: a stuck/shorted button or an operator
      * reset issued while the button is still held must not re-enable ARM. */
     if (button_.active()) {
         return false;
     }
-    const bool allowed = explicit_reset_pending_ || server_estop_seen_;
-    if (!allowed) {
+    if (explicit_reset_pending_) {
+        latched_ = false;
+        server_estop_seen_ = false;
+        explicit_reset_pending_ = false;
+        just_reset_ = true;
+        last_reset_ms_ = now_ms;
+        return true;
+    }
+    if (server_estop_active) {
+        server_estop_seen_ = true;
+        return false;
+    }
+    if (!server_estop_seen_) {
         return false;
     }
     latched_ = false;
     server_estop_seen_ = false;
-    explicit_reset_pending_ = false;
     just_reset_ = true;
     last_reset_ms_ = now_ms;
     return true;

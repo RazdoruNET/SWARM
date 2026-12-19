@@ -592,6 +592,8 @@ typedef struct SWARM_PACKED {                    /* 42 bytes */
 #define SWARM_LEASE_TASK_RETURN        3u
 #define SWARM_LEASE_FLAG_ATTACK_ONLY   0x01u
 #define SWARM_LEASE_FLAG_ACTIVE        0x02u
+#define SWARM_LEASE_FLAG_CQB           0x04u  /* CQB waypoint/role navigation (SWARM_CQB=1) */
+#define SWARM_CTRL_RESERVED_CAM_ESTOP_RESET 0x80u  /* ControlPacket.reserved: CAM red-button E-STOP reset pulse */
 
 /* Dock navigation / beacon / charge status.  Coordinates are relative to the
  * launch (home) origin in cm: +x = initial forward, +y = left, +z = up.

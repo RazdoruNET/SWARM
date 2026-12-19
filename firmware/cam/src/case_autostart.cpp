@@ -68,31 +68,34 @@ CaseAutostartOutput CaseAutostart::update(const CaseAutostartInput &in,
         setState(CASE_STATE_PREFLIGHT, now_ms, "case open");
     }
 
-    switch (out_.state) {
-    case CASE_STATE_PREFLIGHT: {
+    if (out_.state == CASE_STATE_PREFLIGHT) {
         if (in.preflight_status == PREFLIGHT_PASS) {
             const uint32_t elapsed = (uint32_t)(now_ms - out_.state_since_ms);
             if (elapsed >= cfg_.start_delay_ms) {
                 setState(CASE_STATE_WAIT_START, now_ms, "preflight pass");
             } else {
                 out_.reason = "settle delay";
+                return out_;
             }
         } else if (in.preflight_status == PREFLIGHT_FAIL) {
             setState(CASE_STATE_BLOCKED, now_ms, "preflight failed");
+            return out_;
         } else {
             out_.reason = "preflight running";
+            return out_;
         }
-        return out_;
     }
-    case CASE_STATE_BLOCKED: {
+
+    if (out_.state == CASE_STATE_BLOCKED) {
         if (in.preflight_status == PREFLIGHT_PASS) {
             setState(CASE_STATE_WAIT_START, now_ms, "preflight recovered");
         } else {
             out_.reason = "preflight failed";
+            return out_;
         }
-        return out_;
     }
-    case CASE_STATE_WAIT_START: {
+
+    if (out_.state == CASE_STATE_WAIT_START) {
         if (in.preflight_status == PREFLIGHT_FAIL) {
             setState(CASE_STATE_BLOCKED, now_ms, "preflight failed");
             return out_;
@@ -105,12 +108,14 @@ CaseAutostartOutput CaseAutostart::update(const CaseAutostartInput &in,
         const bool start_ok = !cfg_.require_start || in.start_authorized;
         if (server_ok && start_ok) {
             setState(CASE_STATE_READY, now_ms, "ready");
+            /* fall through to READY handling in the same tick */
         } else {
             out_.reason = server_ok ? "waiting for start" : "waiting for server";
+            return out_;
         }
-        return out_;
     }
-    case CASE_STATE_READY: {
+
+    if (out_.state == CASE_STATE_READY) {
         if (in.preflight_status == PREFLIGHT_FAIL) {
             setState(CASE_STATE_BLOCKED, now_ms, "preflight failed");
             return out_;
@@ -143,10 +148,9 @@ CaseAutostartOutput CaseAutostart::update(const CaseAutostartInput &in,
         }
         return out_;
     }
-    default:
-        setState(CASE_STATE_DISABLED, now_ms, "invalid state");
-        return out_;
-    }
+
+    setState(CASE_STATE_DISABLED, now_ms, "invalid state");
+    return out_;
 }
 
 const char *CaseAutostart::stateName(uint8_t state) {
