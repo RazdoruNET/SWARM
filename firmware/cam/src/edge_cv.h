@@ -60,6 +60,10 @@ public:
     const EdgeCvParams &params() const { return params_; }
     EdgeDetection detectRgb565(const uint8_t *buf, uint16_t width, uint16_t height);
 
+    /* Weapon-scan diagnostics: windows scored and completed sweeps. */
+    uint32_t weaponWindows() const { return weapon_windows_; }
+    uint32_t weaponSweeps() const { return weapon_sweeps_; }
+
 private:
     static constexpr uint16_t kMaxGridW = 160;
     static constexpr uint16_t kMaxGridH = 120;
@@ -88,6 +92,8 @@ private:
     uint16_t weapon_best_x_ = 0;
     uint16_t weapon_best_y_ = 0;
     float weapon_best_prob_ = 0.0f;
+    uint32_t weapon_windows_ = 0;
+    uint32_t weapon_sweeps_ = 0;
     EdgeDetection weapon_result_{};
     uint32_t weapon_result_ms_ = 0;
     bool weapon_have_result_ = false;

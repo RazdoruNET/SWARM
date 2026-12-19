@@ -498,23 +498,43 @@ static void cameraTaskLoop(void *arg) {
                 vTaskDelay(5);
                 continue;
             }
+            const uint32_t det_start = millis();
             const EdgeDetection det = edge_cv.detectRgb565(fb->buf, fb->width, fb->height);
+            const uint32_t det_ms = (uint32_t)(millis() - det_start);
             cam.returnFrame(fb);
 
             publishDetection(det, millis());
 
             {
                 static uint32_t last_cv_log_ms = 0;
+                static uint32_t det_sum_ms = 0;
+                static uint32_t det_frames = 0;
+                static uint32_t last_wins = 0;
+                static uint32_t last_sweeps = 0;
+                det_sum_ms += det_ms;
+                ++det_frames;
                 const uint32_t now_cv = millis();
                 if ((uint32_t)(now_cv - last_cv_log_ms) >= 2000u) {
-                    last_cv_log_ms = now_cv;
+                    const uint32_t wins = edge_cv.weaponWindows();
+                    const uint32_t sweeps = edge_cv.weaponSweeps();
                     Serial.printf("[CV] type=%u found=%d conf=%u cx=%.2f cy=%.2f "
-                                  "dist=%u heap=%lu\n",
+                                  "dist=%u det=%lums avg=%lums frames=%lu heap=%lu "
+                                  "wins=%lu sweeps=%lu\n",
                                   (unsigned)edge_cv.params().target_type,
                                   (int)det.found, (unsigned)det.confidence,
                                   (double)det.cx, (double)det.cy,
                                   (unsigned)det.dist_mm,
-                                  (unsigned long)ESP.getFreeHeap());
+                                  (unsigned long)det_ms,
+                                  (unsigned long)(det_frames ? det_sum_ms / det_frames : 0),
+                                  (unsigned long)det_frames,
+                                  (unsigned long)ESP.getFreeHeap(),
+                                  (unsigned long)(wins - last_wins),
+                                  (unsigned long)(sweeps - last_sweeps));
+                    last_cv_log_ms = now_cv;
+                    det_sum_ms = 0;
+                    det_frames = 0;
+                    last_wins = wins;
+                    last_sweeps = sweeps;
                 }
             }
 

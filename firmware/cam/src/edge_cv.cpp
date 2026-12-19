@@ -459,6 +459,7 @@ void EdgeCv::finishWeaponSweep(uint32_t now, uint16_t width,
     weapon_result_ = result;
     weapon_result_ms_ = now;
     weapon_have_result_ = true;
+    ++weapon_sweeps_;
     weapon_level_ = 0;
     weapon_wx_ = 0;
     weapon_wy_ = 0;
@@ -485,6 +486,7 @@ EdgeDetection EdgeCv::detectWeaponRgb565(const uint8_t *buf, uint16_t width,
                    kWeaponWin);
         }
         const float prob = weapon_cnn_.scoreGray(win);
+        ++weapon_windows_;
         if (prob > weapon_best_prob_) {
             weapon_best_prob_ = prob;
             weapon_best_x_ = weapon_wx_;
