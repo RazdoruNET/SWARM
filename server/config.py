@@ -31,6 +31,7 @@ from protocol import (
     TARGET_TYPE_HSV_COLOR,
     TARGET_TYPE_ARUCO,
     TARGET_TYPE_CNN_FLAG,
+    TARGET_TYPE_WEAPON_SHAPE,
     TARGET_CFG_FLAG_ENABLED,
     TARGET_CFG_FLAG_MAPPING,
 )
@@ -66,6 +67,10 @@ _TARGET_TYPE_ALIASES = {
     "cnn": TARGET_TYPE_CNN_FLAG,
     "cnn_flag": TARGET_TYPE_CNN_FLAG,
     "white_flag": TARGET_TYPE_CNN_FLAG,
+    "weapon": TARGET_TYPE_WEAPON_SHAPE,
+    "weapon_shape": TARGET_TYPE_WEAPON_SHAPE,
+    "shape": TARGET_TYPE_WEAPON_SHAPE,
+    "silhouette": TARGET_TYPE_WEAPON_SHAPE,
 }
 _TARGET_TYPE = _TARGET_TYPE_ALIASES.get(
     os.environ.get("SWARM_TARGET_TYPE", "hsv").strip().lower(),
@@ -124,6 +129,13 @@ class Config:
     target_width_mm: int = _env_int("SWARM_TARGET_WIDTH_MM", 100)
     target_height_mm: int = _env_int("SWARM_TARGET_HEIGHT_MM", 100)
     target_min_confidence: int = _env_int("SWARM_TARGET_MIN_CONF", 35)
+    # Colour-invariant weapon-silhouette CNN (SWARM_TARGET_TYPE=weapon).
+    weapon_model_path: str = os.environ.get(
+        "SWARM_WEAPON_MODEL",
+        str(_SHARED_DIR.parent / "sim" / "models" / "weapon_cnn.npz"))
+    weapon_feedback_dir: str = os.environ.get(
+        "SWARM_WEAPON_FEEDBACK_DIR",
+        str(_SHARED_DIR.parent / "sim" / "models" / "weapon_feedback"))
 
     # Approximate camera focal length in pixels for distance estimate.
     camera_focal_px: float = _env_float("SWARM_CAMERA_FOCAL_PX", 500.0)

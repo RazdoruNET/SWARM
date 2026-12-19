@@ -8,6 +8,7 @@ framework. Bind address/port: ``SWARM_WEB_HOST`` / ``SWARM_WEB_PORT``.
 from __future__ import annotations
 
 import asyncio
+import csv
 import json
 import logging
 import re
@@ -69,6 +70,7 @@ class WebConsole:
         self._static_cache: Dict[str, bytes] = {}
         self._executor = ThreadPoolExecutor(max_workers=1,
                                             thread_name_prefix="web-jpeg")
+        self._feedback_seq = 0
         self.running = False
         self.bound_port: Optional[int] = None
 
@@ -211,7 +213,7 @@ class WebConsole:
             await self._send_json(writer, {"error": "not found"}, status=404)
             return
         if method == "POST":
-            if path != "/api/control":
+            if path not in ("/api/control", "/api/reinforce"):
                 await self._send_json(writer, {"error": "not found"}, status=404)
                 return
             try:
@@ -219,8 +221,11 @@ class WebConsole:
                 payload = json.loads(body.decode("utf-8") or "{}")
                 if not isinstance(payload, dict):
                     raise ValueError("JSON object expected")
-                result = self.handle_control(payload, client=client,
-                                             query=query)
+                if path == "/api/control":
+                    result = self.handle_control(payload, client=client,
+                                                 query=query)
+                else:
+                    result = self.handle_reinforce(payload, client=client)
             except (ValueError, UnicodeDecodeError) as exc:
                 await self._send_json(writer, {"ok": False, "error": str(exc)},
                                       status=400)
@@ -362,6 +367,96 @@ class WebConsole:
         log.info("Web control from %s: %s drone_id=%s", client or "?", action,
                  drone_id)
         return {"ok": True, "action": action, "drone_id": drone_id}
+
+    def handle_reinforce(self, payload: dict, client: str = "") -> dict:
+        """Save the current camera frame as a labeled weapon feedback sample.
+
+        The operator presses "+ weapon" or "- no weapon" in the web console
+        while standing/aiming/running in front of the drone.  Frames are
+        stored with the active detection bbox so ``sim/train_weapon_cnn.py``
+        can fine-tune the colour-invariant weapon CNN on real observations.
+        """
+        raw = str(payload.get("label", payload.get("value", ""))).strip().lower()
+        if raw in ("weapon", "armed", "positive", "pos", "1", "true", "yes"):
+            label = "weapon"
+        elif raw in ("negative", "background", "unarmed", "empty", "0",
+                     "false", "no"):
+            label = "negative"
+        else:
+            raise ValueError("label must be 'weapon' or 'negative'")
+        coord = self.coordinator
+        raw_id = payload.get("drone_id")
+        drone_id: Optional[int] = None
+        if raw_id is not None and raw_id != "":
+            try:
+                drone_id = int(raw_id)
+            except (TypeError, ValueError):
+                raise ValueError("drone_id must be an integer")
+        frames = self.frames_getter() or {}
+        if not frames:
+            raise ValueError("no camera frames available yet")
+        if drone_id is None:
+            drone_id = coord.selected_drone_id or coord.active_tracker_id
+            if drone_id is None or drone_id not in frames:
+                drone_id = sorted(frames.keys())[0]
+        frame = frames.get(drone_id)
+        if frame is None:
+            raise ValueError(f"no frame for drone {drone_id}")
+        if cv2 is None:
+            raise ValueError("OpenCV is unavailable on the server")
+        try:
+            ok, buf = cv2.imencode(".jpg", frame,
+                                   [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+        except Exception as exc:
+            raise ValueError(f"frame encode failed: {exc}")
+        if not ok:
+            raise ValueError("frame encode failed")
+
+        root = Path(getattr(self.cfg, "weapon_feedback_dir",
+                            "sim/models/weapon_feedback"))
+        images_dir = root / "images"
+        images_dir.mkdir(parents=True, exist_ok=True)
+        self._feedback_seq += 1
+        ts = time.time()
+        name = f"{int(ts * 1000)}_{label}_{drone_id}_{self._feedback_seq}.jpg"
+        rel_path = f"images/{name}"
+        (root / rel_path).write_bytes(buf.tobytes())
+
+        d = coord.drones.get(drone_id)
+        det = getattr(d, "detection", None) if d is not None else None
+        found = bool(getattr(det, "found", False)) if det is not None else False
+        bbox = getattr(det, "bbox", (0, 0, 0, 0)) if det is not None else (0, 0, 0, 0)
+        confidence = float(getattr(det, "confidence", 0.0) or 0.0)
+        labels_path = root / "labels.csv"
+        fields = ["timestamp", "path", "label", "drone_id", "note",
+                  "detected", "confidence", "bbox_x", "bbox_y", "bbox_w",
+                  "bbox_h", "client"]
+        need_header = not labels_path.exists()
+        with open(labels_path, "a", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=fields)
+            if need_header:
+                writer.writeheader()
+            writer.writerow({
+                "timestamp": f"{ts:.3f}",
+                "path": rel_path,
+                "label": label,
+                "drone_id": drone_id,
+                "note": str(payload.get("note", ""))[:200],
+                "detected": int(found),
+                "confidence": f"{confidence:.3f}",
+                "bbox_x": int(bbox[0]), "bbox_y": int(bbox[1]),
+                "bbox_w": int(bbox[2]), "bbox_h": int(bbox[3]),
+                "client": client or "?",
+            })
+        text = ("Подкрепление: ОРУЖИЕ" if label == "weapon"
+                else "Подкрепление: НЕТ ОРУЖИЯ")
+        text += f" (борт {drone_id})" + (f" от {client}" if client and client != "?" else "")
+        self.add_event("reinforce", text)
+        log.info("Weapon feedback from %s: label=%s drone=%s saved=%s",
+                 client or "?", label, drone_id, rel_path)
+        return {"ok": True, "label": label, "drone_id": drone_id,
+                "saved": rel_path, "detected": found,
+                "confidence": round(confidence, 3)}
 
     # --------------------------------------------------------------- state
     def build_state(self, now: float) -> dict:

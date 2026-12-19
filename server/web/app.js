@@ -376,7 +376,34 @@
     }
   }
 
+  async function sendReinforce(label) {
+    const drone = lastState ? videoDrone(lastState) : null;
+    const payload = { label };
+    if (drone) payload.drone_id = drone.drone_id;
+    try {
+      const res = await fetch("/api/reinforce", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({ error: "bad response" }));
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      const text = data.label === "weapon" ? "зафиксировано: ОРУЖИЕ" : "зафиксировано: НЕТ ОРУЖИЯ";
+      flash(`Подкрепление — ${text} (борт ${data.drone_id}, кадр сохранён)`, false);
+      refresh();
+    } catch (err) {
+      flash(`Ошибка подкрепления: ${err.message}`, true);
+    }
+  }
+
   document.addEventListener("click", (event) => {
+    const reinforceBtn = event.target.closest("[data-reinforce]");
+    if (reinforceBtn && !reinforceBtn.disabled) {
+      sendReinforce(reinforceBtn.dataset.reinforce);
+      return;
+    }
     const button = event.target.closest("[data-action]");
     if (!button || button.disabled) return;
     sendControl(button.dataset.action, button.dataset.drone);

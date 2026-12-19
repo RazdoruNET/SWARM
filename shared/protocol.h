@@ -159,6 +159,7 @@ extern "C" {
 #define TARGET_TYPE_ARUCO             2u
 #define TARGET_TYPE_THERMAL_LIGHT     3u
 #define TARGET_TYPE_CNN_FLAG          4u  /* achromatic blob + on-board CNN verify */
+#define TARGET_TYPE_WEAPON_SHAPE      5u  /* colour-invariant grayscale silhouette CNN */
 
 #define TARGET_CFG_FLAG_ENABLED       0x01u
 #define TARGET_CFG_FLAG_GRID_SEARCH   0x02u

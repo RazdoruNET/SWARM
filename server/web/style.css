@@ -214,3 +214,6 @@ tr.motion td { color: #ff9d9d; }
 .event-kind { color: var(--cyan); white-space: nowrap; }
 .event-kind.control { color: var(--amber); }
 .event-kind.system { color: var(--green); }
+
+.reinforce-row { display: flex; gap: 8px; margin-top: 8px; }
+.reinforce-row .btn { flex: 1; }

@@ -197,6 +197,7 @@ def train_cnn(xs, ys, *, epochs: int = 40, lr: float = 0.005,
               batch: int = 32, seed: int = 0, augment: bool = True,
               brightness_aug: bool = True, weight_decay: float = 0.0,
               standardize: bool = True,
+              init_state: Optional[dict] = None,
               history_path: Optional[Path] = None,
               out_path: Path) -> dict:
     X = np.asarray(xs, dtype=np.float64).reshape(-1, 1, CNN_INPUT, CNN_INPUT)
@@ -214,8 +215,8 @@ def train_cnn(xs, ys, *, epochs: int = 40, lr: float = 0.005,
         pix_mean = Xtr.mean(axis=(0, 1), keepdims=True)
         pix_std = Xtr.std(axis=(0, 1), keepdims=True) + 1e-6
     else:
-        pix_mean = np.zeros((1, 1, 1, 1))
-        pix_std = np.ones((1, 1, 1, 1))
+        pix_mean = np.zeros((1, 1, CNN_INPUT, CNN_INPUT))
+        pix_std = np.ones((1, 1, CNN_INPUT, CNN_INPUT))
 
     def _norm(z):
         return (z - pix_mean) / pix_std
@@ -224,6 +225,8 @@ def train_cnn(xs, ys, *, epochs: int = 40, lr: float = 0.005,
     Xv_n = _norm(Xv)
 
     model = TinyCnn(seed=seed)
+    if init_state is not None:
+        model.load_state_dict(init_state)
     params = model.params()
     m = [np.zeros_like(p) for p in params]
     v = [np.zeros_like(p) for p in params]

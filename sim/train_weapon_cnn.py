@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""Train a colour-invariant weapon-silhouette CNN for the SWARM vision server.
+
+The detector must recognise a weapon regardless of its paint/lighting colour.
+We therefore convert every 16x16 sliding-window crop to grayscale and
+per-crop normalize it (zero mean, unit variance) before classification, so
+hue/saturation/brightness do not matter.  The tiny CNN has the same topology
+as the ESP32-CAM white-flag model (``train_cnn_vision.TinyCnn``), which keeps
+inference cheap on the server as well.
+
+Synthetic positives are rendered from several weapon silhouettes (pistol,
+revolver, rifle, SMG, knife) painted in random colours on random backgrounds,
+then downscaled to 16x16 to mimic sliding windows on a QVGA FPV frame.
+
+Usage:
+    python train_weapon_cnn.py --samples 3000 --epochs 30
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import math
+import random
+import sys
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+from train_cnn_vision import TinyCnn, train_cnn  # noqa: E402
+
+CNN_INPUT = 16
+WINDOW_SCENE = 64  # render at 64x64, downsample to 16x16
+
+# Weapon silhouettes in a 100x70 coordinate box.  A few distinct profiles are
+# enough for the tiny 16x16 classifier to learn "weapon-shaped object".
+_TEMPLATES: List[List[Tuple[float, float]]] = [
+    # pistol: slide + grip
+    [(4, 20), (70, 12), (78, 24), (44, 28), (42, 64), (26, 64), (26, 34), (4, 32)],
+    # revolver: barrel + cylinder + grip
+    [(8, 24), (74, 20), (80, 30), (54, 34), (56, 44), (64, 46), (58, 64),
+     (42, 62), (42, 44), (30, 44), (28, 62), (12, 60)],
+    # rifle: long stock, receiver, magazine
+    [(2, 28), (98, 22), (99, 30), (64, 33), (62, 46), (52, 46), (50, 34),
+     (34, 36), (30, 44), (14, 46), (10, 34), (2, 34)],
+    # SMG: compact body, magazine, stock
+    [(8, 26), (70, 22), (84, 30), (86, 40), (72, 42), (66, 58), (54, 58),
+     (54, 44), (28, 46), (24, 62), (12, 62), (12, 40), (8, 38)],
+    # knife: blade + handle
+    [(18, 30), (94, 24), (96, 30), (24, 38), (18, 46), (10, 42)],
+]
+
+
+def _weapon_polygon(template: List[Tuple[float, float]], rng: random.Random,
+                    width_px: float, height_px: float):
+    pts = np.asarray(template, dtype=np.float64)
+    x0, y0 = pts.min(axis=0)
+    x1, y1 = pts.max(axis=0)
+    w = max(1e-6, x1 - x0)
+    h = max(1e-6, y1 - y0)
+    scale = min(width_px / w, height_px / h)
+    centered = (pts - [(x0 + x1) * 0.5, (y0 + y1) * 0.5]) * scale
+    if rng.random() < 0.5:
+        centered[:, 0] *= -1.0  # mirror
+    angle = rng.uniform(-45.0, 45.0)
+    ca, sa = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+    rot = np.array([[ca, -sa], [sa, ca]], dtype=np.float64)
+    return centered @ rot.T
+
+
+def _render_scene(rng: random.Random, with_weapon: bool) -> np.ndarray:
+    size = WINDOW_SCENE
+    bgr = np.zeros((size, size, 3), dtype=np.uint8)
+    base = np.array([rng.randrange(256) for _ in range(3)], dtype=np.float32)
+    bgr[:] = base
+
+    # Low-frequency gradient / blotches approximate walls, floor and shadows.
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32) / float(size - 1)
+    grad_amp = rng.uniform(-45.0, 45.0)
+    gx = rng.uniform(-1.0, 1.0)
+    gy = rng.uniform(-1.0, 1.0)
+    grad = grad_amp * (gx * (xx - 0.5) + gy * (yy - 0.5))
+    bgr = np.clip(bgr.astype(np.float32) + grad[..., None], 0, 255).astype(np.uint8)
+
+    for _ in range(rng.randrange(0, 4)):
+        color = [rng.randrange(256) for _ in range(3)]
+        x0, y0 = rng.randrange(size), rng.randrange(size)
+        x1 = min(size, x0 + rng.randrange(4, 40))
+        y1 = min(size, y0 + rng.randrange(4, 40))
+        cv2.rectangle(bgr, (x0, y0), (x1, y1), color, -1)
+
+    if with_weapon:
+        template = rng.choice(_TEMPLATES)
+        width_px = rng.uniform(16.0, 52.0)
+        height_px = rng.uniform(10.0, 34.0)
+        pts = _weapon_polygon(template, rng, width_px, height_px)
+        cx = rng.uniform(0.25, 0.75) * size
+        cy = rng.uniform(0.25, 0.75) * size
+        pts = pts + np.array([cx, cy])
+        mask = np.zeros((size, size), dtype=np.uint8)
+        cv2.fillPoly(mask, [np.round(pts).astype(np.int32)], 255)
+        # Random paint colour.  Enforce a minimum grayscale contrast against
+        # the local background so the shape is still visible in grayscale.
+        color = [rng.randrange(256) for _ in range(3)]
+        gray_bg = (77 * base[2] + 150 * base[1] + 29 * base[0]) / 256.0
+        gray_fg = (77 * color[2] + 150 * color[1] + 29 * color[0]) / 256.0
+        if abs(gray_fg - gray_bg) < 30.0:
+            delta = 75.0 if gray_fg < gray_bg else -75.0
+            color = [int(np.clip(c + delta, 0, 255)) for c in color]
+        bgr[mask > 0] = color
+
+    # Camera-like degradation: slight blur + sensor noise.
+    if rng.random() < 0.8:
+        k = rng.choice([3, 3, 5])
+        bgr = cv2.GaussianBlur(bgr, (k, k), 0)
+    noise = rng.uniform(0.0, 10.0)
+    if noise > 0.0:
+        bgr = np.clip(bgr + np.random.RandomState(rng.randrange(1 << 30))
+                      .normal(0.0, noise, bgr.shape), 0, 255)
+    return bgr.astype(np.uint8)
+
+
+def weapon_window_features(window_bgr: np.ndarray) -> np.ndarray:
+    """16x16 BGR patch -> normalized grayscale vector (colour invariant)."""
+    b = window_bgr[..., 0].astype(np.float32)
+    g = window_bgr[..., 1].astype(np.float32)
+    r = window_bgr[..., 2].astype(np.float32)
+    gray = (77.0 * r + 150.0 * g + 29.0 * b) / 256.0 / 255.0
+    gray = (gray - float(gray.mean())) / (float(gray.std()) + 1e-6)
+    return gray.reshape(-1).astype(np.float32)
+
+
+def _render_negative_texture(rng: random.Random) -> np.ndarray:
+    """Hard negatives: sensor noise, smooth blotches, stripes, checkerboards."""
+    size = WINDOW_SCENE
+    rs = np.random.RandomState(rng.randrange(1 << 30))
+    kind = rng.randrange(4)
+    if kind == 0:  # raw camera/sensor noise
+        return rs.randint(0, 256, (size, size, 3), dtype=np.uint8)
+    if kind == 1:  # smooth low-frequency noise
+        coarse = rs.randint(0, 256, (8, 8, 3), dtype=np.uint8)
+        return cv2.resize(coarse, (size, size), interpolation=cv2.INTER_LINEAR)
+    if kind == 2:  # stripes / slats
+        img = np.zeros((size, size, 3), dtype=np.uint8)
+        period = rng.randrange(2, 9)
+        color_a = [rng.randrange(256) for _ in range(3)]
+        color_b = [rng.randrange(256) for _ in range(3)]
+        for i in range(0, size, period * 2):
+            img[i:i + period, :] = color_a
+            img[i + period:i + 2 * period, :] = color_b
+        return img
+    # random blobs / bars / circles
+    img = np.zeros((size, size, 3), dtype=np.uint8)
+    img[:] = [rng.randrange(256) for _ in range(3)]
+    for _ in range(rng.randrange(2, 7)):
+        color = [rng.randrange(256) for _ in range(3)]
+        if rng.random() < 0.5:
+            x0, y0 = rng.randrange(size), rng.randrange(size)
+            x1 = min(size, x0 + rng.randrange(3, 45))
+            y1 = min(size, y0 + rng.randrange(3, 45))
+            cv2.rectangle(img, (x0, y0), (x1, y1), color, -1)
+        else:
+            cv2.circle(img, (rng.randrange(size), rng.randrange(size)),
+                       rng.randrange(3, 20), color, -1)
+    return img
+
+
+def make_sample(rng: random.Random, positive: bool) -> np.ndarray:
+    if not positive and rng.random() < 0.45:
+        scene = _render_negative_texture(rng)
+    else:
+        scene = _render_scene(rng, with_weapon=positive)
+    small = cv2.resize(scene, (CNN_INPUT, CNN_INPUT),
+                       interpolation=cv2.INTER_AREA)
+    return weapon_window_features(small)
+
+
+def collect_weapon_dataset(samples: int, seed: int,
+                           positive_ratio: float = 0.5):
+    rng = random.Random(seed)
+    xs: List[np.ndarray] = []
+    ys: List[float] = []
+    positives = 0
+    negatives = 0
+    n_pos = int(round(samples * positive_ratio))
+    for i in range(samples):
+        positive = i < n_pos
+        xs.append(make_sample(rng, positive))
+        ys.append(1.0 if positive else 0.0)
+        if positive:
+            positives += 1
+        else:
+            negatives += 1
+    return xs, ys, positives, negatives
+
+
+# ----------------------------------------------------- live feedback loader
+def _parse_label(raw: str) -> Optional[float]:
+    value = str(raw or "").strip().lower()
+    if value in ("weapon", "armed", "positive", "pos", "1", "true", "yes"):
+        return 1.0
+    if value in ("negative", "background", "unarmed", "empty", "0", "false", "no"):
+        return 0.0
+    return None
+
+
+def _frame_windows(resized, coords):
+    return np.asarray([weapon_window_features(resized[y:y + 16, x:x + 16])
+                       for (x, y) in coords])
+
+
+def load_feedback_dataset(feedback_dir, rng: random.Random):
+    """Turn labeled full-frame captures into 16x16 training windows.
+
+    ``labels.csv`` is written by the web console's reinforce endpoint.  Optional
+    bbox columns point at the detection that was active when the operator
+    pressed the button; they become positive crops for ``weapon`` labels and
+    hard-negative crops for ``negative`` labels.  Without a bbox, the central
+    part of the frame is treated as the positive region for ``weapon``.
+    """
+    root = Path(feedback_dir)
+    labels_path = root / "labels.csv"
+    xs: List[np.ndarray] = []
+    ys: List[float] = []
+    if not labels_path.exists():
+        return xs, ys, 0, 0
+    with open(labels_path, newline="", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    for row in rows:
+        label = _parse_label(row.get("label", ""))
+        if label is None:
+            continue
+        rel = row.get("path", "")
+        path = Path(rel)
+        if not path.is_absolute():
+            path = root / rel
+        frame = cv2.imread(str(path))
+        if frame is None:
+            continue
+        bbox = None
+        try:
+            bw = int(float(row.get("bbox_w") or 0))
+            bh = int(float(row.get("bbox_h") or 0))
+            if bw > 1 and bh > 1:
+                bbox = (int(float(row.get("bbox_x") or 0)),
+                        int(float(row.get("bbox_y") or 0)), bw, bh)
+        except (TypeError, ValueError):
+            bbox = None
+
+        h, w = frame.shape[:2]
+        for target_w in (64, 96):
+            scale = float(target_w) / float(max(1, w))
+            target_h = max(16, int(round(h * scale)))
+            resized = cv2.resize(frame, (target_w, target_h),
+                                 interpolation=cv2.INTER_AREA)
+            stride = max(2, target_w // 16)
+            grid = [(x, y)
+                    for y in range(0, target_h - 16 + 1, stride)
+                    for x in range(0, target_w - 16 + 1, stride)]
+            if not grid:
+                continue
+            centers = [(x + 8.0, y + 8.0) for (x, y) in grid]
+            if bbox is not None:
+                bx, by, bw, bh = bbox
+                # Map bbox to the resized frame; add generous context margin.
+                bc_x = (bx + bw * 0.5) * scale
+                bc_y = (by + bh * 0.5) * scale
+                b_radius = max(bw, bh) * scale * 0.5 + 10.0
+                near_idx = [i for i, (cx, cy) in enumerate(centers)
+                            if math.hypot(cx - bc_x, cy - bc_y) <= b_radius + 8.0]
+            else:
+                bc_x = target_w * 0.5
+                bc_y = target_h * 0.5
+                near_idx = [i for i, (cx, cy) in enumerate(centers)
+                            if abs(cx - bc_x) <= target_w * 0.25 and
+                            abs(cy - bc_y) <= target_h * 0.25]
+            if not near_idx:
+                nearest = min(range(len(centers)),
+                              key=lambda i: math.hypot(centers[i][0] - bc_x,
+                                                       centers[i][1] - bc_y))
+                near_idx = [nearest]
+            rng.shuffle(near_idx)
+            far_idx = [i for i in range(len(grid)) if i not in set(near_idx)]
+
+            if label > 0.5:
+                take = near_idx[:8]
+                xs.extend(_frame_windows(resized, [grid[i] for i in take]))
+                ys.extend([1.0] * len(take))
+                if far_idx:
+                    rng.shuffle(far_idx)
+                    neg_count = min(4, len(far_idx))
+                    take_neg = far_idx[:neg_count]
+                    xs.extend(_frame_windows(resized, [grid[i] for i in take_neg]))
+                    ys.extend([0.0] * len(take_neg))
+            else:
+                hard_idx = near_idx[:10] if bbox is not None else []
+                rng.shuffle(far_idx)
+                soft_idx = far_idx[:max(4, 10 - len(hard_idx))]
+                take = hard_idx + soft_idx
+                xs.extend(_frame_windows(resized, [grid[i] for i in take]))
+                ys.extend([0.0] * len(take))
+    pos = int(sum(1 for y in ys if y > 0.5))
+    return xs, ys, pos, len(ys) - pos
+
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(description="Train colour-invariant weapon-silhouette CNN")
+    ap.add_argument("--samples", type=int, default=3000,
+                    help="synthetic windows (0 = feedback only)")
+    ap.add_argument("--epochs", type=int, default=30)
+    ap.add_argument("--lr", type=float, default=0.005)
+    ap.add_argument("--batch", type=int, default=64)
+    ap.add_argument("--seed", type=int, default=4321)
+    ap.add_argument("--out", default=str(_HERE / "models" / "weapon_cnn.npz"))
+    ap.add_argument("--history",
+                    default=str(_HERE / "models" / "weapon_cnn_history.csv"))
+    ap.add_argument("--feedback-dir",
+                    default=str(_HERE / "models" / "weapon_feedback"),
+                    help="directory with labels.csv + images/ from the web console")
+    ap.add_argument("--no-feedback", action="store_true",
+                    help="ignore live feedback captures")
+    ap.add_argument("--feedback-repeat", type=int, default=2,
+                    help="oversampling factor for real feedback windows")
+    ap.add_argument("--init-model", default=None,
+                    help="existing .npz to fine-tune from (e.g. models/weapon_cnn.npz)")
+    return ap.parse_args(argv)
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    t0 = time.time()
+    rng = random.Random(args.seed)
+    xs: List[np.ndarray] = []
+    ys: List[float] = []
+    pos = neg = 0
+    if args.samples > 0:
+        print(f"[weapon] generating {args.samples} synthetic colour-random windows ...",
+              flush=True)
+        sxs, sys_, pos, neg = collect_weapon_dataset(args.samples, args.seed)
+        xs.extend(sxs)
+        ys.extend(sys_)
+    if not args.no_feedback:
+        fxs, fys, fpos, fneg = load_feedback_dataset(args.feedback_dir, rng)
+        if fxs:
+            repeat = max(1, int(args.feedback_repeat))
+            xs.extend(fxs * repeat)
+            ys.extend(fys * repeat)
+            pos += fpos * repeat
+            neg += fneg * repeat
+            print(f"[weapon] live feedback: {len(fxs)} windows "
+                  f"(+{fpos} weapon / +{fneg} negative) x{repeat} "
+                  f"from {args.feedback_dir}", flush=True)
+        else:
+            print(f"[weapon] no live feedback in {args.feedback_dir} yet", flush=True)
+    print(f"[weapon] dataset: {len(xs)} windows, positives={pos}, negatives={neg} "
+          f"({time.time() - t0:.1f}s)", flush=True)
+    if pos < 8 or neg < 8:
+        print("[weapon] need both classes; collect feedback and retry",
+              file=sys.stderr)
+        return 2
+    init_state = None
+    if args.init_model:
+        try:
+            data = np.load(args.init_model)
+            init_state = {k: np.asarray(data[k]) for k in
+                          ("w1", "b1", "w2", "b2", "w3", "b3")}
+            print(f"[weapon] fine-tuning from {args.init_model}", flush=True)
+        except Exception as exc:
+            print(f"[weapon] cannot load init model {args.init_model}: {exc}",
+                  file=sys.stderr)
+            return 2
+    stats = train_cnn(
+        xs, ys, epochs=args.epochs, lr=args.lr, batch=args.batch,
+        seed=args.seed, augment=True, brightness_aug=False,
+        weight_decay=1e-3, standardize=False, init_state=init_state,
+        history_path=Path(args.history), out_path=Path(args.out))
+    print(f"[weapon] saved model {args.out} "
+          f"(threshold={stats['threshold']:.2f}, "
+          f"acc={stats['metrics']['acc']:.3f}, f1={stats['metrics']['f1']:.3f}) "
+          f"in {time.time() - t0:.1f}s", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
