@@ -1087,7 +1087,7 @@ static void netTaskLoop(void *arg) {
         wifi_csi.poll(now);
         {
             WifiCsiPacket csi_pkt;
-            for (int i = 0; i < 16 && wifi_csi.pop(csi_pkt); ++i) {
+            for (int i = 0; i < 0 && wifi_csi.pop(csi_pkt); ++i) { /* TEMP debug */
                 if (!udpSendPort(SWARM_UDP_PORT_CSI, &csi_pkt, sizeof(csi_pkt))) {
                     break;
                 }
