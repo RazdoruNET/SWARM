@@ -44,6 +44,8 @@ static volatile uint32_t g_dbg_tx_video_ok = 0;
 static volatile uint32_t g_dbg_tx_video_fail = 0;
 static volatile uint32_t g_dbg_tx_csi_ok = 0;
 static volatile uint32_t g_dbg_tx_csi_fail = 0;
+static volatile uint32_t g_dbg_video_len = 0;
+static volatile uint32_t g_dbg_video_gap_ms = 0;
 
 static CamConfigPacket g_cam_cfg;
 static volatile uint32_t g_config_version = 1;
@@ -530,6 +532,7 @@ static void videoTxTaskLoop(void *arg) {
         }
 
         const uint32_t frame_len = meta.len;
+        g_dbg_video_len = frame_len;
         uint16_t chunk_count = (uint16_t)((frame_len + SWARM_VIDEO_CHUNK_MAX - 1u) /
                                           SWARM_VIDEO_CHUNK_MAX);
         if (chunk_count == 0) {
@@ -567,9 +570,11 @@ static void videoTxTaskLoop(void *arg) {
                 if (chunk_gap_ms > 1500u) {
                     chunk_gap_ms = 1500u;
                 }
+                g_dbg_video_gap_ms = chunk_gap_ms;
                 break;
             }
             ++chunk_idx;
+            g_dbg_video_gap_ms = chunk_gap_ms;
             vTaskDelay(pdMS_TO_TICKS(chunk_gap_ms));
         }
         cam.releaseSlot(meta.slot);
@@ -895,7 +900,12 @@ static void netTaskLoop(void *arg) {
                     taskEXIT_CRITICAL(&g_state_mux);
 
                     if (g_cam_mode_request == RUN_SERVER_GUIDED) {
-                        udpSendPort(SWARM_UDP_PORT_TELEM, &telem, sizeof(telem));
+                        /* FC sends telemetry at 50 Hz; over the weak uplink
+                         * forward it at 10 Hz so video/CSI keep headroom. */
+                        if ((uint32_t)(now - last_auto_telem_ms) >= 100u) {
+                            last_auto_telem_ms = now;
+                            udpSendPort(SWARM_UDP_PORT_TELEM, &telem, sizeof(telem));
+                        }
                     } else if ((uint32_t)(now - last_auto_telem_ms) >= 1000u) {
                         /* In autonomous mode keep only rare server-search
                          * beacons, not the 50 Hz stream. */
@@ -1144,6 +1154,9 @@ static void netTaskLoop(void *arg) {
                               (unsigned long)g_dbg_tx_csi_fail,
                               (unsigned long)cam.capturedFrames(),
                               (unsigned long)cam.droppedFrames());
+                Serial.printf("[LINK] vlen=%lu gap=%lu\n",
+                              (unsigned long)g_dbg_video_len,
+                              (unsigned long)g_dbg_video_gap_ms);
                 last_rx_count = g_dbg_rx_total;
             }
         }
