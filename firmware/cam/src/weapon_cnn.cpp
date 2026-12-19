@@ -19,14 +19,14 @@ bool WeaponCnn::begin() {
     if (work_ != nullptr) {
         return true;
     }
-    const size_t bytes = (size_t)kTinyCnnWorkFloats * sizeof(float);
+    const size_t bytes = (size_t)kTinyCnnWorkBytes;
 #ifdef ESP_PLATFORM
-    work_ = (float *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    work_ = (int8_t *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (work_ == nullptr) {
-        work_ = (float *)heap_caps_malloc(bytes, MALLOC_CAP_8BIT);
+        work_ = (int8_t *)heap_caps_malloc(bytes, MALLOC_CAP_8BIT);
     }
 #else
-    work_ = (float *)malloc(bytes);
+    work_ = (int8_t *)malloc(bytes);
 #endif
     return work_ != nullptr;
 }
@@ -43,14 +43,20 @@ void WeaponCnn::end() {
     work_ = nullptr;
 }
 
-TinyCnnWeights WeaponCnn::weights() const {
-    TinyCnnWeights w;
+TinyCnnInt8Weights WeaponCnn::weights() const {
+    TinyCnnInt8Weights w;
     w.conv1w = &kWeaponCnnConv1W[0][0][0][0];
     w.conv1b = kWeaponCnnConv1B;
     w.conv2w = &kWeaponCnnConv2W[0][0][0][0];
     w.conv2b = kWeaponCnnConv2B;
     w.dense_w = kWeaponCnnDenseW;
     w.dense_b = WEAPON_CNN_DENSE_B;
+    w.input_scale = WEAPON_CNN_INPUT_SCALE;
+    w.output_scale = WEAPON_CNN_OUTPUT_SCALE;
+    w.conv1_mult = WEAPON_CNN_CONV1_MULT;
+    w.conv1_shift = WEAPON_CNN_CONV1_SHIFT;
+    w.conv2_mult = WEAPON_CNN_CONV2_MULT;
+    w.conv2_shift = WEAPON_CNN_CONV2_SHIFT;
     return w;
 }
 
@@ -75,5 +81,5 @@ float WeaponCnn::scoreGray(const uint8_t *gray16x16) {
     for (int i = 0; i < n; ++i) {
         input[i] = ((float)gray16x16[i] - mean) / denom;
     }
-    return tinyCnnForward(weights(), input, work_);
+    return tinyCnnForwardInt8(weights(), input, work_);
 }

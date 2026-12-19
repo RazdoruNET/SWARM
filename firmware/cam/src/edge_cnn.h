@@ -14,8 +14,9 @@
  *           2x2 maxpool
  *   dense   flatten -> 1 logit -> sigmoid
  *
- * All float math runs on the ESP32's single-precision FPU; ~90k MAC per
- * candidate.  The workspace is allocated once from PSRAM when available.
+ * All weights and activations are int8, accumulations int32; requantization
+ * uses fixed-point multipliers.  The workspace is allocated once from PSRAM
+ * when available.
  */
 class EdgeCnn {
 public:
@@ -32,6 +33,6 @@ public:
                       uint16_t bx, uint16_t by, uint16_t bw, uint16_t bh);
 
 private:
-    TinyCnnWeights weights() const;
-    float *work_ = nullptr;
+    TinyCnnInt8Weights weights() const;
+    int8_t *work_ = nullptr;
 };

@@ -37,14 +37,14 @@ bool EdgeCnn::begin() {
     if (work_ != nullptr) {
         return true;
     }
-    const size_t bytes = (size_t)kTinyCnnWorkFloats * sizeof(float);
+    const size_t bytes = (size_t)kTinyCnnWorkBytes;
 #ifdef ESP_PLATFORM
-    work_ = (float *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    work_ = (int8_t *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (work_ == nullptr) {
-        work_ = (float *)heap_caps_malloc(bytes, MALLOC_CAP_8BIT);
+        work_ = (int8_t *)heap_caps_malloc(bytes, MALLOC_CAP_8BIT);
     }
 #else
-    work_ = (float *)malloc(bytes);
+    work_ = (int8_t *)malloc(bytes);
 #endif
     return work_ != nullptr;
 }
@@ -61,14 +61,20 @@ void EdgeCnn::end() {
     work_ = nullptr;
 }
 
-TinyCnnWeights EdgeCnn::weights() const {
-    TinyCnnWeights w;
+TinyCnnInt8Weights EdgeCnn::weights() const {
+    TinyCnnInt8Weights w;
     w.conv1w = &kEdgeCnnConv1W[0][0][0][0];
     w.conv1b = kEdgeCnnConv1B;
     w.conv2w = &kEdgeCnnConv2W[0][0][0][0];
     w.conv2b = kEdgeCnnConv2B;
     w.dense_w = kEdgeCnnDenseW;
     w.dense_b = EDGE_CNN_DENSE_B;
+    w.input_scale = EDGE_CNN_INPUT_SCALE;
+    w.output_scale = EDGE_CNN_OUTPUT_SCALE;
+    w.conv1_mult = EDGE_CNN_CONV1_MULT;
+    w.conv1_shift = EDGE_CNN_CONV1_SHIFT;
+    w.conv2_mult = EDGE_CNN_CONV2_MULT;
+    w.conv2_shift = EDGE_CNN_CONV2_SHIFT;
     return w;
 }
 
@@ -81,7 +87,7 @@ float EdgeCnn::scoreGray(const uint8_t *gray16x16) {
         input[i] = ((float)gray16x16[i] * (1.0f / 255.0f) - kEdgeCnnMean[i]) /
                    kEdgeCnnStd[i];
     }
-    return tinyCnnForward(weights(), input, work_);
+    return tinyCnnForwardInt8(weights(), input, work_);
 }
 
 float EdgeCnn::scoreRgb565(const uint8_t *buf, uint16_t width, uint16_t height,

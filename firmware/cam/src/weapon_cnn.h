@@ -13,8 +13,8 @@
  * VisionEngine._detect_weapon_shape() on the server, which keeps the unit
  * able to flag weapons when it loses the server (autonomous mode).
  *
- * Weights come from tools/export_cnn_to_firmware.py --kind weapon; ~90k MAC
- * per window on the single-precision FPU, workspace allocated from PSRAM.
+ * Weights and activations are int8 (int32 accumulation, fixed-point
+ * requantization), workspace allocated from PSRAM when available.
  */
 class WeaponCnn {
 public:
@@ -26,6 +26,6 @@ public:
     float scoreGray(const uint8_t *gray16x16);
 
 private:
-    TinyCnnWeights weights() const;
-    float *work_ = nullptr;
+    TinyCnnInt8Weights weights() const;
+    int8_t *work_ = nullptr;
 };
