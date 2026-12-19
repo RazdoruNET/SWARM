@@ -19,11 +19,15 @@ from protocol import (
     SWARM_MAGIC_CAM_STATUS,
     SWARM_MAGIC_CSI,
     SWARM_MAGIC_RELAY,
+    SWARM_MAGIC_RADAR_STATUS,
+    SWARM_MAGIC_RADAR_TRACK,
     SWARM_MAGIC_SIM_OPPONENTS,
     SWARM_MAGIC_SWARM_MISSION,
     SWARM_MAGIC_TELEM,
     SWARM_RELAY_KIND_CAM_STATUS,
     SWARM_RELAY_KIND_TELEMETRY,
+    RadarStatusPacket,
+    RadarTrackPacket,
     TelemetryPacket,
     WifiCsiPacket,
     unpack_relay,
@@ -35,6 +39,7 @@ VideoCallback = Callable[[bytes, Tuple[str, int]], None]
 TelemetryCallback = Callable[[TelemetryPacket, Tuple[str, int], bool], None]
 CamStatusCallback = Callable[[CamStatusPacket, Tuple[str, int], bool], None]
 CsiCallback = Callable[[WifiCsiPacket, Tuple[str, int]], None]
+RadarCallback = Callable[[object, Tuple[str, int]], None]
 RelayCallback = Callable[[dict, Tuple[str, int]], None]
 SwarmPacketCallback = Callable[[str, object, Tuple[str, int]], None]
 
@@ -69,6 +74,7 @@ class NetworkEngine:
         on_relay: Optional[RelayCallback] = None,
         on_swarm_packet: Optional[SwarmPacketCallback] = None,
         on_csi: Optional[CsiCallback] = None,
+        on_radar: Optional[RadarCallback] = None,
     ) -> None:
         self.cfg = cfg
         self.on_video = on_video
@@ -77,18 +83,23 @@ class NetworkEngine:
         self.on_relay = on_relay
         self.on_swarm_packet = on_swarm_packet
         self.on_csi = on_csi
+        self.on_radar = on_radar
         self._allowed_ips = set(cfg.allowed_drone_ips)
+        self._radar_ips = set(getattr(cfg, "radar_allowed_ips", ()))
 
         self.video_transport: Optional[asyncio.DatagramTransport] = None
         self.telemetry_transport: Optional[asyncio.DatagramTransport] = None
         self.csi_transport: Optional[asyncio.DatagramTransport] = None
+        self.radar_transport: Optional[asyncio.DatagramTransport] = None
         self.send_transport: Optional[asyncio.DatagramTransport] = None
         self.bytes_received_video = 0
         self.bytes_received_telemetry = 0
         self.bytes_received_csi = 0
+        self.bytes_received_radar = 0
         self.packets_received_video = 0
         self.packets_received_telemetry = 0
         self.packets_received_csi = 0
+        self.packets_received_radar = 0
 
     @staticmethod
     def _make_socket(host: str, port: int, rcvbuf: int) -> socket.socket:
@@ -123,19 +134,29 @@ class NetworkEngine:
                 lambda: _DatagramSink(self._handle_csi), sock=csi_sock)
             csi_port = self.cfg.csi_port
 
+        radar_port = None
+        if self.on_radar is not None and getattr(self.cfg, "radar_enabled", True):
+            radar_sock = self._make_socket(self.cfg.host, self.cfg.radar_port,
+                                           self.cfg.socket_rcvbuf)
+            self.radar_transport, _ = await loop.create_datagram_endpoint(
+                lambda: _DatagramSink(self._handle_radar), sock=radar_sock)
+            radar_port = self.cfg.radar_port
+
         send_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM,
                                   socket.IPPROTO_UDP)
         send_sock.setblocking(False)
         self.send_transport, _ = await loop.create_datagram_endpoint(
             asyncio.DatagramProtocol, sock=send_sock)
-        log.info("UDP listening video=%d telemetry=%d csi=%s -> control=%d",
+        log.info("UDP listening video=%d telemetry=%d csi=%s radar=%s -> control=%d",
                  self.cfg.video_port, self.cfg.telemetry_port,
                  csi_port if csi_port is not None else "off",
+                 radar_port if radar_port is not None else "off",
                  self.cfg.control_port)
 
     def stop(self) -> None:
         for tr in (self.video_transport, self.telemetry_transport,
-                   self.csi_transport, self.send_transport):
+                   self.csi_transport, self.radar_transport,
+                   self.send_transport):
             if tr is not None:
                 try:
                     tr.close()
@@ -144,6 +165,7 @@ class NetworkEngine:
         self.video_transport = None
         self.telemetry_transport = None
         self.csi_transport = None
+        self.radar_transport = None
         self.send_transport = None
 
     def _source_allowed(self, addr: Tuple[str, int]) -> bool:
@@ -215,6 +237,34 @@ class NetworkEngine:
             return
         if pkt.valid():
             self.on_csi(pkt, addr)
+
+    def _radar_source_allowed(self, addr: Tuple[str, int]) -> bool:
+        if not self._radar_ips:
+            return True
+        if addr[0] in self._radar_ips:
+            return True
+        log.warning("Dropping radar packet from unlisted source %s", addr[0])
+        return False
+
+    def _handle_radar(self, data: bytes, addr: Tuple[str, int]) -> None:
+        if not self._radar_source_allowed(addr):
+            return
+        self.packets_received_radar += 1
+        self.bytes_received_radar += len(data)
+        if self.on_radar is None or len(data) < 4:
+            return
+        magic = struct.unpack_from("<I", data, 0)[0]
+        try:
+            if magic == SWARM_MAGIC_RADAR_TRACK and len(data) == 50:
+                pkt = RadarTrackPacket.unpack(data)
+                if pkt.valid():
+                    self.on_radar(pkt, addr)
+            elif magic == SWARM_MAGIC_RADAR_STATUS and len(data) == 42:
+                pkt = RadarStatusPacket.unpack(data)
+                if pkt.valid():
+                    self.on_radar(pkt, addr)
+        except ValueError:
+            return
 
     def _handle_relay(self, info: dict, addr: Tuple[str, int]) -> None:
         kind = info.get("kind")

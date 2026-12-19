@@ -61,10 +61,12 @@ class WebConsole:
 
     def __init__(self, cfg, coordinator, sensing,
                  frames_getter: Optional[Callable[[], Dict[int, object]]] = None,
-                 latency_getter: Optional[Callable[[], Optional[float]]] = None) -> None:
+                 latency_getter: Optional[Callable[[], Optional[float]]] = None,
+                 radar=None) -> None:
         self.cfg = cfg
         self.coordinator = coordinator
         self.sensing = sensing
+        self.radar = radar
         self.frames_getter = frames_getter or (lambda: {})
         self.latency_getter = latency_getter or (lambda: None)
         self._server: Optional[asyncio.AbstractServer] = None
@@ -716,6 +718,13 @@ class WebConsole:
                           getattr(coord, "opponents", {}).values()],
             "recon": coord.recon_summary() if hasattr(coord, "recon_summary") else [],
             "csi": csi,
+            "radar": ({
+                "summary": self.radar.summary(now),
+                "tracks": self.radar.tracks_summary(now),
+            } if self.radar is not None else {
+                "summary": {"enabled": False},
+                "tracks": [],
+            }),
             "config": {
                 "control_hz": float(getattr(self.cfg, "control_hz", 30.0)),
                 "vision_mode": getattr(self.cfg, "vision_mode", "classic"),
@@ -726,6 +735,7 @@ class WebConsole:
                                    else int(getattr(self.cfg, "battery_policy", 0))),
                 "map_enabled": bool(getattr(self.cfg, "map_enabled", False)),
                 "csi_enabled": bool(getattr(self.cfg, "csi_enabled", False)),
+                "radar_enabled": bool(getattr(self.cfg, "radar_enabled", False)),
                 "web_port": int(getattr(self.cfg, "web_port", 8080)),
             },
             "events": list(self._events),

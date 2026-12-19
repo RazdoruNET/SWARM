@@ -22,6 +22,7 @@ from protocol import (
     SWARM_DRONE_ID_BROADCAST,
     SWARM_UDP_PORT_CTRL,
     SWARM_UDP_PORT_CSI,
+    SWARM_UDP_PORT_RADAR,
     SWARM_UDP_PORT_TELEM,
     SWARM_UDP_PORT_VIDEO,
     SWARM_TOF_NONE,
@@ -91,6 +92,7 @@ class Config:
     telemetry_port: int = _env_int("SWARM_TELEM_PORT", SWARM_UDP_PORT_TELEM)  # 5601
     control_port: int = _env_int("SWARM_CTRL_PORT", SWARM_UDP_PORT_CTRL)      # 5602
     csi_port: int = _env_int("SWARM_CSI_PORT", SWARM_UDP_PORT_CSI)            # 5603
+    radar_port: int = _env_int("SWARM_RADAR_PORT", SWARM_UDP_PORT_RADAR)      # 5604
     socket_rcvbuf: int = _env_int("SWARM_RCVBUF", 4 * 1024 * 1024)
     # Optional comma-separated allowlist of drone source IPs. When set, UDP
     # telemetry/video from any other address is dropped.
@@ -243,6 +245,13 @@ class Config:
     csi_link_timeout_s: float = _env_float("SWARM_CSI_LINK_TIMEOUT_S", 5.0)
     csi_min_frames: int = _env_int("SWARM_CSI_MIN_FRAMES", 8)
     csi_score_interval_s: float = _env_float("SWARM_CSI_SCORE_INTERVAL_S", 0.05)
+
+    # --------------------------------------------------------- radar dome
+    # Radar gateway (RS-485 -> UDP): RadarTrackPacket / RadarStatusPacket.
+    radar_enabled: bool = os.environ.get("SWARM_RADAR", "1") != "0"
+    radar_track_ttl_s: float = _env_float("SWARM_RADAR_TRACK_TTL_S", 2.0)
+    radar_node_timeout_s: float = _env_float("SWARM_RADAR_NODE_TIMEOUT_S", 5.0)
+    radar_allowed_ips: tuple = _env_list("SWARM_RADAR_ALLOWED_IPS")
 
     # ----------------------------------------------------------- web console
     # Lightweight HTTP operator console for the LAN (http://<host>:<port>).

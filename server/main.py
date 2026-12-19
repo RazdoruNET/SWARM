@@ -28,6 +28,7 @@ try:
     from .frame_assembler import AssembledFrame, FrameAssembler
     from .hud_dashboard import HudDashboard
     from .net_udp import NetworkEngine
+    from .radar_tracking import RadarTracker
     from .swarm_coordinator import SwarmCoordinator
     from .vision_engine import VisionEngine
     from .web_console import WebConsole
@@ -36,6 +37,7 @@ except ImportError:
     from frame_assembler import AssembledFrame, FrameAssembler
     from hud_dashboard import HudDashboard
     from net_udp import NetworkEngine
+    from radar_tracking import RadarTracker
     from swarm_coordinator import SwarmCoordinator
     from vision_engine import VisionEngine
     from web_console import WebConsole
@@ -153,6 +155,7 @@ class SwarmServerApp:
         self.vision = VisionEngine(cfg)
         self.coordinator = SwarmCoordinator(cfg)
         self.wifi_sensing = WifiSensingEngine(cfg)
+        self.radar = RadarTracker(cfg)
         self.hud = HudDashboard(cfg, self.coordinator, self.vision,
                                 wifi_sensing=self.wifi_sensing)
         self.network = NetworkEngine(
@@ -163,6 +166,7 @@ class SwarmServerApp:
             on_relay=self._on_relay,
             on_swarm_packet=self._on_swarm_packet,
             on_csi=self._on_csi,
+            on_radar=self._on_radar,
         )
         self.coordinator.send_datagram = lambda ip, data: self.network.send_to(
             ip, data, cfg.control_port)
@@ -170,6 +174,7 @@ class SwarmServerApp:
         self.frame_processor: Optional[FrameProcessor] = None
         self.web = WebConsole(
             cfg, self.coordinator, self.wifi_sensing,
+            radar=self.radar,
             frames_getter=lambda: (self.frame_processor.frames
                                    if self.frame_processor is not None else {}),
             latency_getter=lambda: (self.frame_processor.last_latency_s
@@ -207,6 +212,22 @@ class SwarmServerApp:
             self.web.add_event(
                 "csi", f"{event}: линков {st['links']}, активных "
                        f"{st['active_links']}, score {st['max_score']:.3f}")
+
+    def _on_radar(self, pkt, addr: Tuple[str, int]) -> None:
+        now = time.monotonic()
+        had_uav = bool(self.radar.uav_tracks(now))
+        result = self.radar.ingest_packet(pkt, now)
+        if result is None:
+            return
+        has_uav = bool(self.radar.uav_tracks(now))
+        if has_uav and not had_uav:
+            uavs = self.radar.uav_tracks(now)
+            self.web.add_event(
+                "radar",
+                f"Радар: БПЛА {len(uavs)} (ближайший {uavs[0].range_m:.1f} м)")
+            log.warning("[RADAR] UAV tracks=%d nearest=%.1fm", len(uavs),
+                        uavs[0].range_m)
+        self.radar.assign_interceptors(self.coordinator.drone_ids(), now)
 
     def _on_relay(self, info: dict, addr: Tuple[str, int]) -> None:
         # Reassembled telemetry/cam-status relay payloads are already routed by
@@ -290,6 +311,8 @@ class SwarmServerApp:
             self.coordinator.expire_links(now)
             self.coordinator.expire_opponents(now)
             self.wifi_sensing.expire(now)
+            self.radar.expire(now)
+            self.radar.assign_interceptors(self.coordinator.drone_ids(), now)
             if self.cfg.auto_arm and not self._auto_armed:
                 active = self.coordinator.active_drones(now)
                 if active:
@@ -307,10 +330,12 @@ class SwarmServerApp:
                 st = self.assembler.stats()
                 mp = self.coordinator.map_summary()
                 csi = self.wifi_sensing.summary(now)
+                radar = self.radar.summary(now)
                 log.info(
                     "drones=%d active=%s frames=%d drop_to=%d drop_ovl=%d chunks_bad=%d "
                     "pending=%d fps=%.1f map_cells=%d map_m2=%.1f lost=%d recon=%d "
-                    "csi_links=%d csi_motion=%d csi_presence=%d csi_score=%.3f",
+                    "csi_links=%d csi_motion=%d csi_presence=%d csi_score=%.3f "
+                    "radar_nodes=%d radar_tracks=%d radar_uav=%d",
                     len(self.coordinator.drones),
                     self.coordinator.active_tracker_id,
                     st["frames_completed"],
@@ -328,6 +353,9 @@ class SwarmServerApp:
                     int(csi["motion"]),
                     int(csi["presence"]),
                     csi["max_score"],
+                    radar["nodes"],
+                    radar["tracks"],
+                    radar["uav_tracks"],
                 )
             await self._sleep_or_stop(0.1)
 

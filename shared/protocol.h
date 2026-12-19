@@ -39,6 +39,7 @@ extern "C" {
 #define SWARM_UDP_PORT_TELEM          5601u
 #define SWARM_UDP_PORT_CTRL           5602u
 #define SWARM_UDP_PORT_CSI            5603u
+#define SWARM_UDP_PORT_RADAR          5604u  /* radar gateway: RadarTrack/Status */
 
 /* Wi-Fi CSI sensing (2.4 GHz, HT20). Each subcarrier is an (imag, real)
  * int8 pair as reported by esp_wifi CSI; 64 subcarriers = 128 bytes max. */
