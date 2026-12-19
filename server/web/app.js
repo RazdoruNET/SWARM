@@ -84,6 +84,8 @@
       const link = d.link_age_ms != null ? `${Math.round(d.link_age_ms)} мс` : "—";
       const flags = [];
       if (d.target_found) flags.push("⚠ ВООРУЖЁННАЯ ЦЕЛЬ");
+      if (d.assessment_non_threat) flags.push(`ASSESS: ${d.assessment_state}`);
+      else if (d.assessment_state && d.assessment_state !== "unknown") flags.push(`ASSESS: ${d.assessment_state}`);
       if (d.tracking) flags.push("трекер");
       if (d.lost) flags.push("LOST");
       if (d.force_autonomous) flags.push("автоном");
@@ -174,9 +176,11 @@
         <div class="tof-bar"><i style="width:${pct.toFixed(0)}%"></i></div>
       </div>`;
     }).join("");
+    const labels = { weapon: "ОРУЖИЕ", drone_charge: "ДРОН С ЗАРЯДОМ", armed: "ВООРУЖЁН" };
+    const detLabel = labels[drone.detection_label] || drone.detection_label || "ЦЕЛЬ";
     $("detect").textContent = drone.target_found
-      ? `Цель: уверенность ${(Number(drone.detection_confidence) * 100).toFixed(0)}%, дистанция ${drone.detection_distance_mm || "—"} мм`
-      : "Цель не обнаружена";
+      ? `Цель (${detLabel}): уверенность ${(Number(drone.detection_confidence) * 100).toFixed(0)}%, дистанция ${drone.detection_distance_mm || "—"} мм`
+      : (drone.assessment_non_threat ? `ASSESS: ${drone.assessment_state}` : "Цель не обнаружена");
   }
 
   function renderThreat(state) {

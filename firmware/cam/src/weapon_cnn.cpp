@@ -81,5 +81,5 @@ float WeaponCnn::scoreGray(const uint8_t *gray16x16) {
     for (int i = 0; i < n; ++i) {
         input[i] = ((float)gray16x16[i] - mean) / denom;
     }
-    return tinyCnnForwardInt8(weights(), input, work_);
+    return tinyCnnForward(weights(), input, work_);
 }

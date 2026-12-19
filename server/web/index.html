@@ -102,6 +102,12 @@
             <tbody id="csi-body"></tbody>
           </table>
         </div>
+        <div id="csi-fusion" class="csi-stats"></div>
+        <div class="csi-spectrogram">
+          <canvas id="csi-spectrogram" width="360" height="110"
+                  style="width:100%;height:110px;background:#111821;border-radius:6px"></canvas>
+          <div id="csi-spectrogram-info" class="muted"></div>
+        </div>
       </div>
 
       <div class="card events">
@@ -115,5 +121,74 @@
   </main>
 
   <script src="/app.js"></script>
+  <script>
+    (function () {
+      const canvas = document.getElementById("csi-spectrogram");
+      const info = document.getElementById("csi-spectrogram-info");
+      const fusion = document.getElementById("csi-fusion");
+      if (!canvas || !info || !fusion) return;
+      function drawSpectrogram(spec) {
+        const ctx = canvas.getContext("2d");
+        const w = canvas.width, h = canvas.height;
+        ctx.clearRect(0, 0, w, h);
+        if (!spec || !Array.isArray(spec.power_db) || !spec.power_db.length) return;
+        const rows = spec.power_db.length;
+        const cols = spec.power_db[0].length;
+        if (!rows || !cols) return;
+        const cw = w / cols, ch = h / rows;
+        for (let r = 0; r < rows; r++) {
+          for (let c = 0; c < cols; c++) {
+            const db = Math.max(-60, Math.min(0, Number(spec.power_db[r][c])));
+            const t = (db + 60) / 60;
+            const red = Math.round(255 * Math.min(1, Math.max(0, (t - 0.55) * 2.2)));
+            const green = Math.round(255 * Math.min(1, Math.max(0, t * 1.4)));
+            const blue = Math.round(255 * Math.min(1, Math.max(0, 0.35 + (1 - t) * 0.65)));
+            ctx.fillStyle = `rgb(${red},${green},${blue})`;
+            ctx.fillRect(c * cw, (rows - 1 - r) * ch, Math.ceil(cw), Math.ceil(ch));
+          }
+        }
+      }
+      function renderFusion(state) {
+        const csi = state.csi || {};
+        const loc = csi.localization || (csi.summary && csi.summary.localization) || {};
+        const links = csi.links || [];
+        fusion.textContent = "";
+        const items = [
+          `гипотеза: ${loc.hypothesis || "none"} (${Number(loc.confidence || 0).toFixed(2)})`,
+          `активных зон: ${(loc.active_zones || []).length}`,
+          `человек: ${(loc.human_zones || []).join(", ") || "—"}`,
+          `помеха: ${(loc.interference_zones || []).join(", ") || "—"}`,
+        ];
+        for (const text of items) {
+          const span = document.createElement("span");
+          span.className = "csi-stat";
+          span.textContent = text;
+          fusion.appendChild(span);
+        }
+        let spec = csi.spectrogram;
+        if (!spec) {
+          const withSpec = links.find((l) => l && l.spectrogram);
+          if (withSpec) spec = withSpec.spectrogram;
+        }
+        const top = links[0];
+        const label = top
+          ? `зона ${top.zone || "?"} · ${top.classification || "none"} · путь ${top.path || "?"}`
+          : "нет линков";
+        drawSpectrogram(spec);
+        info.textContent = `спектрограмма: ${label}${spec ? "" : " (нет окна)"}`;
+      }
+      async function pollCsiFusion() {
+        try {
+          const res = await fetch("/api/state");
+          if (!res.ok) return;
+          renderFusion(await res.json());
+        } catch (_err) {
+          /* next poll retries */
+        }
+      }
+      setInterval(pollCsiFusion, 1000);
+      pollCsiFusion();
+    })();
+  </script>
 </body>
 </html>

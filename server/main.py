@@ -167,6 +167,7 @@ class SwarmServerApp:
             on_swarm_packet=self._on_swarm_packet,
             on_csi=self._on_csi,
             on_radar=self._on_radar,
+            on_assess=self._on_assess,
         )
         self.coordinator.send_datagram = lambda ip, data: self.network.send_to(
             ip, data, cfg.control_port)
@@ -201,6 +202,31 @@ class SwarmServerApp:
 
     def _on_cam_status(self, pkt, addr: Tuple[str, int], relayed: bool) -> None:
         self.coordinator.on_cam_status(pkt, addr[0], time.monotonic())
+
+    def _on_assess(self, pkt, addr: Tuple[str, int]) -> None:
+        now = time.monotonic()
+        info = self.coordinator.ingest_assessment(pkt, addr[0], now)
+        if info is None:
+            return
+        if not (info.get("changed") or info.get("released") or
+                info.get("rearmed")):
+            return
+        did = int(info["drone_id"])
+        label = str(info["label"])
+        conf = int(info["confidence"])
+        if info.get("rearmed"):
+            text = f"ASSESS d{did}: {label} — повторная агрессия, контакт восстановлен"
+        elif info.get("non_threat"):
+            text = f"ASSESS d{did}: {label} — контакт снят (non-threat)"
+        else:
+            text = f"ASSESS d{did}: {label} conf={conf}%"
+        log.info("[ASSESS] drone=%d state=%s prev=%s conf=%d%% target_type=%d "
+                 "non_threat=%s released=%s rearmed=%s contact=%s",
+                 did, label, str(info.get("previous_state")), conf,
+                 int(info.get("target_type", 0)), bool(info.get("non_threat")),
+                 bool(info.get("released")), bool(info.get("rearmed")),
+                 bool(info.get("contact_active")))
+        self.web.add_event("assess", text)
 
     def _on_csi(self, pkt, addr: Tuple[str, int]) -> None:
         now = time.monotonic()

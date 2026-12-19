@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 
+#include "charge_cnn.h"
 #include "edge_cnn.h"
 #include "protocol.h"
 #include "weapon_cnn.h"
@@ -105,5 +106,6 @@ private:
     uint32_t weapon_result_ms_ = 0;
     bool weapon_have_result_ = false;
     WeaponCnn weapon_cnn_;
+    ChargeCnn charge_cnn_;
     bool begun_ = false;
 };

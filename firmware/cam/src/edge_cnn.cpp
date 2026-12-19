@@ -87,7 +87,7 @@ float EdgeCnn::scoreGray(const uint8_t *gray16x16) {
         input[i] = ((float)gray16x16[i] * (1.0f / 255.0f) - kEdgeCnnMean[i]) /
                    kEdgeCnnStd[i];
     }
-    return tinyCnnForwardInt8(weights(), input, work_);
+    return tinyCnnForward(weights(), input, work_);
 }
 
 float EdgeCnn::scoreRgb565(const uint8_t *buf, uint16_t width, uint16_t height,

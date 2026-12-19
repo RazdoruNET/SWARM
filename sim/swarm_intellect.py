@@ -50,6 +50,7 @@ from typing import Dict, List, Optional, Set, Tuple
 import numpy as np
 
 from protocol import (
+    SWARM_ASSESS_STATE_ARMED,
     SWARM_BATTERY_POLICY_LAST_PASS,
     SWARM_BATTERY_POLICY_RETURN_TO_CHARGE,
     SWARM_ROLE_AUTONOMOUS_MAPPING,
@@ -63,6 +64,7 @@ from protocol import (
     SWARM_STATE_FS_DESCEND,
     SWARM_STATE_FS_DISARM,
     SWARM_TOF_NONE,
+    assess_is_non_threat,
 )
 from resilient_tasking import (
     DegradationLevel,
@@ -215,6 +217,9 @@ class SwarmMind:
             "lost_drones": 0,
             "recon_dispatched": 0,
             "recon_completed": 0,
+            "assessments": 0,
+            "surrenders": 0,
+            "rearms": 0,
         }
         self._last_assignment: Dict[int, Optional[int]] = {}
         self._takeover: Dict[int, List[int]] = {}
@@ -317,6 +322,67 @@ class SwarmMind:
         if lease is not None:
             return int(lease.battery_policy)
         return int(self.cfg.battery_policy)
+
+    def apply_assessment(self, mannequin_id: int, state: int, now: float,
+                         drone_id: Optional[int] = None,
+                         confidence: int = 100) -> bool:
+        """Apply a selectivity/ASSESS verdict to a mannequin and its claim.
+
+        White flag / dropped weapon / civilian releases the claim immediately;
+        a later ARMED verdict re-opens the contact so the swarm re-engages.
+        """
+        mq = self._mq_by_id.get(int(mannequin_id))
+        if mq is None:
+            return False
+        state = int(state)
+        self.stats["assessments"] = self.stats.get("assessments", 0) + 1
+        contact = self.contacts.get(int(mannequin_id))
+        if state == SWARM_ASSESS_STATE_ARMED:
+            was_surrendered = bool(
+                getattr(mq, "surrendered", False) or
+                getattr(mq, "recognized", False))
+            if hasattr(mq, "surrendered"):
+                mq.surrendered = False
+            if hasattr(mq, "recognized"):
+                mq.recognized = False
+            if contact is None:
+                contact = {"x": float(mq.x), "y": float(mq.y), "ts": now,
+                           "state": "armed", "witnesses": {}}
+                self.contacts[int(mannequin_id)] = contact
+            contact.update(x=float(mq.x), y=float(mq.y), ts=now, state="armed")
+            if drone_id is not None:
+                contact.setdefault("witnesses", {})[int(drone_id)] = now
+            if was_surrendered:
+                self.stats["rearms"] = self.stats.get("rearms", 0) + 1
+            if drone_id is not None and self.mode.get(int(drone_id)) == "ASSESS":
+                self.mode[int(drone_id)] = "SEARCH"
+            self._next_assign = -1e9
+            return True
+        if assess_is_non_threat(state):
+            if hasattr(mq, "surrendered"):
+                mq.surrendered = True
+            if hasattr(mq, "recognized"):
+                mq.recognized = True
+            released = False
+            for did in self.drone_ids:
+                if self.claims.get(did) == int(mannequin_id):
+                    self.claims[did] = None
+                    released = True
+                if self._current_assignment.get(did) == int(mannequin_id):
+                    self._current_assignment[did] = None
+            if contact is None:
+                contact = {"x": float(mq.x), "y": float(mq.y), "ts": now,
+                           "state": "surrendered", "witnesses": {}}
+                self.contacts[int(mannequin_id)] = contact
+            else:
+                contact.update(x=float(mq.x), y=float(mq.y), ts=now,
+                               state="surrendered")
+            if released:
+                self.stats["surrenders"] = self.stats.get("surrenders", 0) + 1
+            self._next_assign = -1e9
+            return True
+        # UNKNOWN leaves the existing threat/claim state untouched.
+        return False
 
     def degradation_level(self, drone_id: int) -> DegradationLevel:
         return self.resilience.level(drone_id)

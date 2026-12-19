@@ -98,6 +98,7 @@ bool EdgeCv::begin() {
 
     cnn_.begin();
     weapon_cnn_.begin();
+    charge_cnn_.begin();
     resetWeaponScan();
     setDefaults();
     begun_ = true;
@@ -109,6 +110,7 @@ void EdgeCv::setDefaults() {
 }
 
 void EdgeCv::setParams(const MissionTargetPacket &pkt) {
+    const uint8_t prev_type = params_.target_type;
     params_.target_type = pkt.target_type;
     params_.flags = pkt.flags;
     params_.h_min = pkt.h_min;
@@ -122,6 +124,9 @@ void EdgeCv::setParams(const MissionTargetPacket &pkt) {
     params_.target_width_mm = pkt.target_width_mm;
     params_.target_height_mm = pkt.target_height_mm;
     params_.min_confidence = pkt.min_confidence;
+    if (prev_type != params_.target_type) {
+        resetWeaponScan();
+    }
 }
 
 void EdgeCv::reset() {
@@ -198,7 +203,8 @@ bool EdgeCv::pixelMatches(uint8_t h, uint8_t s, uint8_t v) const {
         /* Brightness/contrast based patterns: only V range is enforced. */
         return true;
     case TARGET_TYPE_WEAPON_SHAPE:
-        /* Colour-invariant weapon silhouettes are classified on the server. */
+    case TARGET_TYPE_DRONE_CHARGE:
+        /* Colour-invariant silhouette CNNs are classified separately. */
         return false;
     }
 }
@@ -211,7 +217,8 @@ EdgeDetection EdgeCv::detectRgb565(const uint8_t *buf, uint16_t width, uint16_t 
     if ((params_.flags & TARGET_CFG_FLAG_ENABLED) == 0) {
         return result;
     }
-    if (params_.target_type == TARGET_TYPE_WEAPON_SHAPE) {
+    if (params_.target_type == TARGET_TYPE_WEAPON_SHAPE ||
+        params_.target_type == TARGET_TYPE_DRONE_CHARGE) {
         /* No colour cue: run the colour-invariant silhouette CNN. */
         return detectWeaponRgb565(buf, width, height);
     }
@@ -428,7 +435,8 @@ void EdgeCv::finishWeaponSweep(uint32_t now, uint16_t width,
     EdgeDetection result{};
     /* Same threshold rule as the server: the model's own threshold raised by
      * the mission's minimum confidence. */
-    float thr = WEAPON_CNN_THRESHOLD;
+    const bool charge = params_.target_type == TARGET_TYPE_DRONE_CHARGE;
+    float thr = charge ? CHARGE_CNN_THRESHOLD : WEAPON_CNN_THRESHOLD;
     const float want = clampf((float)params_.min_confidence / 100.0f, 0.0f, 0.95f);
     if (want > thr) {
         thr = want;
@@ -477,7 +485,9 @@ void EdgeCv::finishWeaponSweep(uint32_t now, uint16_t width,
 EdgeDetection EdgeCv::detectWeaponRgb565(const uint8_t *buf, uint16_t width,
                                         uint16_t height) {
     EdgeDetection empty{};
-    if (weapon_gray_ == nullptr || !weapon_cnn_.available() ||
+    const bool charge = params_.target_type == TARGET_TYPE_DRONE_CHARGE;
+    if (weapon_gray_ == nullptr ||
+        !(charge ? charge_cnn_.available() : weapon_cnn_.available()) ||
         width < 8 || height < 8) {
         return empty;
     }
@@ -519,7 +529,8 @@ EdgeDetection EdgeCv::detectWeaponRgb565(const uint8_t *buf, uint16_t width,
         const float wvar = (float)wsq / 256.0f - wmean * wmean;
         float prob = 0.0f;
         if (wvar >= 1.0f) {
-            prob = weapon_cnn_.scoreGray(win);
+            prob = charge ? charge_cnn_.scoreGray(win)
+                          : weapon_cnn_.scoreGray(win);
             ++weapon_windows_;
             ++last_call_windows_;
         }

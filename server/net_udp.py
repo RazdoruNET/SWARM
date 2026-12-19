@@ -14,7 +14,9 @@ except ImportError:
     import config as _config_module
 
 from protocol import (
+    AssessmentPacket,
     CamStatusPacket,
+    SWARM_MAGIC_ASSESS,
     SWARM_MAGIC_BEACON,
     SWARM_MAGIC_CAM_STATUS,
     SWARM_MAGIC_CSI,
@@ -38,6 +40,7 @@ log = logging.getLogger("net_udp")
 VideoCallback = Callable[[bytes, Tuple[str, int]], None]
 TelemetryCallback = Callable[[TelemetryPacket, Tuple[str, int], bool], None]
 CamStatusCallback = Callable[[CamStatusPacket, Tuple[str, int], bool], None]
+AssessCallback = Callable[[AssessmentPacket, Tuple[str, int]], None]
 CsiCallback = Callable[[WifiCsiPacket, Tuple[str, int]], None]
 RadarCallback = Callable[[object, Tuple[str, int]], None]
 RelayCallback = Callable[[dict, Tuple[str, int]], None]
@@ -75,6 +78,7 @@ class NetworkEngine:
         on_swarm_packet: Optional[SwarmPacketCallback] = None,
         on_csi: Optional[CsiCallback] = None,
         on_radar: Optional[RadarCallback] = None,
+        on_assess: Optional[AssessCallback] = None,
     ) -> None:
         self.cfg = cfg
         self.on_video = on_video
@@ -84,6 +88,7 @@ class NetworkEngine:
         self.on_swarm_packet = on_swarm_packet
         self.on_csi = on_csi
         self.on_radar = on_radar
+        self.on_assess = on_assess
         self._allowed_ips = set(cfg.allowed_drone_ips)
         self._radar_ips = set(getattr(cfg, "radar_allowed_ips", ()))
 
@@ -100,6 +105,7 @@ class NetworkEngine:
         self.packets_received_telemetry = 0
         self.packets_received_csi = 0
         self.packets_received_radar = 0
+        self.packets_received_assess = 0
 
     @staticmethod
     def _make_socket(host: str, port: int, rcvbuf: int) -> socket.socket:
@@ -221,6 +227,16 @@ class NetworkEngine:
         elif magic == SWARM_MAGIC_SIM_OPPONENTS:
             if self.on_swarm_packet is not None:
                 self.on_swarm_packet("opponents", data, addr)
+        elif magic == SWARM_MAGIC_ASSESS and len(data) == 34:
+            if self.on_assess is None:
+                return
+            try:
+                pkt = AssessmentPacket.unpack(data)
+            except ValueError:
+                return
+            if pkt.valid():
+                self.packets_received_assess += 1
+                self.on_assess(pkt, addr)
 
     def _handle_csi(self, data: bytes, addr: Tuple[str, int]) -> None:
         if not self._source_allowed(addr):

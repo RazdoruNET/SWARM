@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import sys
 import unittest
 from pathlib import Path
@@ -18,6 +19,10 @@ from train_cnn_vision import (  # noqa: E402
     CNN_INPUT,
     TinyCnn,
     gray_flag_crop_features,
+)
+from train_charge_cnn import (  # noqa: E402
+    charge_window_features,
+    make_sample,
 )
 
 
@@ -40,6 +45,18 @@ class CnnVisionTests(unittest.TestCase):
         clone.load_state_dict(model.state_dict())
         prob2, _ = clone.forward(x)
         np.testing.assert_allclose(prob, prob2, atol=1e-12)
+
+    def test_charge_window_features_match_firmware_normalization(self):
+        rng = np.random.RandomState(5)
+        window = rng.randint(0, 256, (CNN_INPUT, CNN_INPUT, 3),
+                             dtype=np.uint8)
+        feats = charge_window_features(window)
+        self.assertEqual(feats.shape, (CNN_INPUT * CNN_INPUT,))
+        # Per-window zero-mean / unit-variance, matching ChargeCnn::scoreGray.
+        self.assertAlmostEqual(float(feats.mean()), 0.0, places=4)
+        self.assertAlmostEqual(float(feats.std()), 1.0, places=3)
+        self.assertEqual(make_sample(random.Random(1), True).shape,
+                         (CNN_INPUT * CNN_INPUT,))
 
 
 if __name__ == "__main__":

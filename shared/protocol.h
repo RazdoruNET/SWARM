@@ -36,12 +36,15 @@ extern "C" {
 #define SWARM_MAGIC_RADAR_STATUS      0x53575253UL  /* "SWRS" radar node status / vitals */
 #define SWARM_MAGIC_RADAR_INTERCEPT   0x53575249UL  /* "SWRI" server -> interceptor radar target */
 #define SWARM_MAGIC_MISSION_LEASE     0x53574D4CUL  /* "SWML" server -> drone mission lease */
+#define SWARM_MAGIC_ASSESS            0x53574153UL  /* "SWAS" CAM -> server target assessment */
 
 #define SWARM_UDP_PORT_VIDEO          5600u
 #define SWARM_UDP_PORT_TELEM          5601u
 #define SWARM_UDP_PORT_CTRL           5602u
 #define SWARM_UDP_PORT_CSI            5603u
 #define SWARM_UDP_PORT_RADAR          5604u  /* radar gateway: RadarTrack/Status */
+/* CAM target assessment rides the telemetry uplink (magic-dispatched). */
+#define SWARM_UDP_PORT_ASSESS         SWARM_UDP_PORT_TELEM
 
 /* Wi-Fi CSI sensing (2.4 GHz, HT20). Each subcarrier is an (imag, real)
  * int8 pair as reported by esp_wifi CSI; 64 subcarriers = 128 bytes max. */
@@ -178,6 +181,7 @@ extern "C" {
 #define TARGET_TYPE_THERMAL_LIGHT     3u
 #define TARGET_TYPE_CNN_FLAG          4u  /* achromatic blob + on-board CNN verify */
 #define TARGET_TYPE_WEAPON_SHAPE      5u  /* colour-invariant grayscale silhouette CNN */
+#define TARGET_TYPE_DRONE_CHARGE      6u  /* colour-invariant drone + payload/charge CNN */
 
 #define TARGET_CFG_FLAG_ENABLED       0x01u
 #define TARGET_CFG_FLAG_GRID_SEARCH   0x02u
@@ -606,6 +610,43 @@ typedef struct SWARM_PACKED {                    /* 32 bytes */
     uint16_t crc16;            /* over bytes [0..29] */
 } MissionLeasePacket;
 
+/* CAM -> server: target selectivity / ASSESS observation.  Sits on the
+ * telemetry uplink with CRC16 and monotonic seq (replay/dup protection).
+ * Non-threat states (white flag / dropped weapon / civilian) release shared
+ * claims and stop attack/local-guide targeting; ARMED keeps/restores threat. */
+#define SWARM_ASSESS_STATE_UNKNOWN        0u
+#define SWARM_ASSESS_STATE_ARMED          1u  /* weapon / hostile silhouette */
+#define SWARM_ASSESS_STATE_WHITE_FLAG     2u  /* surrender flag recognised */
+#define SWARM_ASSESS_STATE_DROPPED_WEAPON 3u  /* weapon dropped, no flag */
+#define SWARM_ASSESS_STATE_CIVILIAN       4u  /* unarmed non-combatant */
+
+#define SWARM_ASSESS_FLAG_VALID           0x01u
+#define SWARM_ASSESS_FLAG_TARGET_FOUND    0x02u
+#define SWARM_ASSESS_FLAG_SURRENDER       0x04u  /* non-threat: release claims */
+#define SWARM_ASSESS_FLAG_RE_ARM          0x08u  /* threat after surrender */
+
+typedef struct SWARM_PACKED {                    /* 34 bytes */
+    uint32_t magic;            /* SWARM_MAGIC_ASSESS */
+    uint8_t  version;
+    uint8_t  drone_id;
+    uint8_t  state;            /* SWARM_ASSESS_STATE_* */
+    uint8_t  target_type;      /* TARGET_TYPE_* used by CAM */
+    uint8_t  flags;            /* SWARM_ASSESS_FLAG_* */
+    uint8_t  confidence;       /* 0..100 % */
+    uint16_t seq;              /* replay / duplicate protection */
+    uint32_t timestamp_ms;     /* CAM uptime */
+    int16_t  err_x_milli;      /* normalized -1000..+1000, + = right */
+    int16_t  err_y_milli;      /* normalized -1000..+1000, + = down */
+    uint16_t dist_mm;
+    uint16_t bbox_x;
+    uint16_t bbox_y;
+    uint16_t bbox_w;
+    uint16_t bbox_h;
+    uint8_t  reserved0;
+    uint8_t  reserved1;
+    uint16_t crc16;            /* over bytes [0..31] */
+} AssessmentPacket;
+
 /* Server -> interceptor: radar-derived intercept order.  Coordinates are
  * relative to the radar node (x forward, y left, z up); cm resolution keeps
  * the packet compact and covers >300 m.  The server sends it to the CAM on
@@ -690,6 +731,8 @@ SWARM_STATIC_ASSERT(sizeof(RadarInterceptPacket) == 32, "RadarInterceptPacket mu
 SWARM_STATIC_ASSERT(offsetof(RadarInterceptPacket, crc16) == 30, "RadarInterceptPacket CRC offset");
 SWARM_STATIC_ASSERT(sizeof(MissionLeasePacket) == 32, "MissionLeasePacket must be 32 bytes");
 SWARM_STATIC_ASSERT(offsetof(MissionLeasePacket, crc16) == 30, "MissionLeasePacket CRC offset");
+SWARM_STATIC_ASSERT(sizeof(AssessmentPacket) == 34, "AssessmentPacket must be 34 bytes");
+SWARM_STATIC_ASSERT(offsetof(AssessmentPacket, crc16) == 32, "AssessmentPacket CRC offset");
 
 /* -------------------------------------------------------------------------- */
 /*  CRC16-CCITT (poly 0x1021, init 0xFFFF, no final xor)                      */
@@ -888,6 +931,17 @@ static inline int swarm_validate_radar_intercept(const RadarInterceptPacket *p) 
 static inline int swarm_validate_mission_lease(const MissionLeasePacket *p) {
     return p->magic == SWARM_MAGIC_MISSION_LEASE && p->version == SWARM_VERSION &&
            p->crc16 == swarm_crc16_prefix(p, offsetof(MissionLeasePacket, crc16));
+}
+
+static inline int swarm_validate_assess(const AssessmentPacket *p) {
+    return p->magic == SWARM_MAGIC_ASSESS && p->version == SWARM_VERSION &&
+           p->crc16 == swarm_crc16_prefix(p, offsetof(AssessmentPacket, crc16));
+}
+
+static inline int swarm_assess_is_non_threat(uint8_t state) {
+    return state == SWARM_ASSESS_STATE_WHITE_FLAG ||
+           state == SWARM_ASSESS_STATE_DROPPED_WEAPON ||
+           state == SWARM_ASSESS_STATE_CIVILIAN;
 }
 
 #ifdef __cplusplus

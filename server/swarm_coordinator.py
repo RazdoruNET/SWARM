@@ -17,6 +17,7 @@ except ImportError:
     from occupancy_map import OccupancyMap
 
 from protocol import (
+    AssessmentPacket,
     CamConfigPacket,
     CamStatusPacket,
     SWARM_BATTERY_POLICY_LAST_PASS,
@@ -28,6 +29,12 @@ from protocol import (
     RadarInterceptPacket,
     TelemetryPacket,
     compute_auth_tag,
+    SWARM_ASSESS_STATE_ARMED,
+    SWARM_ASSESS_STATE_CIVILIAN,
+    SWARM_ASSESS_STATE_DROPPED_WEAPON,
+    SWARM_ASSESS_STATE_UNKNOWN,
+    SWARM_ASSESS_STATE_WHITE_FLAG,
+    SWARM_ASSESS_FLAG_RE_ARM,
     SWARM_TOF_NONE,
     SWARM_TOF_DOWN,
     SWARM_TOF_FRONT,
@@ -47,6 +54,8 @@ from protocol import (
     CTRL_FLAG_RADAR_INTERCEPT,
     CTRL_FLAG_TARGET_FOUND,
     TARGET_CFG_FLAG_TARGET_ALERT,
+    TARGET_TYPE_WEAPON_SHAPE,
+    TARGET_TYPE_DRONE_CHARGE,
     SWARM_RADAR_INTERCEPT_FLAG_ENGAGE,
     SWARM_RADAR_INTERCEPT_FLAG_HUMAN,
     SWARM_RADAR_INTERCEPT_FLAG_UAV,
@@ -54,6 +63,8 @@ from protocol import (
     SWARM_LEASE_FLAG_ACTIVE,
     SWARM_LEASE_FLAG_ATTACK_ONLY,
     SWARM_LEASE_TASK_ATTACK,
+    assess_is_non_threat,
+    assess_state_name,
 )
 
 try:
@@ -174,6 +185,13 @@ class DroneState:
     last_lease_time: float = 0.0
     last_lease_policy: int = -1
     lease_altitude_mm: int = 0
+    assessment_state: int = SWARM_ASSESS_STATE_UNKNOWN
+    assessment_time: float = 0.0
+    assessment_confidence: int = 0
+    assessment_target_type: int = 0
+    assessment_flags: int = 0
+    assessment_seq: int = 0
+    assessment_have_seq: bool = False
 
     pids: Dict[str, Pid] = field(default_factory=dict)
 
@@ -216,6 +234,12 @@ class SwarmCoordinator:
         self.shared_contact_time = 0.0
         self.shared_contact_source: Optional[int] = None
         self.shared_contact_ttl_s = 0.75
+        # CAM target selectivity / ASSESS state (armed vs white flag/civilian).
+        self.assessment_ttl_s = float(getattr(cfg, "assessment_ttl_s", 3.0))
+        self.assessment_seq_timeout_s = 2.0
+        self.contact_assessment_state = SWARM_ASSESS_STATE_UNKNOWN
+        self.contact_assessment_time = 0.0
+        self.contact_assessment_source: Optional[int] = None
         # Global map fused from telemetry ToF rays + dead reckoning.
         self.map: Optional[OccupancyMap] = None
         self.map_file: str = getattr(cfg, "map_file", "")
@@ -314,9 +338,143 @@ class SwarmCoordinator:
                 d.video_fps = min(30.0, (len(d._frame_times) - 1) / span)
         return d
 
+    def _assessment_active(self, d: DroneState, now: float) -> bool:
+        return (d.assessment_time > 0.0 and
+                (now - d.assessment_time) <= self.assessment_ttl_s)
+
+    def _assessment_non_threat(self, d: DroneState, now: float) -> bool:
+        return (self._assessment_active(d, now) and
+                assess_is_non_threat(d.assessment_state))
+
+    def _contact_assessment_suppressed(self, now: float) -> bool:
+        return (self.contact_assessment_source is not None and
+                assess_is_non_threat(self.contact_assessment_state) and
+                (now - self.contact_assessment_time) <= self.assessment_ttl_s)
+
+    def contact_assessment_label(self, now: Optional[float] = None) -> str:
+        if now is None:
+            now = time.monotonic()
+        if (self.contact_assessment_source is not None and
+                (now - self.contact_assessment_time) <= self.assessment_ttl_s):
+            return assess_state_name(self.contact_assessment_state)
+        return assess_state_name(SWARM_ASSESS_STATE_UNKNOWN)
+
+    def _accept_assessment_seq(self, d: DroneState, pkt: AssessmentPacket,
+                               now: float) -> bool:
+        seq = int(pkt.seq) & 0xFFFF
+        if (not d.assessment_have_seq or
+                (now - d.assessment_time) > self.assessment_seq_timeout_s):
+            d.assessment_have_seq = True
+            d.assessment_seq = seq
+            return True
+        delta = (seq - int(d.assessment_seq)) & 0xFFFF
+        if delta == 0 or delta >= 0x8000:
+            return False
+        d.assessment_seq = seq
+        return True
+
+    def ingest_assessment(self, pkt: AssessmentPacket, ip: str,
+                          now: float) -> Optional[dict]:
+        """Ingest a CAM selectivity/ASSESS observation for a drone contact."""
+        if not pkt.valid():
+            return None
+        d = self._resolve_drone(pkt.drone_id, ip, now)
+        if d is None:
+            return None
+        if not self._accept_assessment_seq(d, pkt, now):
+            return None
+        d.last_packet_time = now
+        prev_state = d.assessment_state
+        state = int(pkt.state) & 0xFF
+        if state not in (SWARM_ASSESS_STATE_UNKNOWN, SWARM_ASSESS_STATE_ARMED,
+                         SWARM_ASSESS_STATE_WHITE_FLAG,
+                         SWARM_ASSESS_STATE_DROPPED_WEAPON,
+                         SWARM_ASSESS_STATE_CIVILIAN):
+            state = SWARM_ASSESS_STATE_UNKNOWN
+        d.assessment_state = state
+        d.assessment_time = now
+        d.assessment_confidence = int(pkt.confidence)
+        d.assessment_target_type = int(pkt.target_type)
+        d.assessment_flags = int(pkt.flags)
+
+        label = assess_state_name(state)
+        non_threat = assess_is_non_threat(state)
+        released = False
+        rearmed = False
+        contact_was_active = self.shared_contact_active(now)
+
+        if state == SWARM_ASSESS_STATE_ARMED:
+            rearmed = bool(
+                assess_is_non_threat(prev_state) or
+                (int(pkt.flags) & SWARM_ASSESS_FLAG_RE_ARM) or
+                (self.contact_assessment_source is not None and
+                 self._contact_assessment_suppressed(now)))
+            self.contact_assessment_state = SWARM_ASSESS_STATE_ARMED
+            self.contact_assessment_time = now
+            self.contact_assessment_source = int(pkt.drone_id)
+            det = TargetDetection(
+                found=True,
+                err_x=max(-1.5, min(1.5, float(pkt.err_x_milli) / 1000.0)),
+                err_y=max(-1.5, min(1.5, float(pkt.err_y_milli) / 1000.0)),
+                bbox=(int(pkt.bbox_x), int(pkt.bbox_y),
+                      int(pkt.bbox_w), int(pkt.bbox_h)),
+                area_px=int(pkt.bbox_w) * int(pkt.bbox_h),
+                confidence=max(0.0, min(1.0, float(pkt.confidence) / 100.0)),
+                label=("drone_charge"
+                       if int(pkt.target_type) == TARGET_TYPE_DRONE_CHARGE else
+                       ("weapon" if int(pkt.target_type) == TARGET_TYPE_WEAPON_SHAPE
+                        else "armed")),
+                distance_mm=int(pkt.dist_mm),
+            )
+            self.update_detection(pkt.drone_id, det, now)
+        elif non_threat:
+            self.contact_assessment_state = state
+            self.contact_assessment_time = now
+            self.contact_assessment_source = int(pkt.drone_id)
+            # Surrender/civilian: release shared contact and all attack claims.
+            released = bool(contact_was_active or
+                            self.active_tracker_id is not None or
+                            any(drone.target_found
+                                for drone in self.drones.values()))
+            for drone in self.drones.values():
+                if drone.target_found or drone.detection.found:
+                    drone.target_found = False
+                    drone.detection = TargetDetection()
+                    drone.role = "SEARCHING"
+            self.active_tracker_id = None
+            self.shared_contact = None
+            self.shared_contact_source = None
+        else:
+            # UNKNOWN preserves the legacy colour-target flow (armed vision).
+            pass
+
+        changed = bool(state != prev_state or released or rearmed)
+        return {
+            "drone_id": int(pkt.drone_id),
+            "state": state,
+            "label": label,
+            "previous_state": prev_state,
+            "changed": changed,
+            "non_threat": non_threat,
+            "released": released,
+            "rearmed": rearmed,
+            "contact_active": self.shared_contact_active(now),
+            "confidence": int(pkt.confidence),
+            "target_type": int(pkt.target_type),
+        }
+
     def update_detection(self, drone_id: int, det: TargetDetection, now: float) -> None:
         d = self._ensure_drone(drone_id)
-        if det.found:
+        suppressed = (self._contact_assessment_suppressed(now) or
+                      self._assessment_non_threat(d, now))
+        if det.found and suppressed:
+            # Do not let a white-mask/legacy detection re-arm a surrendered
+            # contact; an explicit ARMED assessment is required.
+            if d.target_found:
+                d.detection = TargetDetection()
+                d.target_found = False
+                d.role = "SEARCHING"
+        elif det.found:
             d.detection = det
             d.detection_time = now
             d.target_found = True
@@ -343,6 +501,10 @@ class SwarmCoordinator:
 
     def _refresh_shared_contact(self, now: float) -> None:
         """Fuse detections of all drones into one shared contact."""
+        if self._contact_assessment_suppressed(now):
+            self.shared_contact = None
+            self.shared_contact_source = None
+            return
         best_id = None
         best_score = -1.0
         best_det: Optional[TargetDetection] = None
@@ -372,8 +534,14 @@ class SwarmCoordinator:
 
     def expire_detections(self, now: float) -> None:
         changed = False
+        suppressed = self._contact_assessment_suppressed(now)
         for d in self.drones.values():
-            if d.target_found and (now - d.detection_time) > 0.75:
+            if d.target_found and (suppressed or self._assessment_non_threat(d, now)):
+                d.target_found = False
+                d.role = "SEARCHING"
+                d.detection = TargetDetection()
+                changed = True
+            elif d.target_found and (now - d.detection_time) > 0.75:
                 d.target_found = False
                 d.role = "SEARCHING"
                 d.detection = TargetDetection()
@@ -1079,6 +1247,15 @@ class SwarmCoordinator:
                 "selected": did == self.selected_drone_id,
                 "tof_mm": tuple(d.dist_mm),
                 "target_found": d.target_found,
+                "assessment_state": assess_state_name(d.assessment_state),
+                "assessment_code": int(d.assessment_state),
+                "assessment_confidence": int(d.assessment_confidence),
+                "assessment_fresh": self._assessment_active(d, now),
+                "assessment_non_threat": self._assessment_non_threat(d, now),
+                "assessment_age_ms": (
+                    int(max(0.0, now - d.assessment_time) * 1000.0)
+                    if d.assessment_time else None),
+                "contact_assessment": self.contact_assessment_label(now),
                 "shared_contact_source": (
                     self.shared_contact_active(now) and
                     self.shared_contact_source == did),

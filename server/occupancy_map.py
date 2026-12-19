@@ -123,6 +123,61 @@ class OccupancyMap:
                 [{"x": c[0] * self.cell_m, "y": c[1] * self.cell_m,
                   "kind": "wall"} for c in sorted(self.wall_cells)])
 
+    # -------------------------------------------------- CSI presence overlay
+    def csi_overlay(self, localization: Optional[dict] = None) -> dict:
+        """Coarse CSI presence overlay without inventing target coordinates.
+
+        Zones come from Wi-Fi CSI links; when the receiver drone has a mapped
+        pose the anchor is that receiver's pose (not the person's position),
+        so the UI can highlight the affected coverage zone while staying
+        explicitly non-metric.
+        """
+        loc = localization if isinstance(localization, dict) else {}
+        active = list(loc.get("active_zones", []) or [])
+        human = list(loc.get("human_zones", []) or [])
+        interference = list(loc.get("interference_zones", []) or [])
+        anchors: List[dict] = []
+        for entry in loc.get("zones", []) or []:
+            if not isinstance(entry, dict):
+                continue
+            cls = str(entry.get("classification", "none"))
+            if not entry.get("motion") and cls not in ("human", "interference"):
+                continue
+            try:
+                rx_id = int(entry.get("rx_id"))
+            except (TypeError, ValueError):
+                rx_id = None
+            item = {
+                "zone": str(entry.get("zone", "")),
+                "rx_id": rx_id,
+                "path": entry.get("path", "direct"),
+                "classification": cls,
+                "confidence": round(float(entry.get("confidence", 0.0)), 3),
+                "score": round(float(entry.get("score", 0.0)), 4),
+                "peak_hz": round(float(entry.get("peak_hz", 0.0)), 2),
+            }
+            pose = self._pose.get(rx_id) if rx_id is not None else None
+            if pose is not None:
+                item["anchor"] = {
+                    "x": round(float(pose[0]), 3),
+                    "y": round(float(pose[1]), 3),
+                    "source": "receiver_pose",
+                }
+            anchors.append(item)
+        return {
+            "metric": False,
+            "coordinates": "receiver_pose_anchor_only",
+            "active": bool(active),
+            "active_zones": active,
+            "human_zones": human,
+            "interference_zones": interference,
+            "hypothesis": loc.get("hypothesis", "none"),
+            "confidence": round(float(loc.get("confidence", 0.0)), 3),
+            "anchors": anchors,
+            "note": ("CSI presence anchored at receiver drones; "
+                     "does not claim person coordinates"),
+        }
+
     # -------------------------------------------------------- persistence
     def to_dict(self) -> dict:
         return {

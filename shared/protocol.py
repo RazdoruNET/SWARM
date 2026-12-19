@@ -38,12 +38,15 @@ SWARM_MAGIC_RADAR_TRACK = 0x53575244
 SWARM_MAGIC_RADAR_STATUS = 0x53575253
 SWARM_MAGIC_RADAR_INTERCEPT = 0x53575249
 SWARM_MAGIC_MISSION_LEASE = 0x53574D4C
+SWARM_MAGIC_ASSESS = 0x53574153
 
 SWARM_UDP_PORT_VIDEO = 5600
 SWARM_UDP_PORT_TELEM = 5601
 SWARM_UDP_PORT_CTRL = 5602
 SWARM_UDP_PORT_CSI = 5603
 SWARM_UDP_PORT_RADAR = 5604
+# CAM target assessment rides the telemetry uplink (magic-dispatched).
+SWARM_UDP_PORT_ASSESS = SWARM_UDP_PORT_TELEM
 
 SWARM_CSI_MAX_SUBCARRIERS = 64
 SWARM_CSI_MAX_BYTES = SWARM_CSI_MAX_SUBCARRIERS * 2
@@ -165,11 +168,44 @@ TARGET_TYPE_ARUCO = 2
 TARGET_TYPE_THERMAL_LIGHT = 3
 TARGET_TYPE_CNN_FLAG = 4  # achromatic blob + on-board CNN verify
 TARGET_TYPE_WEAPON_SHAPE = 5  # colour-invariant grayscale silhouette CNN
+TARGET_TYPE_DRONE_CHARGE = 6  # colour-invariant drone + payload/charge CNN
 TARGET_CFG_FLAG_ENABLED = 0x01
 TARGET_CFG_FLAG_GRID_SEARCH = 0x02
 TARGET_CFG_FLAG_MAPPING = 0x04
 TARGET_CFG_FLAG_RECON = 0x08
 TARGET_CFG_FLAG_TARGET_ALERT = 0x10  # server sees a target -> CAM LED alarm
+
+# CAM -> server target selectivity / ASSESS states and flags.
+SWARM_ASSESS_STATE_UNKNOWN = 0
+SWARM_ASSESS_STATE_ARMED = 1
+SWARM_ASSESS_STATE_WHITE_FLAG = 2
+SWARM_ASSESS_STATE_DROPPED_WEAPON = 3
+SWARM_ASSESS_STATE_CIVILIAN = 4
+
+SWARM_ASSESS_FLAG_VALID = 0x01
+SWARM_ASSESS_FLAG_TARGET_FOUND = 0x02
+SWARM_ASSESS_FLAG_SURRENDER = 0x04
+SWARM_ASSESS_FLAG_RE_ARM = 0x08
+
+_ASSESS_STATE_NAMES = {
+    SWARM_ASSESS_STATE_UNKNOWN: "unknown",
+    SWARM_ASSESS_STATE_ARMED: "armed",
+    SWARM_ASSESS_STATE_WHITE_FLAG: "white_flag",
+    SWARM_ASSESS_STATE_DROPPED_WEAPON: "dropped_weapon",
+    SWARM_ASSESS_STATE_CIVILIAN: "civilian",
+}
+
+
+def assess_state_name(state: int) -> str:
+    return _ASSESS_STATE_NAMES.get(int(state), "unknown")
+
+
+def assess_is_non_threat(state: int) -> bool:
+    return int(state) in (
+        SWARM_ASSESS_STATE_WHITE_FLAG,
+        SWARM_ASSESS_STATE_DROPPED_WEAPON,
+        SWARM_ASSESS_STATE_CIVILIAN,
+    )
 
 SWARM_UART_SYNC0 = 0xAA
 SWARM_UART_SYNC1 = 0x55
@@ -214,6 +250,7 @@ RADAR_TRACK_STRUCT = struct.Struct("<I8BHIIiiihhiiHH")
 RADAR_STATUS_STRUCT = struct.Struct("<I8BHIiiHHBBhhIH")
 RADAR_INTERCEPT_STRUCT = struct.Struct("<I6BHIhhhhhHBBH")
 MISSION_LEASE_STRUCT = struct.Struct("<I6B5HIIBBH")
+ASSESS_STRUCT = struct.Struct("<IBBBBBBHIhhH4HBBH")
 
 assert CONTROL_STRUCT.size == 24
 assert TELEMETRY_STRUCT.size == 86
@@ -234,6 +271,7 @@ assert RADAR_TRACK_STRUCT.size == 50
 assert RADAR_STATUS_STRUCT.size == 42
 assert RADAR_INTERCEPT_STRUCT.size == 32
 assert MISSION_LEASE_STRUCT.size == 32
+assert ASSESS_STRUCT.size == 34
 
 
 def _make_crc_table() -> List[int]:
@@ -1265,6 +1303,65 @@ class MissionLeasePacket:
     @property
     def attack_only(self) -> bool:
         return bool(self.flags & SWARM_LEASE_FLAG_ATTACK_ONLY)
+
+
+# ---------------------------------------------------------------------------
+# AssessmentPacket (34 bytes, CAM -> server target selectivity / ASSESS)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class AssessmentPacket:
+    magic: int = SWARM_MAGIC_ASSESS
+    version: int = SWARM_VERSION
+    drone_id: int = 0
+    state: int = SWARM_ASSESS_STATE_UNKNOWN
+    target_type: int = TARGET_TYPE_HSV_COLOR
+    flags: int = SWARM_ASSESS_FLAG_VALID
+    confidence: int = 0
+    seq: int = 0
+    timestamp_ms: int = 0
+    err_x_milli: int = 0
+    err_y_milli: int = 0
+    dist_mm: int = 0
+    bbox_x: int = 0
+    bbox_y: int = 0
+    bbox_w: int = 0
+    bbox_h: int = 0
+    reserved0: int = 0
+    reserved1: int = 0
+    crc16: int = 0
+
+    def _values(self) -> tuple:
+        return (
+            self.magic, self.version, self.drone_id, self.state,
+            self.target_type, self.flags, self.confidence, self.seq,
+            self.timestamp_ms, self.err_x_milli, self.err_y_milli,
+            self.dist_mm, self.bbox_x, self.bbox_y, self.bbox_w, self.bbox_h,
+            self.reserved0, self.reserved1, self.crc16,
+        )
+
+    def pack(self) -> bytes:
+        body = ASSESS_STRUCT.pack(*self._values())
+        crc = crc16_ccitt(body[:-2])
+        return body[:-2] + struct.pack("<H", crc)
+
+    @classmethod
+    def unpack(cls, data: bytes) -> "AssessmentPacket":
+        if len(data) != ASSESS_STRUCT.size:
+            raise ValueError("AssessmentPacket size != 34")
+        return cls(*ASSESS_STRUCT.unpack(data))
+
+    def valid(self) -> bool:
+        body = ASSESS_STRUCT.pack(*self._values())
+        return (
+            self.magic == SWARM_MAGIC_ASSESS
+            and self.version == SWARM_VERSION
+            and self.crc16 == crc16_ccitt(body[:-2])
+        )
+
+    @property
+    def non_threat(self) -> bool:
+        return assess_is_non_threat(self.state)
 
 
 # ---------------------------------------------------------------------------

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import logging
 import math
+from pathlib import Path
 from typing import Optional, Tuple
 
 try:
@@ -15,6 +16,7 @@ except ImportError:
 from protocol import (
     TARGET_TYPE_ARUCO,
     TARGET_TYPE_CNN_FLAG,
+    TARGET_TYPE_DRONE_CHARGE,
     TARGET_TYPE_HSV_COLOR,
     TARGET_TYPE_WEAPON_SHAPE,
 )
@@ -60,6 +62,8 @@ class VisionEngine:
         self._yolo_names = {}
         self._weapon_model = None
         self._weapon_input = 16
+        self._charge_model = None
+        self._charge_input = 16
         if self.mode == "yolo":
             self._init_yolo()
         if self.mode not in ("yolo", "classic"):
@@ -67,6 +71,8 @@ class VisionEngine:
             self.mode = "classic"
         if getattr(cfg, "target_type", None) == TARGET_TYPE_WEAPON_SHAPE:
             self._init_weapon_model()
+        if getattr(cfg, "target_type", None) == TARGET_TYPE_DRONE_CHARGE:
+            self._init_charge_model()
 
     def _init_yolo(self) -> None:
         try:
@@ -93,8 +99,7 @@ class VisionEngine:
                         self.cfg.yolo_model, exc)
             self.mode = "classic"
 
-    def _init_weapon_model(self) -> None:
-        path = getattr(self.cfg, "weapon_model_path", "")
+    def _load_window_cnn(self, path: str, kind: str):
         try:
             data = np.load(path)
             model = {
@@ -109,14 +114,25 @@ class VisionEngine:
                         if "crop" in data else 16,
             }
             if model["crop"] != 16:
-                raise ValueError(f"unsupported weapon CNN crop {model['crop']}")
-            self._weapon_model = model
-            log.info("Weapon silhouette CNN %s loaded (threshold=%.2f)",
-                     path, model["threshold"])
+                raise ValueError(f"unsupported {kind} CNN crop {model['crop']}")
+            log.info("%s CNN %s loaded (threshold=%.2f)",
+                     kind, path, model["threshold"])
+            return model
         except Exception as exc:
-            log.warning("Cannot load weapon CNN %s (%s); weapon detector disabled",
-                        path, exc)
-            self._weapon_model = None
+            log.warning("Cannot load %s CNN %s (%s); detector disabled",
+                        kind, path, exc)
+            return None
+
+    def _init_weapon_model(self) -> None:
+        path = getattr(self.cfg, "weapon_model_path", "")
+        self._weapon_model = self._load_window_cnn(path, "Weapon silhouette")
+
+    def _init_charge_model(self) -> None:
+        path = getattr(self.cfg, "charge_model_path", "")
+        if not path:
+            path = str(Path(__file__).resolve().parents[1] / "sim" / "models"
+                       / "charge_cnn.npz")
+        self._charge_model = self._load_window_cnn(path, "Drone-charge")
 
     @staticmethod
     def _conv3x3(x, w, b):
@@ -130,24 +146,25 @@ class VisionEngine:
         n, c, h, w = x.shape
         return x.reshape(n, c, h // 2, 2, w // 2, 2).max(axis=(3, 5))
 
-    def _weapon_probabilities(self, windows: "np.ndarray") -> "np.ndarray":
-        m = self._weapon_model
+    def _cnn_probabilities(self, windows: "np.ndarray", m) -> "np.ndarray":
         x = windows.astype(np.float64).reshape(-1, 1, 16, 16)
         h1 = self._pool2x2(self._conv3x3(x, m["w1"], m["b1"]))
         h2 = self._pool2x2(self._conv3x3(h1, m["w2"], m["b2"]))
         logit = h2.reshape(h2.shape[0], -1) @ m["w3"] + m["b3"]
         return 1.0 / (1.0 + np.exp(-np.clip(logit, -30.0, 30.0)))
 
-    def _detect_weapon_shape(self, frame, width: int,
-                             height: int) -> TargetDetection:
-        """Colour-invariant weapon detector.
+    def _weapon_probabilities(self, windows: "np.ndarray") -> "np.ndarray":
+        return self._cnn_probabilities(windows, self._weapon_model)
+
+    def _detect_window_shape(self, frame, width: int, height: int,
+                             m, label: str) -> TargetDetection:
+        """Colour-invariant sliding-window CNN detector.
 
         The frame is reduced to grayscale, resized to two working scales and
         scanned with 16x16 sliding windows.  Each window is zero-mean /
         unit-variance normalized before the tiny CNN, so paint colour and
         lighting brightness do not affect the prediction.
         """
-        m = self._weapon_model
         if m is None or frame is None:
             return TargetDetection(frame_width=width, frame_height=height)
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
@@ -169,14 +186,14 @@ class VisionEngine:
                     std = float(win.std())
                     if std < (1.0 / 255.0):
                         # A flat patch normalizes to all zeros, which the CNN
-                        # scores as a weapon; a blank wall must not fire.
+                        # scores as a target; a blank wall must not fire.
                         continue
                     win = (win - float(win.mean())) / (std + 1e-6)
                     win_list.append(win.reshape(-1))
                     coords.append((wx, wy))
             if not win_list:
                 continue
-            probs = self._weapon_probabilities(np.asarray(win_list))
+            probs = self._cnn_probabilities(np.asarray(win_list), m)
             idx = int(np.argmax(probs))
             prob = float(probs[idx])
             if best is None or prob > best[0]:
@@ -205,11 +222,23 @@ class VisionEngine:
             bbox=(bx, by, bw, bh),
             area_px=int(bw * bh),
             confidence=float(prob),
-            label="weapon",
+            label=label,
             distance_mm=self._estimate_distance(bw, bh),
             frame_width=width,
             frame_height=height,
         )
+
+    def _detect_weapon_shape(self, frame, width: int,
+                             height: int) -> TargetDetection:
+        """Colour-invariant weapon detector."""
+        return self._detect_window_shape(frame, width, height,
+                                         self._weapon_model, "weapon")
+
+    def _detect_charge_shape(self, frame, width: int,
+                             height: int) -> TargetDetection:
+        """Colour-invariant drone-with-payload/charge detector."""
+        return self._detect_window_shape(frame, width, height,
+                                         self._charge_model, "drone_charge")
 
     def detect(self, frame) -> TargetDetection:
         if frame is None or cv2 is None or np is None:
@@ -221,6 +250,9 @@ class VisionEngine:
         if (getattr(self.cfg, "target_type", None) == TARGET_TYPE_WEAPON_SHAPE
                 and self._weapon_model is not None):
             return self._detect_weapon_shape(frame, w, h)
+        if (getattr(self.cfg, "target_type", None) == TARGET_TYPE_DRONE_CHARGE
+                and self._charge_model is not None):
+            return self._detect_charge_shape(frame, w, h)
 
         if self.mode == "yolo" and self._yolo_active:
             try:

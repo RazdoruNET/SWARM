@@ -81,6 +81,23 @@ struct SharedDetection {
 };
 static SharedDetection g_detection;
 
+struct SharedAssessment {
+    bool valid = false;
+    bool found = false;
+    uint8_t state = SWARM_ASSESS_STATE_UNKNOWN;
+    uint8_t target_type = TARGET_TYPE_HSV_COLOR;
+    uint8_t confidence = 0;
+    float cx = 0.0f;
+    float cy = 0.0f;
+    uint16_t dist_mm = 0;
+    uint16_t bbox_x = 0;
+    uint16_t bbox_y = 0;
+    uint16_t bbox_w = 0;
+    uint16_t bbox_h = 0;
+    uint32_t ms = 0;
+};
+static SharedAssessment g_assessment;
+
 struct UartFrameMsg {
     uint8_t type = 0;
     uint16_t len = 0;
@@ -238,6 +255,54 @@ static void publishDetection(const EdgeDetection &det, uint32_t now) {
     taskENTER_CRITICAL(&g_state_mux);
     g_detection = d;
     taskEXIT_CRITICAL(&g_state_mux);
+}
+
+static SharedAssessment getAssessment() {
+    SharedAssessment a;
+    taskENTER_CRITICAL(&g_state_mux);
+    a = g_assessment;
+    taskEXIT_CRITICAL(&g_state_mux);
+    return a;
+}
+
+static void publishAssessment(const SharedAssessment &a) {
+    taskENTER_CRITICAL(&g_state_mux);
+    g_assessment = a;
+    taskEXIT_CRITICAL(&g_state_mux);
+}
+
+static const char *assessStateName(uint8_t state) {
+    switch (state) {
+    case SWARM_ASSESS_STATE_ARMED: return "ARMED";
+    case SWARM_ASSESS_STATE_WHITE_FLAG: return "WHITE_FLAG";
+    case SWARM_ASSESS_STATE_DROPPED_WEAPON: return "DROPPED_WEAPON";
+    case SWARM_ASSESS_STATE_CIVILIAN: return "CIVILIAN";
+    default: return "UNKNOWN";
+    }
+}
+
+static bool assessStateNonThreat(uint8_t state) {
+    return state == SWARM_ASSESS_STATE_WHITE_FLAG ||
+           state == SWARM_ASSESS_STATE_DROPPED_WEAPON ||
+           state == SWARM_ASSESS_STATE_CIVILIAN;
+}
+
+static uint8_t classifyAssessmentState(const EdgeDetection &det,
+                                       uint8_t target_type) {
+    if (!det.found) {
+        return SWARM_ASSESS_STATE_UNKNOWN;
+    }
+    if (target_type == TARGET_TYPE_CNN_FLAG) {
+        /* Achromatic blob verified by the white-flag CNN = surrender. */
+        return SWARM_ASSESS_STATE_WHITE_FLAG;
+    }
+    if (target_type == TARGET_TYPE_WEAPON_SHAPE ||
+        target_type == TARGET_TYPE_DRONE_CHARGE) {
+        /* Colour-invariant silhouette CNN = armed threat. */
+        return SWARM_ASSESS_STATE_ARMED;
+    }
+    /* HSV/contrast/ArUco target: legacy behaviour, selectivity unknown. */
+    return SWARM_ASSESS_STATE_UNKNOWN;
 }
 
 /* A target was sighted by the server, a swarm neighbour or our own EdgeCV:
@@ -487,6 +552,8 @@ static void cameraTaskLoop(void *arg) {
             was_found = false;
             EdgeDetection empty{};
             publishDetection(empty, millis());
+            SharedAssessment empty_assess;
+            publishAssessment(empty_assess);
         }
 
         const uint32_t now = millis();
@@ -553,7 +620,32 @@ static void cameraTaskLoop(void *arg) {
             const uint32_t det_ms = (uint32_t)(millis() - det_start);
             cam.returnFrame(fb);
 
-            publishDetection(det, millis());
+            const uint8_t target_type = edge_cv.params().target_type;
+            const uint8_t assess_state = classifyAssessmentState(det, target_type);
+            const bool non_threat = det.found && assessStateNonThreat(assess_state);
+            {
+                SharedAssessment a;
+                a.valid = true;
+                a.found = det.found;
+                a.state = assess_state;
+                a.target_type = target_type;
+                a.confidence = det.confidence;
+                a.cx = det.cx;
+                a.cy = det.cy;
+                a.dist_mm = det.dist_mm;
+                a.bbox_x = det.bbox_x;
+                a.bbox_y = det.bbox_y;
+                a.bbox_w = det.bbox_w;
+                a.bbox_h = det.bbox_h;
+                a.ms = millis();
+                publishAssessment(a);
+            }
+            /* Surrender/white flag must not keep local-guide attack targeting. */
+            EdgeDetection threat_det = det;
+            if (non_threat) {
+                threat_det = EdgeDetection{};
+            }
+            publishDetection(threat_det, millis());
 
             {
                 static uint32_t last_cv_log_ms = 0;
@@ -590,7 +682,7 @@ static void cameraTaskLoop(void *arg) {
                 }
             }
 
-            if (det.found) {
+            if (det.found && !non_threat) {
                 was_found = true;
                 if ((uint32_t)(millis() - last_guide_ms) >= 50u) {
                     ControlPacket ctrl;
@@ -604,6 +696,10 @@ static void cameraTaskLoop(void *arg) {
                 buildNoTargetLocalGuide(control_seq++, ctrl);
                 uart.sendControl(ctrl);
                 last_guide_ms = millis();
+                if (non_threat) {
+                    Serial.printf("[GUIDE] local targeting cleared (%s)\n",
+                                  assessStateName(assess_state));
+                }
             }
         }
     }
@@ -1087,6 +1183,13 @@ static void netTaskLoop(void *arg) {
     uint32_t last_dead_hand_log_ms = 0;
     bool dead_hand_claim_active = false;
     bool dead_hand_yield = false;
+    uint16_t assess_seq = 0;
+    uint32_t last_assess_tx_ms = 0;
+    uint32_t last_assess_log_ms = 0;
+    uint8_t last_assess_state = SWARM_ASSESS_STATE_UNKNOWN;
+    bool last_assess_found = false;
+    uint8_t last_assess_logged_state = 0xFF;
+    bool surrendered_latched = false;
 
     for (;;) {
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(CAM_NET_TICK_MS));
@@ -1357,32 +1460,49 @@ static void netTaskLoop(void *arg) {
             }
 
             const SharedDetection det = getDetection();
-            const bool det_fresh = det.found &&
+            const SharedAssessment assess = getAssessment();
+            const bool assess_fresh = assess.valid &&
+                (uint32_t)(now - assess.ms) <= 1000u;
+            const bool assess_non_threat = assess_fresh && assess.found &&
+                assessStateNonThreat(assess.state);
+            const bool det_fresh = det.found && !assess_non_threat &&
                 (uint32_t)(now - det.ms) <= 300u;
-            dead_hand_yield = det_fresh &&
-                swarm.freshNeighborTargetLowerId((uint8_t)g_drone_id);
-            if (det_fresh && !dead_hand_yield) {
-                dead_hand_has_target = true;
-                if (!dead_hand_claim_active) {
-                    dead_hand_claim_active = true;
-                    dead_hand_claim_ms = now;
-                    Serial.printf("[DEAD-HAND] claim target by d%u "
-                                  "sector=%u conf=%u%%\n",
+            if (assess_non_threat) {
+                dead_hand_yield = false;
+                dead_hand_has_target = false;
+                if (dead_hand_claim_active) {
+                    dead_hand_claim_active = false;
+                    Serial.printf("[DEAD-HAND] claim released by d%u (%s)\n",
                                   (unsigned)g_drone_id,
-                                  (unsigned)dead_hand_sector,
-                                  (unsigned)det.confidence);
+                                  assessStateName(assess.state));
                 }
-            } else if (dead_hand_claim_active &&
-                       (!det_fresh || dead_hand_yield) &&
-                       (uint32_t)(now - dead_hand_claim_ms) > 700u) {
-                dead_hand_claim_active = false;
-                Serial.printf("[DEAD-HAND] claim released by d%u (%s)\n",
-                              (unsigned)g_drone_id,
-                              dead_hand_yield ? "higher-priority peer"
-                                              : "target lost");
-            } else if (dead_hand_yield && !dead_hand_claim_active) {
-                /* Another interceptor with lower ID already claims a target. */
                 dead_hand_patrol = true;
+            } else {
+                dead_hand_yield = det_fresh &&
+                    swarm.freshNeighborTargetLowerId((uint8_t)g_drone_id);
+                if (det_fresh && !dead_hand_yield) {
+                    dead_hand_has_target = true;
+                    if (!dead_hand_claim_active) {
+                        dead_hand_claim_active = true;
+                        dead_hand_claim_ms = now;
+                        Serial.printf("[DEAD-HAND] claim target by d%u "
+                                      "sector=%u conf=%u%%\n",
+                                      (unsigned)g_drone_id,
+                                      (unsigned)dead_hand_sector,
+                                      (unsigned)det.confidence);
+                    }
+                } else if (dead_hand_claim_active &&
+                           (!det_fresh || dead_hand_yield) &&
+                           (uint32_t)(now - dead_hand_claim_ms) > 700u) {
+                    dead_hand_claim_active = false;
+                    Serial.printf("[DEAD-HAND] claim released by d%u (%s)\n",
+                                  (unsigned)g_drone_id,
+                                  dead_hand_yield ? "higher-priority peer"
+                                                  : "target lost");
+                } else if (dead_hand_yield && !dead_hand_claim_active) {
+                    /* Another interceptor with lower ID already claims a target. */
+                    dead_hand_patrol = true;
+                }
             }
 
             if (autonomous && !dead_hand_has_target) {
@@ -1471,6 +1591,78 @@ static void netTaskLoop(void *arg) {
             st.crc16 = swarm_crc16_prefix(&st, offsetof(CamStatusPacket, crc16));
             udpSendPort(SWARM_UDP_PORT_TELEM, &st, sizeof(st));
             uart.sendCamStatus(st);
+        }
+
+        /* ---- Target selectivity / ASSESS assessment uplink ---- */
+        {
+            const SharedAssessment a = getAssessment();
+            const bool fresh = a.valid &&
+                (uint32_t)(now - a.ms) <= 1000u;
+            const bool found = fresh && a.found;
+            const uint8_t state = found ? a.state : SWARM_ASSESS_STATE_UNKNOWN;
+            const bool state_changed = (state != last_assess_state) ||
+                                       (found != last_assess_found);
+            const bool periodic = found &&
+                state != SWARM_ASSESS_STATE_UNKNOWN &&
+                (uint32_t)(now - last_assess_tx_ms) >= 500u;
+            if (state_changed || periodic) {
+                const bool rearm = found &&
+                    state == SWARM_ASSESS_STATE_ARMED && surrendered_latched;
+                uint8_t flags = SWARM_ASSESS_FLAG_VALID;
+                if (found) flags |= SWARM_ASSESS_FLAG_TARGET_FOUND;
+                if (found && assessStateNonThreat(state)) {
+                    flags |= SWARM_ASSESS_FLAG_SURRENDER;
+                }
+                if (rearm) flags |= SWARM_ASSESS_FLAG_RE_ARM;
+
+                AssessmentPacket pkt;
+                memset(&pkt, 0, sizeof(pkt));
+                pkt.magic = SWARM_MAGIC_ASSESS;
+                pkt.version = SWARM_VERSION;
+                pkt.drone_id = g_drone_id;
+                pkt.state = state;
+                pkt.target_type = fresh ? a.target_type : TARGET_TYPE_HSV_COLOR;
+                pkt.flags = flags;
+                pkt.confidence = found ? a.confidence : 0;
+                pkt.seq = assess_seq++;
+                pkt.timestamp_ms = now;
+                pkt.err_x_milli = (int16_t)clampT(lroundf(a.cx * 1000.0f),
+                                                  -1000L, 1000L);
+                pkt.err_y_milli = (int16_t)clampT(lroundf(a.cy * 1000.0f),
+                                                  -1000L, 1000L);
+                pkt.dist_mm = found ? a.dist_mm : 0;
+                pkt.bbox_x = found ? a.bbox_x : 0;
+                pkt.bbox_y = found ? a.bbox_y : 0;
+                pkt.bbox_w = found ? a.bbox_w : 0;
+                pkt.bbox_h = found ? a.bbox_h : 0;
+                pkt.crc16 = swarm_crc16_prefix(
+                    &pkt, offsetof(AssessmentPacket, crc16));
+                const bool sent = udpSendPort(SWARM_UDP_PORT_ASSESS,
+                                              &pkt, sizeof(pkt));
+                last_assess_tx_ms = now;
+                if (found && assessStateNonThreat(state)) {
+                    surrendered_latched = true;
+                } else if (rearm) {
+                    surrendered_latched = false;
+                }
+                if (sent && (state != last_assess_logged_state ||
+                             (uint32_t)(now - last_assess_log_ms) >= 2000u)) {
+                    last_assess_logged_state = state;
+                    last_assess_log_ms = now;
+                    Serial.printf("[ASSESS] d%u state=%s conf=%u%% type=%u "
+                                  "found=%d non_threat=%d rearm=%d seq=%u\n",
+                                  (unsigned)g_drone_id,
+                                  assessStateName(state),
+                                  (unsigned)pkt.confidence,
+                                  (unsigned)pkt.target_type,
+                                  (int)found,
+                                  (int)assessStateNonThreat(state),
+                                  (int)rearm,
+                                  (unsigned)pkt.seq);
+                }
+            }
+            last_assess_state = state;
+            last_assess_found = found;
         }
 
         /* ---- Nearest neighbor info forwarded to FC over UART ---- */

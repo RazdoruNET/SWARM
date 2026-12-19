@@ -603,9 +603,15 @@ class WebConsole:
     def build_state(self, now: float) -> dict:
         coord = self.coordinator
         frames = self.frames_getter() or {}
+        status_map = {}
+        try:
+            status_map = coord.status_summary(now)[1]
+        except Exception:
+            status_map = {}
         drones = []
         for did in sorted(coord.drones.keys()):
             d = coord.drones[did]
+            st = status_map.get(did, {}) if isinstance(status_map, dict) else {}
             age = None
             if d.last_packet_time:
                 age = max(0.0, now - d.last_packet_time)
@@ -661,6 +667,11 @@ class WebConsole:
                 } if ri_active else None),
                 "lease_epoch": int(getattr(d, "lease_epoch", 0)),
                 "lease_altitude_mm": int(getattr(d, "lease_altitude_mm", 0)),
+                "assessment_state": st.get("assessment_state", "unknown"),
+                "assessment_confidence": int(st.get("assessment_confidence", 0) or 0),
+                "assessment_fresh": bool(st.get("assessment_fresh", False)),
+                "assessment_non_threat": bool(st.get("assessment_non_threat", False)),
+                "contact_assessment": st.get("contact_assessment", "unknown"),
             })
 
         self._update_target_points(coord, now)
@@ -668,10 +679,53 @@ class WebConsole:
                   {"age_s": round(max(0.0, now - point["t"]), 2)}
                   for point in self._target_points.values()]
 
+        sensing = self.sensing
+        csi = {"summary": {}, "links": [], "localization": {},
+               "spectrograms": [], "spectrogram": None}
+        if sensing is not None:
+            summary = sensing.summary(now)
+            links = sensing.links_summary(now)
+            localization = {}
+            loc_fn = getattr(sensing, "localization_summary", None)
+            if callable(loc_fn):
+                try:
+                    localization = loc_fn(now)
+                except Exception:
+                    localization = {}
+            if not localization and isinstance(summary, dict):
+                localization = summary.get("localization") or {}
+            spectrograms = []
+            spec_fn = getattr(sensing, "spectrograms", None)
+            if callable(spec_fn):
+                try:
+                    spectrograms = spec_fn(now)
+                except Exception:
+                    spectrograms = []
+            strongest_spec = None
+            for item in links:
+                if isinstance(item, dict) and item.get("spectrogram"):
+                    strongest_spec = item["spectrogram"]
+                    break
+            csi = {
+                "summary": summary,
+                "links": links,
+                "localization": localization,
+                "spectrograms": spectrograms,
+                "spectrogram": strongest_spec,
+            }
+
         map_data = {"enabled": False, "cell_m": None, "cells": [],
-                    "poses": {}, "summary": {}, "points": points}
+                    "poses": {}, "summary": {}, "points": points,
+                    "csi_overlay": None}
         omap = getattr(coord, "map", None)
         if omap is not None:
+            overlay = None
+            overlay_fn = getattr(omap, "csi_overlay", None)
+            if callable(overlay_fn):
+                try:
+                    overlay = overlay_fn(csi.get("localization") or {})
+                except Exception:
+                    overlay = None
             map_data = {
                 "enabled": True,
                 "cell_m": float(omap.cell_m),
@@ -681,14 +735,7 @@ class WebConsole:
                           for k, v in omap.poses().items()},
                 "summary": omap.summary(),
                 "points": points,
-            }
-
-        sensing = self.sensing
-        csi = {"summary": {}, "links": []}
-        if sensing is not None:
-            csi = {
-                "summary": sensing.summary(now),
-                "links": sensing.links_summary(now),
+                "csi_overlay": overlay,
             }
 
         latency = self.latency_getter()
@@ -722,6 +769,9 @@ class WebConsole:
             "shared_contact": {
                 "active": shared_active,
                 "source": coord.shared_contact_source,
+                "assessment": (coord.contact_assessment_label(now)
+                               if hasattr(coord, "contact_assessment_label")
+                               else "unknown"),
             },
             "estop_all_latch": bool(getattr(coord, "estop_all_latch", False)),
             "map": map_data,

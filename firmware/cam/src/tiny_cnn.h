@@ -45,6 +45,72 @@ struct TinyCnnInt8Weights {
     uint8_t conv2_shift;
 };
 
+/* Optional backend adapter (TFLite Micro / ESP-DL compatible shim).
+ *
+ * The in-tree fixed-point int8 core below is always available and is the
+ * default.  A board build may select an external runtime at compile time with
+ * ``SWARM_CNN_BACKEND=1`` (TFLite Micro) or ``2`` (ESP-DL) for telemetry, and
+ * register a forward function via ``tinyCnnSetBackend()`` once the external
+ * interpreter is ready.  Until a hook is registered (or when no external
+ * library is linked) inference stays on the fixed-point reference path, so no
+ * external dependency is required to build or test the firmware.
+ */
+#ifndef SWARM_CNN_BACKEND
+#define SWARM_CNN_BACKEND 0
+#endif
+#define TINY_CNN_BACKEND_FIXED 0
+#define TINY_CNN_BACKEND_TFLM_MICRO 1
+#define TINY_CNN_BACKEND_ESP_DL 2
+
+typedef float (*TinyCnnForwardFn)(const TinyCnnInt8Weights &,
+                                  const float *, int8_t *);
+
+struct TinyCnnBackendInfo {
+    const char *name;
+    int requested;
+    bool hook_registered;
+    bool external_runtime;
+};
+
+inline TinyCnnForwardFn &tinyCnnBackendSlot() {
+    static TinyCnnForwardFn fn = nullptr;
+    return fn;
+}
+
+inline bool tinyCnnSetBackend(TinyCnnForwardFn fn) {
+    tinyCnnBackendSlot() = fn;
+    return fn != nullptr;
+}
+
+inline void tinyCnnResetBackend() { tinyCnnBackendSlot() = nullptr; }
+
+inline TinyCnnBackendInfo tinyCnnBackendInfo() {
+    TinyCnnBackendInfo info;
+#if SWARM_CNN_BACKEND == TINY_CNN_BACKEND_TFLM_MICRO
+    info.name = "tflite-micro";
+    info.requested = TINY_CNN_BACKEND_TFLM_MICRO;
+    info.external_runtime = true;
+#elif SWARM_CNN_BACKEND == TINY_CNN_BACKEND_ESP_DL
+    info.name = "esp-dl";
+    info.requested = TINY_CNN_BACKEND_ESP_DL;
+    info.external_runtime = true;
+#else
+    info.name = "fixed-int8";
+    info.requested = TINY_CNN_BACKEND_FIXED;
+    info.external_runtime = false;
+#endif
+    info.hook_registered = tinyCnnBackendSlot() != nullptr;
+    return info;
+}
+
+/* Valid 3x3 pad-1 MAC positions over an SxS map sum to (3*S - 2)^2. */
+constexpr int kTinyCnnConvMacs =
+    ((3 * kTinyCnnInput - 2) * (3 * kTinyCnnInput - 2)) * kTinyCnnConv1Out +
+    ((3 * kTinyCnnHalf - 2) * (3 * kTinyCnnHalf - 2)) *
+        kTinyCnnConv2Out * kTinyCnnConv1Out;
+constexpr int kTinyCnnDenseMacs = kTinyCnnPool2Flat;
+constexpr int kTinyCnnTotalMacs = kTinyCnnConvMacs + kTinyCnnDenseMacs;
+
 inline int8_t tinyCnnClampI8(int32_t v) {
     if (v < -127) return (int8_t)-127;
     if (v > 127) return (int8_t)127;
@@ -182,4 +248,14 @@ inline float tinyCnnForwardInt8(const TinyCnnInt8Weights &w,
     if (logit > 30.0f) return 1.0f;
     if (logit < -30.0f) return 0.0f;
     return 1.0f / (1.0f + expf(-logit));
+}
+
+/* Dispatch to the registered backend hook, else the fixed-point core. */
+inline float tinyCnnForward(const TinyCnnInt8Weights &w,
+                            const float *input, int8_t *work) {
+    TinyCnnForwardFn fn = tinyCnnBackendSlot();
+    if (fn != nullptr) {
+        return fn(w, input, work);
+    }
+    return tinyCnnForwardInt8(w, input, work);
 }

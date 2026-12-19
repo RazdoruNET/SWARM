@@ -1,26 +1,29 @@
 #!/usr/bin/env python3
-"""Export a trained on-board CNN (white flag or weapon) to ESP32-CAM sources.
+"""Export a trained on-board CNN (white flag, weapon or drone charge) to ESP32-CAM sources.
 
 ``--kind flag`` reads ``sim/models/white_flag_cnn.npz`` and writes
 ``firmware/cam/include/edge_cnn_data.h``; ``--kind weapon`` reads
-``sim/models/weapon_cnn.npz`` and writes ``firmware/cam/include/weapon_cnn_data.h``.
-Both headers carry int8 weight tables/activations scales, decision threshold and
+``sim/models/weapon_cnn.npz`` and writes ``firmware/cam/include/weapon_cnn_data.h``;
+``--kind charge`` reads ``sim/models/charge_cnn.npz`` and writes
+``firmware/cam/include/charge_cnn_data.h``.
+All headers carry int8 weight tables/activations scales, decision threshold and
 an FNV-1a checksum; the host verifier compares the int8 C++ inference against
 the float reference.
 
 The flag model is normalized with the per-pixel ``mean``/``std`` tables stored
-in the model; the weapon model is normalized per 16x16 window inside
-``WeaponCnn::scoreGray`` (zero mean, unit variance), so paint colour and
-lighting brightness do not matter.
+in the model; the weapon and drone-charge models are normalized per 16x16
+window inside ``WeaponCnn::scoreGray`` / ``ChargeCnn::scoreGray`` (zero mean,
+unit variance), so paint colour and lighting brightness do not matter.
 
 With ``--verify`` (default) the exporter compiles the matching firmware class
-(``edge_cnn.cpp`` / ``weapon_cnn.cpp``) for the host, feeds deterministic
-16x16 grayscale images through both the C++ inference and a numpy reference
-using the same weights, and checks the probabilities match.
+(``edge_cnn.cpp`` / ``weapon_cnn.cpp`` / ``charge_cnn.cpp``) for the host, feeds
+deterministic 16x16 grayscale images through both the C++ inference and a numpy
+reference using the same weights, and checks the probabilities match.
 
 Usage:
     python3 tools/export_cnn_to_firmware.py            # white flag, export + verify
-    python3 tools/export_cnn_to_firmware.py --kind weapon
+    python3 tools/export_cnn_to_firmware.py --kind weapon --verify
+    python3 tools/export_cnn_to_firmware.py --kind charge --verify
     python3 tools/export_cnn_to_firmware.py --no-verify
 """
 from __future__ import annotations
@@ -73,6 +76,18 @@ KINDS = {
         "source": "weapon_cnn.cpp",
         "model": _ROOT / "sim" / "models" / "weapon_cnn.npz",
         "out": _CAM_INC / "weapon_cnn_data.h",
+        "normalize": "window",
+        "crop": False,
+    },
+    "charge": {
+        "prefix": "CHARGE_CNN",
+        "symbol": "kChargeCnn",
+        "guard": "SWARM_CHARGE_CNN_DATA_H",
+        "class": "ChargeCnn",
+        "header": "charge_cnn.h",
+        "source": "charge_cnn.cpp",
+        "model": _ROOT / "sim" / "models" / "charge_cnn.npz",
+        "out": _CAM_INC / "charge_cnn_data.h",
         "normalize": "window",
         "crop": False,
     },
@@ -492,7 +507,7 @@ int main() {
                                              hdr[2], hdr[3], hdr[4], hdr[5]));
             free(buf);""" if model["crop"] else "            return 4;"),
     }
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(prefix=".cnn_verify_", dir=str(_ROOT)) as td:
         td_path = Path(td)
         harness_path = td_path / "harness.cpp"
         harness_path.write_text(harness, encoding="utf-8")
@@ -537,10 +552,14 @@ int main() {
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Export an on-board CNN to firmware")
     ap.add_argument("--kind", choices=sorted(KINDS), default="flag",
-                    help="which model to export (flag = white flag, weapon = weapon shapes)")
+                    help="which model to export (flag = white flag, weapon = weapon shapes, "
+                         "charge = drone with payload/charge)")
     ap.add_argument("--model", default="")
     ap.add_argument("--out", default="")
-    ap.add_argument("--no-verify", action="store_true")
+    ap.add_argument("--verify", dest="verify", action="store_true", default=True,
+                    help="host-verify int8 C++ against the float reference (default)")
+    ap.add_argument("--no-verify", dest="verify", action="store_false",
+                    help="skip the host C++ verification")
     args = ap.parse_args(argv)
 
     model_spec = KINDS[args.kind]
@@ -566,7 +585,7 @@ def main(argv=None) -> int:
     out_path.write_text(header, encoding="utf-8")
     print(f"[cnn-export:{args.kind}] wrote {out_path} "
           f"(threshold={float(np.asarray(data['threshold']).reshape(-1)[0]):.3f})")
-    if not args.no_verify:
+    if args.verify:
         return 0 if verify(data, args.kind) else 1
     return 0
 

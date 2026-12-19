@@ -33,6 +33,7 @@ from protocol import (
     TARGET_TYPE_ARUCO,
     TARGET_TYPE_CNN_FLAG,
     TARGET_TYPE_WEAPON_SHAPE,
+    TARGET_TYPE_DRONE_CHARGE,
     SWARM_BATTERY_POLICY_LAST_PASS,
     SWARM_BATTERY_POLICY_MASK,
     SWARM_BATTERY_POLICY_RETURN_TO_CHARGE,
@@ -75,6 +76,9 @@ _TARGET_TYPE_ALIASES = {
     "weapon_shape": TARGET_TYPE_WEAPON_SHAPE,
     "shape": TARGET_TYPE_WEAPON_SHAPE,
     "silhouette": TARGET_TYPE_WEAPON_SHAPE,
+    "charge": TARGET_TYPE_DRONE_CHARGE,
+    "drone": TARGET_TYPE_DRONE_CHARGE,
+    "drone_charge": TARGET_TYPE_DRONE_CHARGE,
 }
 _TARGET_TYPE = _TARGET_TYPE_ALIASES.get(
     os.environ.get("SWARM_TARGET_TYPE", "hsv").strip().lower(),
@@ -141,6 +145,10 @@ class Config:
     weapon_model_path: str = os.environ.get(
         "SWARM_WEAPON_MODEL",
         str(_SHARED_DIR.parent / "sim" / "models" / "weapon_cnn.npz"))
+    # Colour-invariant drone-with-charge CNN (SWARM_TARGET_TYPE=drone_charge).
+    charge_model_path: str = os.environ.get(
+        "SWARM_CHARGE_MODEL",
+        str(_SHARED_DIR.parent / "sim" / "models" / "charge_cnn.npz"))
     weapon_feedback_dir: str = os.environ.get(
         "SWARM_WEAPON_FEEDBACK_DIR",
         str(_SHARED_DIR.parent / "sim" / "models" / "weapon_feedback"))
@@ -245,6 +253,26 @@ class Config:
     csi_link_timeout_s: float = _env_float("SWARM_CSI_LINK_TIMEOUT_S", 5.0)
     csi_min_frames: int = _env_int("SWARM_CSI_MIN_FRAMES", 8)
     csi_score_interval_s: float = _env_float("SWARM_CSI_SCORE_INTERVAL_S", 0.05)
+    # Motion classifier: human presence/walking/breathing sits in a low,
+    # concentrated band; broadband/high-frequency non-periodic energy is
+    # treated as interference (fans, microwave, other 2.4 GHz traffic).
+    csi_human_min_hz: float = _env_float("SWARM_CSI_HUMAN_MIN_HZ", 0.2)
+    csi_human_max_hz: float = _env_float("SWARM_CSI_HUMAN_MAX_HZ", 4.0)
+    csi_human_band_ratio_min: float = _env_float(
+        "SWARM_CSI_HUMAN_RATIO_MIN", 0.35)
+    csi_periodicity_min: float = _env_float("SWARM_CSI_PERIODICITY_MIN", 0.25)
+    csi_spectral_peak_min: float = _env_float("SWARM_CSI_SPECTRAL_PEAK_MIN", 0.15)
+    csi_interference_high_ratio: float = _env_float(
+        "SWARM_CSI_INTERF_HIGH_RATIO", 0.45)
+    # Compact per-link spectrum (time bins x frequency bins, dB relative max).
+    csi_spec_time_bins: int = _env_int("SWARM_CSI_SPEC_TIME_BINS", 12)
+    csi_spec_freq_bins: int = _env_int("SWARM_CSI_SPEC_FREQ_BINS", 16)
+    csi_spec_max_hz: float = _env_float("SWARM_CSI_SPEC_MAX_HZ", 20.0)
+    # Coarse link path class from RSSI/SNR (direct vs attenuated/behind wall).
+    csi_direct_rssi_dbm: float = _env_float("SWARM_CSI_DIRECT_RSSI_DBM", -60.0)
+    csi_wall_rssi_dbm: float = _env_float("SWARM_CSI_WALL_RSSI_DBM", -72.0)
+    csi_direct_snr_db: float = _env_float("SWARM_CSI_DIRECT_SNR_DB", 25.0)
+    csi_wall_snr_db: float = _env_float("SWARM_CSI_WALL_SNR_DB", 15.0)
 
     # --------------------------------------------------------- radar dome
     # Radar gateway (RS-485 -> UDP): RadarTrackPacket / RadarStatusPacket.
