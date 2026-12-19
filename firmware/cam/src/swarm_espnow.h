@@ -90,6 +90,10 @@ public:
     int8_t bestRssi() const;
     bool anyNeighborTargetFound() const;
 
+    /* Fresh neighbour IDs (for dead-hand leader election / takeover). */
+    int freshNeighborIds(uint8_t *out, int max) const;
+    bool freshNeighborTargetLowerId(uint8_t my_id) const;
+
     /* True when a previously seen neighbour went stale (link lost). */
     bool anyNeighborLost() const;
 

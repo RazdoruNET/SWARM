@@ -1080,6 +1080,13 @@ static void netTaskLoop(void *arg) {
     uint32_t rf_restore_since_ms = 0;
     uint32_t last_ir_beacon_ms = 0;
     uint32_t last_ir_mission_ms = 0;
+    uint8_t dead_hand_leader = 0;
+    uint8_t seen_peer_ids[8] = {0};
+    uint32_t seen_peer_ms[8] = {0};
+    uint32_t dead_hand_claim_ms = 0;
+    uint32_t last_dead_hand_log_ms = 0;
+    bool dead_hand_claim_active = false;
+    bool dead_hand_yield = false;
 
     for (;;) {
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(CAM_NET_TICK_MS));
@@ -1276,11 +1283,135 @@ static void netTaskLoop(void *arg) {
         (void)ir_link_active;
 #endif
 
+        /* ---- Dead-hand distributed coordination (leader / patrol / claim /
+         * sector takeover) ---- */
+        bool dead_hand_patrol = false;
+        bool dead_hand_has_target = false;
+        uint8_t dead_hand_sector = g_drone_id;
+        uint16_t dead_hand_alt = g_altitude_layer_mm;
+        if (dead_hand_latched && !server_ok) {
+            MissionLeasePacket lease;
+            if (getMissionLease(lease, now)) {
+                if (lease.sector_id != 0) dead_hand_sector = lease.sector_id;
+                if (lease.altitude_layer_mm > 0) {
+                    dead_hand_alt = lease.altitude_layer_mm;
+                }
+            }
+            uint8_t ids[8] = {0};
+            const int peer_n = swarm.freshNeighborIds(ids, 8);
+            uint8_t leader = g_drone_id;
+            for (int i = 0; i < peer_n; ++i) {
+                if (ids[i] != 0 && ids[i] < leader) leader = ids[i];
+                bool known = false;
+                for (int j = 0; j < 8; ++j) {
+                    if (seen_peer_ids[j] == ids[i]) {
+                        seen_peer_ms[j] = now;
+                        known = true;
+                        break;
+                    }
+                }
+                if (!known) {
+                    for (int j = 0; j < 8; ++j) {
+                        if (seen_peer_ids[j] == 0) {
+                            seen_peer_ids[j] = ids[i];
+                            seen_peer_ms[j] = now;
+                            break;
+                        }
+                    }
+                }
+            }
+            /* Sector takeover: if a previously seen peer disappears, the next
+             * active ID in the ring (wrap-around) takes its sector. */
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t lost = seen_peer_ids[j];
+                if (lost == 0) continue;
+                const uint32_t age = (uint32_t)(now - seen_peer_ms[j]);
+                if (age <= 2500u || age > 15000u) continue;
+                uint8_t next_id = g_drone_id;
+                bool found_next = false;
+                for (int k = 0; k < peer_n; ++k) {
+                    if (ids[k] > lost && (!found_next || ids[k] < next_id)) {
+                        next_id = ids[k];
+                        found_next = true;
+                    }
+                }
+                if (!found_next) {
+                    /* No higher active ID: wrap to the lowest active ID. */
+                    next_id = g_drone_id;
+                    for (int k = 0; k < peer_n; ++k) {
+                        if (ids[k] < next_id) next_id = ids[k];
+                    }
+                }
+                if (next_id == g_drone_id) {
+                    Serial.printf("[DEAD-HAND] sector takeover from d%u "
+                                  "(sector=%u)\n",
+                                  (unsigned)lost, (unsigned)lost);
+                }
+                seen_peer_ids[j] = 0;
+                seen_peer_ms[j] = 0;
+            }
+            if (leader != dead_hand_leader) {
+                dead_hand_leader = leader;
+                Serial.printf("[DEAD-HAND] leader=d%u peers=%d\n",
+                              (unsigned)dead_hand_leader, peer_n);
+            }
+
+            const SharedDetection det = getDetection();
+            const bool det_fresh = det.found &&
+                (uint32_t)(now - det.ms) <= 300u;
+            dead_hand_yield = det_fresh &&
+                swarm.freshNeighborTargetLowerId((uint8_t)g_drone_id);
+            if (det_fresh && !dead_hand_yield) {
+                dead_hand_has_target = true;
+                if (!dead_hand_claim_active) {
+                    dead_hand_claim_active = true;
+                    dead_hand_claim_ms = now;
+                    Serial.printf("[DEAD-HAND] claim target by d%u "
+                                  "sector=%u conf=%u%%\n",
+                                  (unsigned)g_drone_id,
+                                  (unsigned)dead_hand_sector,
+                                  (unsigned)det.confidence);
+                }
+            } else if (dead_hand_claim_active &&
+                       (!det_fresh || dead_hand_yield) &&
+                       (uint32_t)(now - dead_hand_claim_ms) > 700u) {
+                dead_hand_claim_active = false;
+                Serial.printf("[DEAD-HAND] claim released by d%u (%s)\n",
+                              (unsigned)g_drone_id,
+                              dead_hand_yield ? "higher-priority peer"
+                                              : "target lost");
+            } else if (dead_hand_yield && !dead_hand_claim_active) {
+                /* Another interceptor with lower ID already claims a target. */
+                dead_hand_patrol = true;
+            }
+
+            if (autonomous && !dead_hand_has_target) {
+                dead_hand_patrol = true;
+            }
+            if ((uint32_t)(now - last_dead_hand_log_ms) >= 5000u) {
+                last_dead_hand_log_ms = now;
+                Serial.printf("[DEAD-HAND] leader=%u sector=%u alt=%umm "
+                              "peers=%d role=%s\n",
+                              (unsigned)dead_hand_leader,
+                              (unsigned)dead_hand_sector,
+                              (unsigned)dead_hand_alt, peer_n,
+                              dead_hand_patrol ? "PATROL" : "ENGAGE");
+            }
+        }
+
         /* ---- Publish swarm local state + beacons (10-20 Hz) ---- */
         SwarmLocalState local =
             buildSwarmLocalState(server_ok, autonomous, emergency, now);
         if (dead_hand_latched) {
             local.beacon_flags |= BEACON_FLAG_DEAD_HAND;
+            if (autonomous) {
+                if (dead_hand_patrol) {
+                    local.role = SWARM_ROLE_AUTONOMOUS_PATROL;
+                } else if (dead_hand_has_target) {
+                    local.role = SWARM_ROLE_AUTONOMOUS_TRACK;
+                    local.mission_mode_flags |= MISSION_FLAG_TARGET_FOUND;
+                }
+            }
         }
         if (ir_link_active) {
             local.beacon_flags |= BEACON_FLAG_IR_LINK;

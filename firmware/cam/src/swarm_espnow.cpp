@@ -674,6 +674,43 @@ bool SwarmEspNow::anyNeighborTargetFound() const {
     return found;
 }
 
+int SwarmEspNow::freshNeighborIds(uint8_t *out, int max) const {
+    if (out == nullptr || max <= 0) return 0;
+    const uint32_t now = millis();
+    int n = 0;
+    portENTER_CRITICAL(&mux_);
+    for (int i = 0; i < kMaxNeighbors && n < max; ++i) {
+        const SwarmNeighbor &nb = neighbors_[i];
+        if (!nb.used || nb.drone_id == 0) continue;
+        if ((uint32_t)(now - nb.last_seen_ms) > kNeighborFreshMs) continue;
+        bool dup = false;
+        for (int j = 0; j < n; ++j) {
+            if (out[j] == nb.drone_id) { dup = true; break; }
+        }
+        if (!dup) out[n++] = nb.drone_id;
+    }
+    portEXIT_CRITICAL(&mux_);
+    return n;
+}
+
+bool SwarmEspNow::freshNeighborTargetLowerId(uint8_t my_id) const {
+    const uint32_t now = millis();
+    bool lower = false;
+    portENTER_CRITICAL(&mux_);
+    for (int i = 0; i < kMaxNeighbors; ++i) {
+        const SwarmNeighbor &nb = neighbors_[i];
+        if (!nb.used || nb.drone_id == 0) continue;
+        if ((uint32_t)(now - nb.last_seen_ms) > kNeighborFreshMs) continue;
+        if ((nb.flags & BEACON_FLAG_TARGET_FOUND) != 0 &&
+            nb.drone_id < my_id) {
+            lower = true;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&mux_);
+    return lower;
+}
+
 bool SwarmEspNow::anyNeighborLost() const {
     const uint32_t now = millis();
     bool lost = false;
