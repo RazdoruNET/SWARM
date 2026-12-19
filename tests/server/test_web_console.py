@@ -18,6 +18,7 @@ for _p in (str(_SERVER), str(_SHARED)):
 
 import config as config_module  # noqa: E402
 from swarm_coordinator import SwarmCoordinator  # noqa: E402
+from vision_engine import TargetDetection  # noqa: E402
 from web_console import WebConsole  # noqa: E402
 
 
@@ -73,6 +74,38 @@ class WebConsoleStateTests(unittest.TestCase):
         self.assertIn("map", state)
         self.assertIn("events", state)
         json.dumps(state)
+
+    def test_state_exposes_threat_and_bbox(self):
+        d = self.coord.drones[1]
+        d.target_found = True
+        d.detection = TargetDetection(found=True, confidence=0.9,
+                                      bbox=(10, 20, 30, 40),
+                                      label="weapon", distance_mm=750)
+        state = self.console.build_state(time.monotonic())
+        self.assertEqual(state["threat_level"], "high")
+        self.assertEqual(len(state["threats"]), 1)
+        self.assertEqual(state["threats"][0]["bbox"], [10, 20, 30, 40])
+        drone = state["drones"][0]
+        self.assertTrue(drone["threat"])
+        self.assertEqual(drone["detection_label"], "weapon")
+        self.assertEqual(drone["detection_bbox"], [10, 20, 30, 40])
+
+    def test_danger_markers_drawn_on_frame_copy(self):
+        import numpy as np
+        frame = np.zeros((120, 160, 3), dtype=np.uint8)
+        d = self.coord.drones[1]
+        d.target_found = True
+        d.detection = TargetDetection(found=True, confidence=0.9,
+                                      bbox=(20, 30, 50, 40),
+                                      label="weapon", distance_mm=800)
+        out = WebConsole._draw_danger_overlay(frame, d)
+        self.assertIsNot(out, frame)
+        self.assertEqual(int(frame.sum()), 0)  # original frame untouched
+        red = (out[..., 2].astype(int) > 150) & (out[..., 1] < 100)
+        self.assertGreater(int(red.sum()), 40)
+        # Bounding box edges must be marked.
+        self.assertGreater(int(red[30, 20:71].sum()), 10)
+        self.assertGreater(int(red[30:71, 20].sum()), 10)
 
     def test_stale_video_reports_zero_fps_and_no_frame(self):
         d = self.coord.drones[1]

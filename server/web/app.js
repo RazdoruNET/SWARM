@@ -83,7 +83,7 @@
       const altitude = d.altitude_m != null ? `${d.altitude_m.toFixed(2)} м` : "—";
       const link = d.link_age_ms != null ? `${Math.round(d.link_age_ms)} мс` : "—";
       const flags = [];
-      if (d.target_found) flags.push("🎯 цель");
+      if (d.target_found) flags.push("⚠ ВООРУЖЁННАЯ ЦЕЛЬ");
       if (d.tracking) flags.push("трекер");
       if (d.lost) flags.push("LOST");
       if (d.force_autonomous) flags.push("автоном");
@@ -157,6 +157,46 @@
     $("detect").textContent = drone.target_found
       ? `Цель: уверенность ${(Number(drone.detection_confidence) * 100).toFixed(0)}%, дистанция ${drone.detection_distance_mm || "—"} мм`
       : "Цель не обнаружена";
+  }
+
+  function renderThreat(state) {
+    const threats = state.threats || [];
+    const level = state.threat_level || "none";
+    const pill = $("threat-pill");
+    const banner = $("threat-banner");
+    const text = $("threat-text");
+    const videoBox = $("video-box");
+    const videoAlert = $("video-alert");
+    if (threats.length) {
+      const top = threats.slice().sort((a, b) =>
+        Number(b.confidence || 0) - Number(a.confidence || 0))[0];
+      const conf = Math.round(Number(top.confidence || 0) * 100);
+      const dist = top.distance_mm ? ` · ${top.distance_mm} мм` : "";
+      const rawLabel = String(top.label || "").toLowerCase();
+      const label = rawLabel.includes("weapon") || rawLabel === "shape"
+        ? "ВООРУЖЁННАЯ ЦЕЛЬ" : "ЦЕЛЬ";
+      pill.textContent = `⚠ УГРОЗА: ${label}`;
+      pill.className = "pill pill-bad threat-pulse";
+      banner.classList.remove("hidden");
+      text.textContent = `ОПАСНОСТЬ: ${label} — борт #${top.drone_id} · уверенность ${conf}%${dist}`;
+      videoBox.classList.add("threat");
+      videoAlert.classList.remove("hidden");
+      videoAlert.textContent = `⚠ ${label} · ${conf}%`;
+    } else if (level === "medium") {
+      pill.textContent = "ОБЩАЯ ЦЕЛЬ РОЯ";
+      pill.className = "pill pill-warn threat-pulse";
+      banner.classList.remove("hidden");
+      const src = state.shared_contact && state.shared_contact.source;
+      text.textContent = `ЦЕЛЬ ВИДИТ СОСЕДНИЙ БОРТ${src ? ` #${src}` : ""}`;
+      videoBox.classList.remove("threat");
+      videoAlert.classList.add("hidden");
+    } else {
+      pill.textContent = "УГРОЗ НЕТ";
+      pill.className = "pill pill-ok";
+      banner.classList.add("hidden");
+      videoBox.classList.remove("threat");
+      videoAlert.classList.add("hidden");
+    }
   }
 
   function drawMap(state) {
@@ -344,6 +384,7 @@
   function render(state) {
     renderFleet(state);
     renderVideo(state);
+    renderThreat(state);
     renderTof(state);
     drawMap(state);
     renderCsi(state);

@@ -217,3 +217,53 @@ tr.motion td { color: #ff9d9d; }
 
 .reinforce-row { display: flex; gap: 8px; margin-top: 8px; }
 .reinforce-row .btn { flex: 1; }
+
+/* --- Combat danger UI ------------------------------------------------ */
+.threat-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+  padding: 10px 14px;
+  border: 1px solid #c0392b;
+  border-radius: 8px;
+  background: linear-gradient(90deg, #3a1111, #2a0d0d);
+  color: #ffd7d7;
+  font-weight: 700;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  box-shadow: 0 0 18px rgba(239, 83, 80, 0.35);
+  animation: threat-glow 1.1s ease-in-out infinite;
+}
+.threat-banner.hidden { display: none; }
+.threat-icon { font-size: 18px; color: #ff5252; }
+.threat-pulse { animation: threat-pulse 1s ease-in-out infinite; }
+@keyframes threat-pulse {
+  0%, 100% { box-shadow: 0 0 0 rgba(239, 83, 80, 0.0); }
+  50% { box-shadow: 0 0 14px rgba(239, 83, 80, 0.85); }
+}
+@keyframes threat-glow {
+  0%, 100% { border-color: #c0392b; }
+  50% { border-color: #ff5252; }
+}
+.video-box.threat {
+  border-color: #e53935;
+  box-shadow: 0 0 0 1px #e53935 inset, 0 0 22px rgba(229, 57, 53, 0.55);
+  animation: threat-glow 0.9s ease-in-out infinite;
+}
+.video-alert {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  padding: 4px 9px;
+  border-radius: 5px;
+  background: rgba(170, 20, 20, 0.88);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  animation: threat-pulse 1s ease-in-out infinite;
+  pointer-events: none;
+}
+.video-alert.hidden { display: none; }
