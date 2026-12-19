@@ -77,6 +77,12 @@
 #define CAM_CSI_PROBE_HZ            100
 #endif
 #define CAM_CSI_PROBE_PERIOD_MS     (1000u / (uint32_t)CAM_CSI_PROBE_HZ)
+/* CSI uplink budget: each packet is 154 B and shares the weak 2.4 GHz uplink
+ * with video/telemetry. 20 Hz is enough for the 1.5 s Doppler window. */
+#ifndef CAM_CSI_UPLOAD_HZ
+#define CAM_CSI_UPLOAD_HZ           12
+#endif
+#define CAM_CSI_UPLOAD_PERIOD_MS    (1000u / (uint32_t)CAM_CSI_UPLOAD_HZ)
 
 /* Core assignment */
 #define CAM_CORE_NET                0

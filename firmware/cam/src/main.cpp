@@ -1086,10 +1086,18 @@ static void netTaskLoop(void *arg) {
 #if CAM_CSI_ENABLE
         wifi_csi.poll(now);
         {
-            WifiCsiPacket csi_pkt;
-            for (int i = 0; i < 0 && wifi_csi.pop(csi_pkt); ++i) { /* TEMP debug */
-                if (!udpSendPort(SWARM_UDP_PORT_CSI, &csi_pkt, sizeof(csi_pkt))) {
-                    break;
+            static uint32_t last_csi_tx_ms = 0;
+            if ((uint32_t)(now - last_csi_tx_ms) >= CAM_CSI_UPLOAD_PERIOD_MS) {
+                WifiCsiPacket csi_pkt;
+                WifiCsiPacket newest;
+                bool have = false;
+                while (wifi_csi.pop(csi_pkt)) {
+                    newest = csi_pkt;
+                    have = true;
+                }
+                if (have) {
+                    last_csi_tx_ms = now;
+                    udpSendPort(SWARM_UDP_PORT_CSI, &newest, sizeof(newest));
                 }
             }
         }
