@@ -136,3 +136,135 @@
 /* UART extension types used between CAM and FC (same framing as FC UART) */
 #define CAM_UART_TYPE_SWARM_BEACON  0x06u
 #define CAM_UART_TYPE_SWARM_MISSION 0x07u
+
+/* -------------------------------------------------------------------------- */
+/*  Preflight self-test, case auto-start, red button, pouch and solo mode     */
+/* -------------------------------------------------------------------------- */
+
+/* Preflight runs at boot and again before every ARM/autostart attempt.
+ * Defaults are conservative for a 4S pack (14.0 V = 3.5 V/cell warning). */
+#ifndef CAM_PREFLIGHT_ENABLE
+#define CAM_PREFLIGHT_ENABLE            1
+#endif
+#ifndef CAM_PREFLIGHT_MIN_BATTERY_MV
+#define CAM_PREFLIGHT_MIN_BATTERY_MV    14000u
+#endif
+#ifndef CAM_PREFLIGHT_TELEMETRY_TIMEOUT_MS
+#define CAM_PREFLIGHT_TELEMETRY_TIMEOUT_MS 1500u
+#endif
+#ifndef CAM_PREFLIGHT_SERVER_TIMEOUT_MS
+#define CAM_PREFLIGHT_SERVER_TIMEOUT_MS 5000u
+#endif
+#ifndef CAM_PREFLIGHT_BOOT_TIMEOUT_MS
+#define CAM_PREFLIGHT_BOOT_TIMEOUT_MS   12000u
+#endif
+#ifndef CAM_PREFLIGHT_RETRY_MS
+#define CAM_PREFLIGHT_RETRY_MS          500u
+#endif
+#ifndef CAM_PREFLIGHT_MIN_TOF_COUNT
+#define CAM_PREFLIGHT_MIN_TOF_COUNT     2u
+#endif
+#ifndef CAM_PREFLIGHT_MIN_ESPNOW_PEERS
+#define CAM_PREFLIGHT_MIN_ESPNOW_PEERS  0u  /* set >=1 to require swarm peers */
+#endif
+#ifndef CAM_PREFLIGHT_REQUIRE_WIFI
+#define CAM_PREFLIGHT_REQUIRE_WIFI      1
+#endif
+#ifndef CAM_PREFLIGHT_REQUIRE_SERVER
+#define CAM_PREFLIGHT_REQUIRE_SERVER    1   /* 0 for solo/no-server launch */
+#endif
+#ifndef CAM_PREFLIGHT_REQUIRE_ESPNOW
+#define CAM_PREFLIGHT_REQUIRE_ESPNOW    1
+#endif
+
+/* Physical red E-STOP button (disabled by default, GPIO -1).
+ * Press latches local E-STOP and sends CTRL_FLAG_ESTOP to the FC until the
+ * button is released AND an explicit server/operator reset is received.
+ * Use an external 10k pull-up + 100nF/ESD protection near the connector. */
+#ifndef CAM_RED_BUTTON_GPIO
+#define CAM_RED_BUTTON_GPIO             (-1)
+#endif
+#ifndef CAM_RED_BUTTON_ACTIVE_LOW
+#define CAM_RED_BUTTON_ACTIVE_LOW       1
+#endif
+#ifndef CAM_RED_BUTTON_DEBOUNCE_MS
+#define CAM_RED_BUTTON_DEBOUNCE_MS      50u
+#endif
+#ifndef CAM_RED_BUTTON_ESTOP_REPEAT_MS
+#define CAM_RED_BUTTON_ESTOP_REPEAT_MS  50u
+#endif
+
+/* Transport pouch / stow switch (disabled by default, GPIO -1).
+ * Active (stowed) blocks ARM/autostart and forces motors disarmed. */
+#ifndef CAM_POUCH_GPIO
+#define CAM_POUCH_GPIO                  (-1)
+#endif
+#ifndef CAM_POUCH_ACTIVE_LOW
+#define CAM_POUCH_ACTIVE_LOW            1
+#endif
+#ifndef CAM_POUCH_DEBOUNCE_MS
+#define CAM_POUCH_DEBOUNCE_MS           50u
+#endif
+#ifndef CAM_POUCH_FORCE_STOWED
+#define CAM_POUCH_FORCE_STOWED          0
+#endif
+
+/* Case auto-start ("пятёрка из кейса").  CAM_CASE_AUTOSTART=1 enables the
+ * state machine; CAM_CASE_OPEN_GPIO (optional lid switch, -1 = always open
+ * once not stowed) gates the launch. */
+#ifndef CAM_CASE_AUTOSTART
+#define CAM_CASE_AUTOSTART              0
+#endif
+#ifndef CAM_CASE_OPEN_GPIO
+#define CAM_CASE_OPEN_GPIO              (-1)
+#endif
+#ifndef CAM_CASE_OPEN_ACTIVE_LOW
+#define CAM_CASE_OPEN_ACTIVE_LOW        1
+#endif
+#ifndef CAM_CASE_OPEN_DEBOUNCE_MS
+#define CAM_CASE_OPEN_DEBOUNCE_MS       50u
+#endif
+#ifndef CAM_CASE_AUTOSTART_DELAY_MS
+#define CAM_CASE_AUTOSTART_DELAY_MS     1000u
+#endif
+#ifndef CAM_CASE_REQUIRE_SERVER
+#define CAM_CASE_REQUIRE_SERVER         1
+#endif
+#ifndef CAM_CASE_ARM_ON_READY
+#define CAM_CASE_ARM_ON_READY           1
+#endif
+#ifndef CAM_CASE_ARM_PERIOD_MS
+#define CAM_CASE_ARM_PERIOD_MS          100u
+#endif
+
+/* Solo mode: 0 = off, 1 = auto (server lost + no fresh neighbours),
+ * 2 = forced (ignores server guidance while active, for testing). */
+#define CAM_SOLO_MODE_OFF               0u
+#define CAM_SOLO_MODE_AUTO              1u
+#define CAM_SOLO_MODE_FORCED            2u
+#ifndef CAM_SOLO_MODE
+#define CAM_SOLO_MODE                   CAM_SOLO_MODE_AUTO
+#endif
+#ifndef CAM_SOLO_ENTER_GRACE_MS
+#define CAM_SOLO_ENTER_GRACE_MS         1500u
+#endif
+#ifndef CAM_SOLO_EXIT_GRACE_MS
+#define CAM_SOLO_EXIT_GRACE_MS          500u
+#endif
+#ifndef CAM_SOLO_RADAR_TTL_MS
+#define CAM_SOLO_RADAR_TTL_MS           3000u
+#endif
+#ifndef CAM_SOLO_AUTO_ARM
+#define CAM_SOLO_AUTO_ARM               0
+#endif
+
+/* CAM-local status bits carried in CamStatusPacket.reserved (existing field,
+ * no shared protocol change; the server ignores reserved). */
+#define CAM_STATUS_RESERVED_PREFLIGHT_PASS      0x01u
+#define CAM_STATUS_RESERVED_PREFLIGHT_FAIL      0x02u
+#define CAM_STATUS_RESERVED_ESTOP_LATCHED       0x04u
+#define CAM_STATUS_RESERVED_STOWED              0x08u
+#define CAM_STATUS_RESERVED_CASE_AUTOSTART      0x10u
+#define CAM_STATUS_RESERVED_SOLO_ACTIVE         0x20u
+#define CAM_STATUS_RESERVED_RED_BUTTON_PRESSED  0x40u
+#define CAM_STATUS_RESERVED_SOLO_FORCED         0x80u
