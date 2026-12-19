@@ -130,6 +130,9 @@ class FrameAssembler:
             self.chunks_bad += 1
             return None
 
+        flags = int(hdr.flags) & 0x01
+        cam_ms = ((((int(hdr.reserved) & 0xFF) << 7) |
+                   ((int(hdr.flags) >> 1) & 0x7F)) * 4) & 0x1FFFF
         self.chunks_received += 1
         key = (hdr.drone_id, hdr.frame_id)
         assembly = self._pending.get(key)
@@ -140,7 +143,7 @@ class FrameAssembler:
                 or assembly.frame_len != hdr.frame_len
             )
             if meta_mismatch or (hdr.chunk_idx == 0 and assembly.chunks and
-                                 assembly.flags != hdr.flags):
+                                 assembly.flags != flags):
                 self._drop_assembly(key)
                 self.frames_dropped_overlap += 1
                 assembly = None
@@ -156,15 +159,16 @@ class FrameAssembler:
                 frame_id=hdr.frame_id,
                 chunk_count=hdr.chunk_count,
                 frame_len=hdr.frame_len,
-                flags=hdr.flags,
+                flags=flags,
                 addr=addr,
                 started=now,
                 updated=now,
-                cam_ms=int(hdr.reserved),
+                cam_ms=cam_ms,
             )
             self._pending[key] = assembly
         else:
             assembly.updated = now
+            assembly.cam_ms = cam_ms
 
         # Duplicate chunk: keep the first copy, do not double-count length.
         if hdr.chunk_idx in assembly.chunks:

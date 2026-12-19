@@ -60,9 +60,15 @@ bool SwarmEspNow::begin(uint8_t channel, uint8_t drone_id) {
     wifi_promiscuous_filter_t filter;
     memset(&filter, 0, sizeof(filter));
     filter.filter_mask = WIFI_PROMIS_FILTER_MASK_DATA;
+    /* Promiscuous RX is optional telemetry only; leaving it off keeps the
+     * radio on the fast path and avoids RX/TX throughput collapse. */
+#if CAM_PROMISCUOUS_ENABLE
     esp_wifi_set_promiscuous_filter(&filter);
     esp_wifi_set_promiscuous_rx_cb(&SwarmEspNow::promiscuousThunk);
     esp_wifi_set_promiscuous(true);
+#else
+    (void)filter;
+#endif
 
     begun_ = true;
     Serial.printf("[SWARM] ESP-NOW ready, channel=%u drone_id=%u\n",

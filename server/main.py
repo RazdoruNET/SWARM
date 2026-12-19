@@ -117,14 +117,14 @@ class FrameProcessor:
         unwrap consecutive samples and anchor the clock on the first frame.
         """
         now = time.monotonic()
-        raw = int(getattr(frame, "cam_ms", 0)) & 0xFFFF
+        raw = int(getattr(frame, "cam_ms", 0)) & 0x1FFFF
         state = self._cam_clock.get(drone_id)
         if state is None:
             state = {"last_raw": raw, "unwrapped": raw,
                      "samples": deque(maxlen=60)}
             self._cam_clock[drone_id] = state
         else:
-            state["unwrapped"] += (raw - state["last_raw"]) & 0xFFFF
+            state["unwrapped"] += (raw - state["last_raw"]) & 0x1FFFF
             state["last_raw"] = raw
         # Arrival time minus CAM stamp; the minimum over the last ~25 s removes
         # the constant clock offset and slow drift, leaving queue/transport
@@ -133,9 +133,6 @@ class FrameProcessor:
         state["samples"].append(sample)
         latency = sample - min(state["samples"])
         self.last_latency_s = max(0.0, min(60.0, latency))
-        log.info("LAT drone=%s raw=%d unwrap=%.1f sample=%.3f min=%.3f lat=%.3f",
-                 drone_id, raw, state["unwrapped"], sample,
-                 min(state["samples"]), self.last_latency_s)
 
     def close(self) -> None:
         self.stop()

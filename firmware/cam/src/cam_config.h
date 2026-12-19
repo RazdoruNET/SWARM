@@ -73,6 +73,9 @@
 #ifndef CAM_CSI_ENABLE
 #define CAM_CSI_ENABLE              1
 #endif
+#ifndef CAM_PROMISCUOUS_ENABLE
+#define CAM_PROMISCUOUS_ENABLE      0
+#endif
 #ifndef CAM_CSI_PROBE_HZ
 #define CAM_CSI_PROBE_HZ            100
 #endif

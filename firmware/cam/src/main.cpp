@@ -36,6 +36,7 @@ static portMUX_TYPE g_cfg_mux = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE g_target_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static volatile uint8_t g_cam_mode_request = RUN_SERVER_GUIDED;
+static volatile uint8_t g_wifi_channel = (uint8_t)CAM_WIFI_CHANNEL;
 static volatile uint32_t g_last_server_control_ms = 0;
 static volatile uint32_t g_dbg_rx_total = 0;
 static volatile uint32_t g_dbg_tx_telem_ok = 0;
@@ -563,10 +564,12 @@ static void videoTxTaskLoop(void *arg) {
             hdr.magic = SWARM_MAGIC_VIDEO;
             hdr.version = SWARM_VERSION;
             hdr.drone_id = g_drone_id;
-            hdr.flags = meta.flags;
-            /* Low 16 bits of CAM millis at capture: lets the server measure
-             * real capture->receive->UI latency. */
-            hdr.reserved = (uint16_t)(meta.capture_ms & 0xFFFFu);
+            /* Pack the CAM capture time (4 ms ticks, 15 bits, wraps ~131 s)
+             * into flags[7:1] + reserved[7:0] so the server can show real
+             * capture->receive->UI latency. flags[0] stays VIDEO_FLAG_KEYFRAME. */
+            const uint32_t cap_tick = (meta.capture_ms >> 2) & 0x7FFFu;
+            hdr.flags = (uint8_t)((meta.flags & 0x01u) | ((cap_tick & 0x7Fu) << 1));
+            hdr.reserved = (uint8_t)((cap_tick >> 7) & 0xFFu);
             hdr.frame_id = meta.frame_id;
             hdr.chunk_idx = chunk_idx;
             hdr.chunk_count = chunk_count;
@@ -963,8 +966,16 @@ static void netTaskLoop(void *arg) {
             const int wifi_state = (int)WiFi.status();
             if (wifi_state != last_wifi_state) {
                 last_wifi_state = wifi_state;
-                Serial.printf("[WIFI] status=%d rssi=%d\n", wifi_state,
-                              (int)WiFi.RSSI());
+                if (wifi_state == WL_CONNECTED) {
+                    g_wifi_channel = (uint8_t)WiFi.channel();
+                    Serial.printf("[WIFI] connected ip=%s ch=%u rssi=%d\n",
+                                  WiFi.localIP().toString().c_str(),
+                                  (unsigned)g_wifi_channel,
+                                  (int)WiFi.RSSI());
+                } else {
+                    Serial.printf("[WIFI] status=%d rssi=%d\n", wifi_state,
+                                  (int)WiFi.RSSI());
+                }
             }
             /* Never call esp_wifi_set_channel() while associated: it drops
              * the STA link. The station follows the AP channel; ESP-NOW/CSI
@@ -972,7 +983,7 @@ static void netTaskLoop(void *arg) {
             if (wifi_state != WL_CONNECTED &&
                 (uint32_t)(now - last_wifi_retry_ms) >= CAM_WIFI_RETRY_MS) {
                 last_wifi_retry_ms = now;
-                WiFi.begin(CAM_STA_SSID, CAM_STA_PASS, CAM_WIFI_CHANNEL);
+                WiFi.begin(CAM_STA_SSID, CAM_STA_PASS);
                 esp_wifi_set_ps(WIFI_PS_NONE);
                 WiFi.setTxPower(WIFI_POWER_17dBm);
             }
@@ -1167,10 +1178,13 @@ static void netTaskLoop(void *arg) {
                               (unsigned long)g_dbg_tx_csi_fail,
                               (unsigned long)cam.capturedFrames(),
                               (unsigned long)cam.droppedFrames());
-                Serial.printf("[LINK] vlen=%lu gap=%lu heap=%lu\n",
+                wifi_ps_type_t ps = WIFI_PS_MIN_MODEM;
+                esp_wifi_get_ps(&ps);
+                Serial.printf("[LINK] vlen=%lu gap=%lu heap=%lu ps=%d rssi=%d\n",
                               (unsigned long)g_dbg_video_len,
                               (unsigned long)g_dbg_video_gap_ms,
-                              (unsigned long)ESP.getFreeHeap());
+                              (unsigned long)ESP.getFreeHeap(),
+                              (int)ps, (int)WiFi.RSSI());
                 last_rx_count = g_dbg_rx_total;
             }
         }
@@ -1206,19 +1220,21 @@ static bool wifiInit() {
     }
 #endif
 
-    WiFi.begin(CAM_STA_SSID, CAM_STA_PASS, (int32_t)CAM_WIFI_CHANNEL);
+    /* Follow the AP channel automatically (no forced channel) so changing
+     * the router channel does not lock the CAM out of the network. */
+    WiFi.begin(CAM_STA_SSID, CAM_STA_PASS);
     const uint32_t t0 = millis();
-    while (WiFi.status() != WL_CONNECTED && (uint32_t)(millis() - t0) < 3000u) {
+    while (WiFi.status() != WL_CONNECTED && (uint32_t)(millis() - t0) < 8000u) {
         vTaskDelay(pdMS_TO_TICKS(50));
     }
-    esp_wifi_set_channel((uint8_t)CAM_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
     WiFi.setSleep(false);
     esp_wifi_set_ps(WIFI_PS_NONE);
 
     if (WiFi.status() == WL_CONNECTED) {
+        g_wifi_channel = (uint8_t)WiFi.channel();
         Serial.printf("[WIFI] STA connected ip=%s ch=%u\n",
                       WiFi.localIP().toString().c_str(),
-                      (unsigned)CAM_WIFI_CHANNEL);
+                      (unsigned)g_wifi_channel);
     } else {
         Serial.println("[WIFI] STA not connected yet, will retry");
     }
@@ -1283,13 +1299,13 @@ void setup() {
 
     wifiInit();
     udpInit();
-    if (!swarm.begin((uint8_t)CAM_WIFI_CHANNEL, (uint8_t)g_drone_id)) {
+    if (!swarm.begin((uint8_t)g_wifi_channel, (uint8_t)g_drone_id)) {
         Serial.println("[CAM] ESP-NOW init failed");
     }
     swarm.setRelayCallback(onRelayPacket, nullptr);
 
 #if CAM_CSI_ENABLE
-    if (!wifi_csi.begin((uint8_t)g_drone_id, (uint8_t)CAM_WIFI_CHANNEL, &swarm)) {
+    if (!wifi_csi.begin((uint8_t)g_drone_id, (uint8_t)g_wifi_channel, &swarm)) {
         Serial.println("[CSI] init failed");
     } else {
         Serial.printf("[CSI] enabled probe=%u Hz\n", (unsigned)CAM_CSI_PROBE_HZ);
