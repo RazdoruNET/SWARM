@@ -591,6 +591,7 @@ class WebConsole:
                               getattr(d, "estop_pulse_left", 0) > 0),
                 "force_autonomous": bool(getattr(d, "force_autonomous", False)),
                 "has_frame": did in frames and fresh_video,
+                "has_stale_frame": did in frames and not fresh_video,
             })
 
         map_data = {"enabled": False, "cell_m": None, "cells": [],

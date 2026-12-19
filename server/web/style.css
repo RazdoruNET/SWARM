@@ -267,3 +267,19 @@ tr.motion td { color: #ff9d9d; }
   pointer-events: none;
 }
 .video-alert.hidden { display: none; }
+.video-stale {
+  position: absolute;
+  bottom: 8px;
+  left: 8px;
+  right: 8px;
+  text-align: center;
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: rgba(10, 14, 20, 0.78);
+  border: 1px solid #5b4a22;
+  color: #ffd58a;
+  font-size: 11px;
+  letter-spacing: 0.5px;
+  pointer-events: none;
+}
+.video-stale.hidden { display: none; }

@@ -909,6 +909,7 @@ static void netTaskLoop(void *arg) {
                 last_wifi_retry_ms = now;
                 WiFi.begin(CAM_STA_SSID, CAM_STA_PASS, CAM_WIFI_CHANNEL);
                 esp_wifi_set_ps(WIFI_PS_NONE);
+                WiFi.setTxPower(WIFI_POWER_13dBm);
             }
         }
 
@@ -1082,6 +1083,8 @@ static bool wifiInit() {
 #endif
     WiFi.setSleep(false);
     esp_wifi_set_ps(WIFI_PS_NONE);
+    /* Moderate TX power: avoids supply sag/brown-out on long camera streams. */
+    WiFi.setTxPower(WIFI_POWER_13dBm);
 
     bool ap_ok = true;
 #if CAM_ENABLE_SOFTAP

@@ -115,17 +115,33 @@
     const drone = videoDrone(state);
     const img = $("video");
     const empty = $("video-empty");
+    const stale = $("video-stale");
     $("video-title").textContent = drone ? `— борт #${drone.drone_id}` : "—";
     $("video-fps").textContent = drone ? `${Number(drone.video_fps).toFixed(1)} fps` : "";
-    if (!drone || !drone.has_frame) {
+    if (!drone) {
       img.classList.remove("live");
+      stale.classList.add("hidden");
       empty.classList.remove("hidden");
-      empty.textContent = drone ? "нет кадров" : "нет бортов";
+      empty.textContent = "нет бортов";
+      lastVideoId = null;
+      return;
+    }
+    if (!drone.has_frame && !drone.has_stale_frame) {
+      img.classList.remove("live");
+      stale.classList.add("hidden");
+      empty.classList.remove("hidden");
+      empty.textContent = "нет кадров";
       lastVideoId = null;
       return;
     }
     empty.classList.add("hidden");
     img.classList.add("live");
+    if (!drone.has_frame) {
+      // Keep the last received picture on screen instead of flashing black.
+      stale.classList.remove("hidden");
+      return;
+    }
+    stale.classList.add("hidden");
     const now = performance.now();
     if (lastVideoId !== drone.drone_id || now - lastVideoAt > 450) {
       lastVideoId = drone.drone_id;
