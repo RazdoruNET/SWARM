@@ -145,10 +145,10 @@ def weapon_window_features(window_bgr: np.ndarray) -> np.ndarray:
 
 
 def _render_negative_texture(rng: random.Random) -> np.ndarray:
-    """Hard negatives: sensor noise, smooth blotches, stripes, checkerboards."""
+    """Hard negatives: noise, stripes, glare, wires and head silhouettes."""
     size = WINDOW_SCENE
     rs = np.random.RandomState(rng.randrange(1 << 30))
-    kind = rng.randrange(4)
+    kind = rng.randrange(8)
     if kind == 0:  # raw camera/sensor noise
         return rs.randint(0, 256, (size, size, 3), dtype=np.uint8)
     if kind == 1:  # smooth low-frequency noise
@@ -163,6 +163,61 @@ def _render_negative_texture(rng: random.Random) -> np.ndarray:
             img[i:i + period, :] = color_a
             img[i + period:i + 2 * period, :] = color_b
         return img
+    if kind in (4, 5):
+        # Specular glare: bright gaussian blobs on a darker background.
+        base = rng.randrange(15, 110)
+        img = np.full((size, size, 3), base, dtype=np.uint8)
+        yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+        for _ in range(rng.randrange(1, 4)):
+            cx = rng.uniform(4, size - 4)
+            cy = rng.uniform(4, size - 4)
+            sigma = rng.uniform(1.6, 5.0)
+            amp = rng.uniform(130.0, 255.0 - base)
+            blob = amp * np.exp(-(((xx - cx) ** 2 + (yy - cy) ** 2) /
+                                  (2.0 * sigma * sigma)))
+            tone = rng.randrange(-6, 7)
+            added = np.clip(img.astype(np.float32) + blob[..., None] +
+                            np.array([0, tone, -tone]), 0, 255).astype(np.uint8)
+            img = added
+        if kind == 5:  # lens-flare streak across the highlight
+            ang = rng.uniform(0, math.pi)
+            cx, cy = size // 2, size // 2
+            dx, dy = math.cos(ang), math.sin(ang)
+            p1 = (int(cx - dx * size), int(cy - dy * size))
+            p2 = (int(cx + dx * size), int(cy + dy * size))
+            cv2.line(img, p1, p2, (230, 230, 230), rng.randrange(1, 3))
+        return cv2.GaussianBlur(img, (3, 3), 0)
+    if kind == 6:
+        # Wire / cable in front of the lens: thin lines over textured bg.
+        img = rs.randint(30, 190, (size, size, 3), dtype=np.uint8)
+        img = cv2.GaussianBlur(img, (5, 5), 0)
+        for _ in range(rng.randrange(1, 4)):
+            x0, y0 = rng.randrange(size), rng.randrange(size)
+            x1, y1 = rng.randrange(size), rng.randrange(size)
+            gray = rng.randrange(8, 245)
+            thick = rng.randrange(1, 4)
+            cv2.line(img, (x0, y0), (x1, y1), (gray, gray, gray), thick)
+        return img
+    if kind == 7:
+        # Human head/shoulder silhouette, often with a forehead glare spot.
+        bg = rng.randrange(30, 200)
+        img = np.full((size, size, 3), bg, dtype=np.uint8)
+        skin = np.clip(bg + rng.randrange(-90, 90), 0, 255)
+        cx = rng.uniform(size * 0.3, size * 0.7)
+        cy = rng.uniform(size * 0.3, size * 0.55)
+        rx = rng.uniform(6, 12)
+        ry = rng.uniform(8, 15)
+        cv2.ellipse(img, (int(cx), int(cy)), (int(rx), int(ry)),
+                    rng.uniform(-20, 20), 0, 360, (skin,) * 3, -1)
+        shoulder_y = int(cy + ry * rng.uniform(0.8, 1.3))
+        cv2.rectangle(img, (int(cx - rx * 2.2), shoulder_y),
+                      (int(cx + rx * 2.2), size),
+                      (rng.randrange(256),) * 3, -1)
+        if rng.random() < 0.6:
+            hl = (int(cx + rng.uniform(-rx * 0.4, rx * 0.4)),
+                  int(cy - ry * rng.uniform(0.2, 0.6)))
+            cv2.circle(img, hl, rng.randrange(2, 5), (250, 250, 250), -1)
+        return cv2.GaussianBlur(img, (3, 3), 0)
     # random blobs / bars / circles
     img = np.zeros((size, size, 3), dtype=np.uint8)
     img[:] = [rng.randrange(256) for _ in range(3)]
@@ -180,7 +235,7 @@ def _render_negative_texture(rng: random.Random) -> np.ndarray:
 
 
 def make_sample(rng: random.Random, positive: bool) -> np.ndarray:
-    if not positive and rng.random() < 0.45:
+    if not positive and rng.random() < 0.6:
         scene = _render_negative_texture(rng)
     else:
         scene = _render_scene(rng, with_weapon=positive)
