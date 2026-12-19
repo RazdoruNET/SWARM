@@ -562,7 +562,7 @@ python export_cnn_to_firmware.py   # пишет edge_cnn_data.h + хост-св�
 
 #### LED-тревога CAM (`main.cpp`, `CAM_LED_GPIO 33`)
 
-Встроенный светодиод CAM (active-low) мигает **~4 Гц**, когда борт «видит цель» в любом режиме:
+Встроенный красный светодиод CAM (GPIO33, active-low) мигает **~4 Гц**, а белая вспышка (GPIO4, active-high) стробится импульсами `CAM_FLASH_ALERT_STROBE_MS` (50 мс) каждые `CAM_FLASH_ALERT_PERIOD_MS` (250 мс), когда борт «видит цель» в любом режиме. Вспышка мощная, поэтому она именно стробится (20 % скважности), а не горит постоянно — так импульс виден издалека и не просаживает питание CAM:
 
 - сервер прислал `CTRL_FLAG_TARGET_FOUND` в `ControlPacket` (флаг теперь стоит во всех фазах, включая `DISARMED`/`ARMING`/`LANDING`, а не только `ARMED`);
 - сервер прислал `TARGET_CFG_FLAG_TARGET_ALERT` в `MissionTargetPacket` (живёт и в `force_autonomous`, где `ControlPacket` не отправляется);

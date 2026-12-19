@@ -50,7 +50,11 @@
 #define CAM_UART_RX_TIMEOUT_MS      50u
 
 #define CAM_LED_GPIO                33      /* built-in red LED, active-low */
-#define CAM_FLASH_GPIO              4       /* powerful white LED, never driven high */
+#define CAM_FLASH_GPIO              4       /* bright white flash LED, active-high */
+/* Weapon alarm strobe on the flash LED: it draws a lot of current, so it
+ * is pulsed briefly instead of being held on (20 % duty at 4 Hz). */
+#define CAM_FLASH_ALERT_STROBE_MS   50u
+#define CAM_FLASH_ALERT_PERIOD_MS   250u
 
 /* IR fallback transceiver (IrDA transceiver module, e.g. TFDU4101/4301).
  * AI-Thinker SD card is not used, so GPIO12/13 are free for UART2. */

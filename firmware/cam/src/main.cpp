@@ -119,17 +119,36 @@ static inline T clampT(T v, T lo, T hi) {
 }
 
 static void ledSet(bool on) {
-    /* Built-in red LED on GPIO33 is active-low. Never drive GPIO4 flash LED. */
+    /* Built-in red LED on GPIO33 is active-low. */
     digitalWrite(CAM_LED_GPIO, on ? LOW : HIGH);
+}
+
+static volatile uint32_t g_dbg_flash_pulses = 0;
+
+static void flashSet(bool on) {
+    /* White flash LED on GPIO4 is active-high and draws a lot of current; it
+     * is only strobed briefly on a weapon alarm. */
+    static bool last = false;
+    if (on == last) {
+        return;
+    }
+    last = on;
+    digitalWrite(CAM_FLASH_GPIO, on ? HIGH : LOW);
+    if (on) {
+        ++g_dbg_flash_pulses;
+    }
 }
 
 static void updateLed(uint32_t now, bool server_fresh, bool wifi_connected,
                       bool autonomous, bool emergency, bool target_alert) {
     bool on;
+    bool strobe = false;
     if (emergency) {
         on = ((now / 50u) & 1u) != 0;          /* ~10 Hz emergency blink */
     } else if (target_alert) {
         on = ((now / 125u) & 1u) != 0;         /* ~4 Hz weapon alarm blink */
+        /* White strobe: visible from a distance in a dark room. */
+        strobe = (now % CAM_FLASH_ALERT_PERIOD_MS) < CAM_FLASH_ALERT_STROBE_MS;
     } else if (!wifi_connected) {
         on = ((now / 100u) & 1u) != 0;         /* ~5 Hz Wi-Fi search blink */
     } else if (server_fresh) {
@@ -140,6 +159,7 @@ static void updateLed(uint32_t now, bool server_fresh, bool wifi_connected,
         on = false;
     }
     ledSet(on);
+    flashSet(strobe);
 }
 
 static CamConfigPacket getCamConfig() {
@@ -1225,7 +1245,7 @@ static void netTaskLoop(void *arg) {
                 last_dbg_ms = now;
                 Serial.printf("[LINK] ctrl_age=%lu rx=%lu/%lu mode=%s "
                               "telem=%lu/%lu video=%lu/%lu csi=%lu/%lu "
-                              "cap=%lu drop=%lu alert=%d\n",
+                              "cap=%lu drop=%lu alert=%d flashes=%lu\n",
                               (unsigned long)(now - g_last_server_control_ms),
                               (unsigned long)g_dbg_rx_total,
                               (unsigned long)(g_dbg_rx_total - last_rx_count),
@@ -1238,7 +1258,8 @@ static void netTaskLoop(void *arg) {
                               (unsigned long)g_dbg_tx_csi_fail,
                               (unsigned long)cam.capturedFrames(),
                               (unsigned long)cam.droppedFrames(),
-                              (int)targetAlertActive(now));
+                              (int)targetAlertActive(now),
+                              (unsigned long)g_dbg_flash_pulses);
                 wifi_ps_type_t ps = WIFI_PS_MIN_MODEM;
                 esp_wifi_get_ps(&ps);
                 Serial.printf("[LINK] vlen=%lu gap=%lu heap=%lu ps=%d rssi=%d\n",
@@ -1316,7 +1337,7 @@ void setup() {
     pinMode(CAM_LED_GPIO, OUTPUT);
     digitalWrite(CAM_LED_GPIO, HIGH); /* off (active-low) */
     pinMode(CAM_FLASH_GPIO, OUTPUT);
-    digitalWrite(CAM_FLASH_GPIO, LOW); /* never brighten flash LED */
+    digitalWrite(CAM_FLASH_GPIO, LOW); /* off until a weapon alarm */
 
     const uint64_t mac = ESP.getEfuseMac();
     uint8_t id = (uint8_t)(mac & 0xFFu);
