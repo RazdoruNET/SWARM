@@ -202,7 +202,7 @@ def _render_negative_texture(rng: random.Random) -> np.ndarray:
         # Human head/shoulder silhouette, often with a forehead glare spot.
         bg = rng.randrange(30, 200)
         img = np.full((size, size, 3), bg, dtype=np.uint8)
-        skin = np.clip(bg + rng.randrange(-90, 90), 0, 255)
+        skin = int(np.clip(bg + rng.randrange(-90, 90), 0, 255))
         cx = rng.uniform(size * 0.3, size * 0.7)
         cy = rng.uniform(size * 0.3, size * 0.55)
         rx = rng.uniform(6, 12)
