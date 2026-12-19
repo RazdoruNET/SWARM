@@ -510,7 +510,9 @@ typedef MagUnifiedPacket ThreatAlertPacket;
  * azimuth/elevation in millidegrees, range in mm, radial velocity in mm/s
  * (+ receding). extra_x10 / extra_y_x10 carry source-specific features:
  * Variant 1 human: breathing / heart rate (bpm x10);
- * Variant 2 UAV: Doppler spread / propeller spectral peak (Hz x10). */
+ * Variant 2 UAV: Doppler spread (mm/s) / reserved;
+ * Variant 2 human: breathing / heart rate (bpm x10).
+ * reserved0 carries the high byte of the 16-bit target_id for Variant 2. */
 typedef struct SWARM_PACKED {                    /* 50 bytes */
     uint32_t magic;            /* SWARM_MAGIC_RADAR_TRACK */
     uint8_t  version;

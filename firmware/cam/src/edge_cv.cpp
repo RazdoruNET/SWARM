@@ -473,7 +473,10 @@ EdgeDetection EdgeCv::detectWeaponRgb565(const uint8_t *buf, uint16_t width,
         width < 8 || height < 8) {
         return empty;
     }
+    const uint32_t build_start = millis();
     buildWeaponScales(buf, width, height);
+    last_build_ms_ = (uint32_t)(millis() - build_start);
+    last_call_windows_ = 0;
 
     const uint32_t start = millis();
     while (weapon_level_ < kWeaponLevelCount) {
@@ -487,6 +490,7 @@ EdgeDetection EdgeCv::detectWeaponRgb565(const uint8_t *buf, uint16_t width,
         }
         const float prob = weapon_cnn_.scoreGray(win);
         ++weapon_windows_;
+        ++last_call_windows_;
         if (prob > weapon_best_prob_) {
             weapon_best_prob_ = prob;
             weapon_best_x_ = weapon_wx_;

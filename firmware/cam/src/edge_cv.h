@@ -63,6 +63,8 @@ public:
     /* Weapon-scan diagnostics: windows scored and completed sweeps. */
     uint32_t weaponWindows() const { return weapon_windows_; }
     uint32_t weaponSweeps() const { return weapon_sweeps_; }
+    uint32_t lastBuildMs() const { return last_build_ms_; }
+    uint32_t lastCallWindows() const { return last_call_windows_; }
 
 private:
     static constexpr uint16_t kMaxGridW = 160;
@@ -94,6 +96,8 @@ private:
     float weapon_best_prob_ = 0.0f;
     uint32_t weapon_windows_ = 0;
     uint32_t weapon_sweeps_ = 0;
+    uint32_t last_build_ms_ = 0;
+    uint32_t last_call_windows_ = 0;
     EdgeDetection weapon_result_{};
     uint32_t weapon_result_ms_ = 0;
     bool weapon_have_result_ = false;

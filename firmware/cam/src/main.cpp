@@ -519,7 +519,7 @@ static void cameraTaskLoop(void *arg) {
                     const uint32_t sweeps = edge_cv.weaponSweeps();
                     Serial.printf("[CV] type=%u found=%d conf=%u cx=%.2f cy=%.2f "
                                   "dist=%u det=%lums avg=%lums frames=%lu heap=%lu "
-                                  "wins=%lu sweeps=%lu\n",
+                                  "wins=%lu sweeps=%lu build=%lums per_call=%lu\n",
                                   (unsigned)edge_cv.params().target_type,
                                   (int)det.found, (unsigned)det.confidence,
                                   (double)det.cx, (double)det.cy,
@@ -529,7 +529,9 @@ static void cameraTaskLoop(void *arg) {
                                   (unsigned long)det_frames,
                                   (unsigned long)ESP.getFreeHeap(),
                                   (unsigned long)(wins - last_wins),
-                                  (unsigned long)(sweeps - last_sweeps));
+                                  (unsigned long)(sweeps - last_sweeps),
+                                  (unsigned long)edge_cv.lastBuildMs(),
+                                  (unsigned long)edge_cv.lastCallWindows());
                     last_cv_log_ms = now_cv;
                     det_sum_ms = 0;
                     det_frames = 0;
