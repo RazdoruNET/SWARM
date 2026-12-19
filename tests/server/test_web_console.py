@@ -74,6 +74,15 @@ class WebConsoleStateTests(unittest.TestCase):
         self.assertIn("events", state)
         json.dumps(state)
 
+    def test_stale_video_reports_zero_fps_and_no_frame(self):
+        d = self.coord.drones[1]
+        d.video_fps = 85.5
+        d.last_video_time = time.monotonic() - 10.0
+        state = self.console.build_state(time.monotonic())
+        drone = state["drones"][0]
+        self.assertEqual(drone["video_fps"], 0.0)
+        self.assertFalse(drone["has_frame"])
+
     def test_control_dispatch_and_validation(self):
         result = self.console.handle_control({"action": "select", "drone_id": 1})
         self.assertTrue(result["ok"])

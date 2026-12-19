@@ -800,6 +800,7 @@ static void netTaskLoop(void *arg) {
     uint32_t last_status_ms = 0;
     uint32_t last_neighbor_uart_ms = 0;
     uint32_t last_wifi_retry_ms = 0;
+    int last_wifi_state = -1;
     uint32_t last_auto_telem_ms = 0;
     uint16_t cam_status_seq = 0;
     uint8_t last_mode = 0xFF;
@@ -893,20 +894,21 @@ static void netTaskLoop(void *arg) {
         }
 
         /* ---- Wi-Fi station reconnect (non-blocking) ---- */
-        if (WiFi.status() != WL_CONNECTED &&
-            (uint32_t)(now - last_wifi_retry_ms) >= CAM_WIFI_RETRY_MS) {
-            last_wifi_retry_ms = now;
-            WiFi.begin(CAM_STA_SSID, CAM_STA_PASS, CAM_WIFI_CHANNEL);
-            esp_wifi_set_ps(WIFI_PS_NONE);
-        } else if (WiFi.status() == WL_CONNECTED &&
-                   (uint32_t)(now - last_wifi_retry_ms) > 10000u) {
-            last_wifi_retry_ms = now;
-            /* Keep station/adapter on the same fixed channel as ESP-NOW. */
-            uint8_t primary = 0;
-            wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
-            if (esp_wifi_get_channel(&primary, &second) == ESP_OK &&
-                primary != (uint8_t)CAM_WIFI_CHANNEL) {
-                esp_wifi_set_channel(CAM_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
+        {
+            const int wifi_state = (int)WiFi.status();
+            if (wifi_state != last_wifi_state) {
+                last_wifi_state = wifi_state;
+                Serial.printf("[WIFI] status=%d rssi=%d\n", wifi_state,
+                              (int)WiFi.RSSI());
+            }
+            /* Never call esp_wifi_set_channel() while associated: it drops
+             * the STA link. The station follows the AP channel; ESP-NOW/CSI
+             * are configured to the same channel at startup. */
+            if (wifi_state != WL_CONNECTED &&
+                (uint32_t)(now - last_wifi_retry_ms) >= CAM_WIFI_RETRY_MS) {
+                last_wifi_retry_ms = now;
+                WiFi.begin(CAM_STA_SSID, CAM_STA_PASS, CAM_WIFI_CHANNEL);
+                esp_wifi_set_ps(WIFI_PS_NONE);
             }
         }
 

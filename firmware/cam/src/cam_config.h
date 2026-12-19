@@ -90,8 +90,9 @@
 
 /* Network timing */
 /* Camera mode hysteresis: tolerate Wi-Fi jitter without re-initialising the
- * camera (repeated deinit/init fragments PSRAM DMA buffers and kills video). */
-#define CAM_SERVER_LOSS_TIMEOUT_MS  1000u
+ * camera (repeated deinit/init fragments PSRAM DMA buffers and kills video).
+ * Flight failsafe is handled independently by the FC (200 ms). */
+#define CAM_SERVER_LOSS_TIMEOUT_MS  5000u
 #define CAM_BEACON_PERIOD_MS        66u     /* ~15 Hz */
 #define CAM_MISSION_TX_PERIOD_MS    200u    /* 5 Hz in autonomous mode */
 #define CAM_CAM_STATUS_PERIOD_MS    1000u
