@@ -62,6 +62,7 @@ class _LinkBuffer:
         self.n_subcarriers = 0
         self.last_eval = -1e9
         self.score = 0.0
+        self.baseline = None
         self.motion = False
         self.peak_hz = 0.0
         self.sample_hz = 0.0
@@ -93,7 +94,8 @@ class _LinkBuffer:
         self.last_eval = now
         self.prune(now - cfg.csi_window_s)
         n = len(self.amps)
-        if n < 2:
+        min_frames = getattr(cfg, "csi_min_frames", 8)
+        if n < max(2, min_frames):
             self.score = 0.0
             self.peak_hz = 0.0
             self.motion = False
@@ -112,9 +114,17 @@ class _LinkBuffer:
             return
         resid = mat - mean_amp
         self.score = float(np.sqrt(np.mean(resid * resid)) / scale)
-        self.peak_hz = self._dominant_hz(times, resid) if n >= cfg.csi_min_frames else 0.0
-        self.motion = (n >= cfg.csi_min_frames and
-                       self.score >= cfg.csi_motion_threshold)
+        self.peak_hz = self._dominant_hz(times, resid)
+        # Per-link adaptive baseline: static links (including noisy constant
+        # senders with mixed frame formats) settle at their own noise floor,
+        # so only a sharp rise above it counts as motion.
+        if self.baseline is None:
+            self.baseline = self.score
+        threshold = max(getattr(cfg, "csi_motion_threshold", 0.03),
+                        self.baseline * 1.4 + 0.04)
+        self.motion = n >= cfg.csi_min_frames and self.score >= threshold
+        if not self.motion:
+            self.baseline += 0.002 * (self.score - self.baseline)
 
     @staticmethod
     def _dominant_hz(times, resid) -> float:
@@ -232,11 +242,15 @@ class WifiSensingEngine:
         return out
 
     def max_score(self) -> float:
-        return max((b.score for b in self.links.values()), default=0.0)
+        return max((b.score for b in self._visible_buffers()), default=0.0)
+
+    def _visible_buffers(self) -> List[_LinkBuffer]:
+        min_frames = getattr(self.cfg, "csi_min_frames", 8)
+        return [b for b in self.links.values() if len(b.amps) >= min_frames]
 
     def links_summary(self, now: Optional[float] = None) -> List[dict]:
         out: List[dict] = []
-        for buf in self.links.values():
+        for buf in self._visible_buffers():
             age = None
             if now is not None:
                 age = round(max(0.0, now - buf.last_seen), 3)
@@ -257,8 +271,9 @@ class WifiSensingEngine:
         return out
 
     def summary(self, now: Optional[float] = None) -> dict:
-        active_links = sum(1 for b in self.links.values() if b.motion)
-        max_score = self.max_score()
+        visible = self._visible_buffers()
+        active_links = sum(1 for b in visible if b.motion)
+        max_score = max((b.score for b in visible), default=0.0)
         age = None
         if self.last_motion_time > -1e8:
             if now is not None:
@@ -269,7 +284,7 @@ class WifiSensingEngine:
             "enabled": self.enabled,
             "packets": self.packets,
             "bad_packets": self.bad_packets,
-            "links": len(self.links),
+            "links": len(visible),
             "active_links": active_links,
             "motion": self.motion,
             "presence": self.presence,

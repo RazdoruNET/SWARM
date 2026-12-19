@@ -75,6 +75,31 @@ class WebConsoleStateTests(unittest.TestCase):
         self.assertIn("events", state)
         json.dumps(state)
 
+    def test_map_shows_approximate_target_point(self):
+        d = self.coord.drones[1]
+        now = time.monotonic()
+        d.yaw_deg = 0.0
+        self.coord.map._pose[1] = (0.0, 0.0)
+        d.target_found = True
+        d.detection_time = now
+        d.detection = TargetDetection(found=True, confidence=0.9,
+                                      bbox=(10, 20, 60, 60),
+                                      label="weapon", distance_mm=1000,
+                                      err_x=0.0)
+        state = self.console.build_state(now)
+        points = state["map"]["points"]
+        self.assertEqual(len(points), 1)
+        self.assertAlmostEqual(points[0]["x"], 1.0, places=2)
+        self.assertAlmostEqual(points[0]["y"], 0.0, places=2)
+        self.assertEqual(points[0]["label"], "weapon")
+        self.assertAlmostEqual(points[0]["range_m"], 1.0, places=2)
+
+        d.detection.err_x = 0.5
+        state = self.console.build_state(now)
+        point = state["map"]["points"][0]
+        self.assertAlmostEqual(point["x"], 0.97, places=2)
+        self.assertAlmostEqual(point["y"], -0.26, places=2)
+
     def test_state_exposes_threat_and_bbox(self):
         d = self.coord.drones[1]
         d.target_found = True

@@ -258,7 +258,16 @@
       x: o.x / cellM,
       y: o.y / cellM,
     }));
-    if (!cells.length && !poses.length && !opps.length) {
+    const points = (map.points || []).map((p) => ({
+      x: p.x / cellM,
+      y: p.y / cellM,
+      range_m: Number(p.range_m || 0),
+      confidence: Number(p.confidence || 0),
+      label: p.label || "цель",
+      age_s: Number(p.age_s || 0),
+      drone_id: p.drone_id,
+    }));
+    if (!cells.length && !poses.length && !opps.length && !points.length) {
       ctx.fillStyle = "#6f8094";
       ctx.font = "13px sans-serif";
       ctx.textAlign = "center";
@@ -266,8 +275,8 @@
       return;
     }
 
-    const xs = cells.map((c) => c.x).concat(poses.map((p) => p.x), opps.map((o) => o.x));
-    const ys = cells.map((c) => c.y).concat(poses.map((p) => p.y), opps.map((o) => o.y));
+    const xs = cells.map((c) => c.x).concat(poses.map((p) => p.x), opps.map((o) => o.x), points.map((p) => p.x));
+    const ys = cells.map((c) => c.y).concat(poses.map((p) => p.y), opps.map((o) => o.y), points.map((p) => p.y));
     const minX = Math.min(...xs) - 1;
     const maxX = Math.max(...xs) + 1;
     const minY = Math.min(...ys) - 1;
@@ -330,6 +339,30 @@
       ctx.font = "10px monospace";
       ctx.textAlign = "left";
       ctx.fillText(`E${opp.id}`, cx + 8, cy + 4);
+    }
+
+    for (const point of points) {
+      const cx = px(point.x);
+      const cy = py(point.y);
+      const alpha = Math.max(0.35, 1 - point.age_s / 8);
+      ctx.globalAlpha = alpha;
+      ctx.strokeStyle = "#ef5350";
+      ctx.fillStyle = "#ef5350";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 6, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(cx - 9, cy); ctx.lineTo(cx + 9, cy);
+      ctx.moveTo(cx, cy - 9); ctx.lineTo(cx, cy + 9);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx, cy, 2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.font = "10px monospace";
+      ctx.textAlign = "left";
+      ctx.fillText(`${esc(point.label)} ${point.range_m.toFixed(1)}м`, cx + 9, cy - 7);
+      ctx.globalAlpha = 1;
     }
   }
 

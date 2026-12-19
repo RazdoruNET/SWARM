@@ -198,6 +198,7 @@ main { padding: 12px 14px 24px; }
 .sw-wall { background: #ff9f43; }
 .sw-drone { background: var(--green); border-radius: 50%; }
 .sw-enemy { background: var(--red); clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+.sw-target { background: transparent; border: 2px solid var(--red); border-radius: 50%; }
 
 .csi-stats { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; font-size: 11px; color: #b9c7d8; }
 .csi-stat { background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }

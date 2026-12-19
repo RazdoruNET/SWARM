@@ -30,12 +30,8 @@ private:
 
     static void csiThunk(void *ctx, wifi_csi_info_t *info);
     void handleCsi(wifi_csi_info_t *info);
-    void refreshApBssid();
 
     SwarmEspNow *swarm_ = nullptr;
-    uint8_t ap_bssid_[6]{};
-    bool ap_bssid_valid_ = false;
-    uint32_t last_bssid_ms_ = 0;
     uint8_t drone_id_ = 0;
     uint8_t channel_ = 0;
     bool enabled_ = false;

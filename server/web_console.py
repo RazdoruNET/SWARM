@@ -11,6 +11,7 @@ import asyncio
 import csv
 import json
 import logging
+import math
 import re
 import time
 from collections import deque
@@ -71,6 +72,7 @@ class WebConsole:
         self._executor = ThreadPoolExecutor(max_workers=1,
                                             thread_name_prefix="web-jpeg")
         self._feedback_seq = 0
+        self._target_points: Dict[int, dict] = {}
         self.running = False
         self.bound_port: Optional[int] = None
 
@@ -547,6 +549,48 @@ class WebConsole:
                 "confidence": round(confidence, 3)}
 
     # --------------------------------------------------------------- state
+    _MAP_TARGET_TTL_S = 8.0
+    _CAMERA_HALF_HFOV_DEG = 30.0
+
+    def _update_target_points(self, coord, now: float) -> None:
+        """Project fresh camera detections onto the dead-reckoned map.
+
+        The point is only approximate: bearing comes from the bbox horizontal
+        error inside an assumed ~60 deg HFOV and range from the bbox size.
+        """
+        omap = getattr(coord, "map", None)
+        for did, d in list((getattr(coord, "drones", {}) or {}).items()):
+            if not getattr(d, "target_found", False):
+                continue
+            det = getattr(d, "detection", None)
+            if det is None or not getattr(det, "found", False):
+                continue
+            if (now - float(getattr(d, "detection_time", 0.0))) > 0.75:
+                continue
+            dist_m = float(getattr(det, "distance_mm", 0) or 0) / 1000.0
+            if dist_m <= 0.0:
+                continue
+            dist_m = max(0.15, min(12.0, dist_m))
+            x, y = (0.0, 0.0)
+            if omap is not None and hasattr(omap, "pose"):
+                x, y = omap.pose(did)
+            heading_deg = (float(getattr(d, "yaw_deg", 0.0)) +
+                           float(getattr(det, "err_x", 0.0)) *
+                           self._CAMERA_HALF_HFOV_DEG)
+            psi = math.radians(heading_deg)
+            self._target_points[int(did)] = {
+                "drone_id": int(did),
+                "x": round(float(x) + dist_m * math.cos(psi), 2),
+                "y": round(float(y) - dist_m * math.sin(psi), 2),
+                "range_m": round(dist_m, 2),
+                "label": str(getattr(det, "label", "") or "цель"),
+                "confidence": round(float(getattr(det, "confidence", 0.0)), 3),
+                "t": now,
+            }
+        cutoff = now - self._MAP_TARGET_TTL_S
+        for did in [k for k, v in self._target_points.items() if v["t"] < cutoff]:
+            self._target_points.pop(did, None)
+
     def build_state(self, now: float) -> dict:
         coord = self.coordinator
         frames = self.frames_getter() or {}
@@ -594,8 +638,13 @@ class WebConsole:
                 "has_stale_frame": did in frames and not fresh_video,
             })
 
+        self._update_target_points(coord, now)
+        points = [{k: v for k, v in point.items() if k != "t"} |
+                  {"age_s": round(max(0.0, now - point["t"]), 2)}
+                  for point in self._target_points.values()]
+
         map_data = {"enabled": False, "cell_m": None, "cells": [],
-                    "poses": {}, "summary": {}}
+                    "poses": {}, "summary": {}, "points": points}
         omap = getattr(coord, "map", None)
         if omap is not None:
             map_data = {
@@ -606,6 +655,7 @@ class WebConsole:
                                         round(float(v[1]), 3)]
                           for k, v in omap.poses().items()},
                 "summary": omap.summary(),
+                "points": points,
             }
 
         sensing = self.sensing
