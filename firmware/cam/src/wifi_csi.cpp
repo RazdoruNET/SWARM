@@ -49,12 +49,33 @@ bool WifiCsi::begin(uint8_t drone_id, uint8_t channel, SwarmEspNow *swarm) {
     enabled_ = true;
     last_probe_ms_ = millis() -
         (uint32_t)(((uint32_t)drone_id_ * 7u) % (uint32_t)CAM_CSI_PROBE_PERIOD_MS);
+    refreshApBssid();
+    last_bssid_ms_ = millis();
     return true;
+}
+
+void WifiCsi::refreshApBssid() {
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) {
+        return;
+    }
+    bool changed = !ap_bssid_valid_ || memcmp(ap_bssid_, ap.bssid, 6) != 0;
+    if (!changed) {
+        return;
+    }
+    portENTER_CRITICAL(&mux_);
+    memcpy(ap_bssid_, ap.bssid, 6);
+    ap_bssid_valid_ = true;
+    portEXIT_CRITICAL(&mux_);
 }
 
 void WifiCsi::poll(uint32_t now_ms) {
     if (!enabled_) {
         return;
+    }
+    if ((uint32_t)(now_ms - last_bssid_ms_) >= 1000u) {
+        last_bssid_ms_ = now_ms;
+        refreshApBssid();
     }
     if ((uint32_t)(now_ms - last_probe_ms_) < (uint32_t)CAM_CSI_PROBE_PERIOD_MS) {
         return;
@@ -97,10 +118,17 @@ void WifiCsi::handleCsi(wifi_csi_info_t *info) {
     if (info == nullptr || info->buf == nullptr || info->len < 2) {
         return;
     }
-    /* Capture CSI from any transmitter, not only known swarm peers: a lone
-     * node still receives 802.11 data/beacon frames from its AP, which is
-     * enough for motion/presence sensing. The server keys links by
-     * (rx drone_id, tx_mac) so AP and peer links stay separate. */
+    /* Keep only coherent links: the associated AP (beacons + downlink data,
+     * enough for a single node to sense motion) and known swarm peers.
+     * Promiscuous capture sees dozens of nearby MACs with 1-4 frames each,
+     * which are useless for Doppler analysis. */
+    bool is_ap = false;
+    portENTER_CRITICAL(&mux_);
+    is_ap = ap_bssid_valid_ && memcmp(info->mac, ap_bssid_, 6) == 0;
+    portEXIT_CRITICAL(&mux_);
+    if (!is_ap && (swarm_ == nullptr || !swarm_->isSwarmMac(info->mac))) {
+        return;
+    }
     uint32_t n = (uint32_t)info->len / 2u;
     if (n > SWARM_CSI_MAX_SUBCARRIERS) {
         n = SWARM_CSI_MAX_SUBCARRIERS;

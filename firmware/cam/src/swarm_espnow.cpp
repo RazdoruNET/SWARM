@@ -59,7 +59,9 @@ bool SwarmEspNow::begin(uint8_t channel, uint8_t drone_id) {
      * frames; the old two-argument ESP-NOW callback has no RSSI field. */
     wifi_promiscuous_filter_t filter;
     memset(&filter, 0, sizeof(filter));
-    filter.filter_mask = WIFI_PROMIS_FILTER_MASK_DATA;
+    /* ALL lets beacons/management frames reach the CSI engine as well; the
+     * promiscuous callback below still only consumes WIFI_PKT_DATA. */
+    filter.filter_mask = WIFI_PROMIS_FILTER_MASK_ALL;
     esp_wifi_set_promiscuous_filter(&filter);
     esp_wifi_set_promiscuous_rx_cb(&SwarmEspNow::promiscuousThunk);
     esp_wifi_set_promiscuous(true);

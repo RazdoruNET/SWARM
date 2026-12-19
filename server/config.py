@@ -234,7 +234,7 @@ class Config:
     csi_window_s: float = _env_float("SWARM_CSI_WINDOW_S", 1.5)
     csi_motion_threshold: float = _env_float("SWARM_CSI_MOTION_THRESHOLD", 0.03)
     csi_presence_timeout_s: float = _env_float("SWARM_CSI_PRESENCE_TIMEOUT_S", 3.0)
-    csi_link_timeout_s: float = _env_float("SWARM_CSI_LINK_TIMEOUT_S", 2.0)
+    csi_link_timeout_s: float = _env_float("SWARM_CSI_LINK_TIMEOUT_S", 5.0)
     csi_min_frames: int = _env_int("SWARM_CSI_MIN_FRAMES", 8)
     csi_score_interval_s: float = _env_float("SWARM_CSI_SCORE_INTERVAL_S", 0.05)
 
