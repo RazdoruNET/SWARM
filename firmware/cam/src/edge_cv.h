@@ -4,6 +4,7 @@
 
 #include "edge_cnn.h"
 #include "protocol.h"
+#include "weapon_cnn.h"
 
 /* Lightweight on-board target detector for QVGA RGB565 frames in PSRAM.
  *
@@ -11,6 +12,13 @@
  * The detector works on a 2x downsampled grid (160x120 for QVGA), finds
  * connected components and returns the centroid, area, confidence and an
  * approximate distance based on the configured target physical width.
+ *
+ * TARGET_TYPE_WEAPON_SHAPE has no colour cue, so it runs the colour-invariant
+ * 16x16 weapon CNN (weapon_cnn.h) over a sliding window instead, mirroring
+ * VisionEngine._detect_weapon_shape().  A full sweep costs far more than one
+ * camera frame, so the scan advances a few windows per call inside a time
+ * budget and reports the last completed sweep (the CAM LED alarm and the FC
+ * local guide only need a ~1 s reaction).
  */
 struct EdgeCvParams {
     uint8_t target_type = TARGET_TYPE_HSV_COLOR;
@@ -59,9 +67,30 @@ private:
     bool pixelMatches(uint8_t h, uint8_t s, uint8_t v) const;
     static void rgb565ToHsv(uint16_t px, uint8_t &h, uint8_t &s, uint8_t &v);
 
+    EdgeDetection detectWeaponRgb565(const uint8_t *buf, uint16_t width,
+                                     uint16_t height);
+    void buildWeaponScales(const uint8_t *buf, uint16_t width, uint16_t height);
+    void finishWeaponSweep(uint32_t now);
+    void resetWeaponScan();
+
     EdgeCvParams params_{};
     uint8_t *grid_ = nullptr;      /* 0 = no, 1 = candidate, 2 = visited */
     uint16_t *queue_ = nullptr;    /* BFS queue of grid indices */
     EdgeCnn cnn_;
+
+    /* Weapon sliding-window scan state. */
+    uint8_t *weapon_gray_ = nullptr;  /* 160x120 base + scaled copies */
+    uint8_t *weapon_level_[3] = {nullptr, nullptr, nullptr};
+    uint8_t weapon_level_ = 0;
+    uint16_t weapon_wx_ = 0;
+    uint16_t weapon_wy_ = 0;
+    uint8_t weapon_best_level_ = 0;
+    uint16_t weapon_best_x_ = 0;
+    uint16_t weapon_best_y_ = 0;
+    float weapon_best_prob_ = 0.0f;
+    EdgeDetection weapon_result_{};
+    uint32_t weapon_result_ms_ = 0;
+    bool weapon_have_result_ = false;
+    WeaponCnn weapon_cnn_;
     bool begun_ = false;
 };

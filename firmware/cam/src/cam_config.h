@@ -102,6 +102,9 @@
  * camera (repeated deinit/init fragments PSRAM DMA buffers and kills video).
  * Flight failsafe is handled independently by the FC (200 ms). */
 #define CAM_SERVER_LOSS_TIMEOUT_MS  5000u
+/* How long a target sighting keeps the LED alarm blinking after the last
+ * report (server flag, neighbour beacon or local EdgeCV detection). */
+#define CAM_TARGET_ALERT_HOLD_MS    700u
 #define CAM_BEACON_PERIOD_MS        66u     /* ~15 Hz */
 #define CAM_MISSION_TX_PERIOD_MS    200u    /* 5 Hz in autonomous mode */
 #define CAM_CAM_STATUS_PERIOD_MS    1000u
@@ -120,6 +123,11 @@
 #define CAM_SERVER_DEFAULT_QUALITY  50
 #define CAM_AUTONOMOUS_FPS          15
 #define CAM_AUTONOMOUS_QUALITY      12
+/* On-board weapon CNN (autonomous mode, no server): the sliding-window sweep
+ * advances inside this per-frame CPU budget and the last sweep result stays
+ * valid for CAM_WEAPON_RESULT_TTL_MS so the LED alarm does not flicker. */
+#define CAM_WEAPON_SCAN_BUDGET_MS   25u
+#define CAM_WEAPON_RESULT_TTL_MS    900u
 
 /* UART extension types used between CAM and FC (same framing as FC UART) */
 #define CAM_UART_TYPE_SWARM_BEACON  0x06u

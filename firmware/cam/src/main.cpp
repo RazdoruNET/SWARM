@@ -38,6 +38,7 @@ static portMUX_TYPE g_target_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile uint8_t g_cam_mode_request = RUN_SERVER_GUIDED;
 static volatile uint8_t g_wifi_channel = (uint8_t)CAM_WIFI_CHANNEL;
 static volatile uint32_t g_last_server_control_ms = 0;
+static volatile uint32_t g_last_target_alert_ms = 0;
 static volatile uint32_t g_dbg_rx_total = 0;
 static volatile uint32_t g_dbg_tx_telem_ok = 0;
 static volatile uint32_t g_dbg_tx_telem_fail = 0;
@@ -123,10 +124,12 @@ static void ledSet(bool on) {
 }
 
 static void updateLed(uint32_t now, bool server_fresh, bool wifi_connected,
-                      bool autonomous, bool emergency) {
+                      bool autonomous, bool emergency, bool target_alert) {
     bool on;
     if (emergency) {
         on = ((now / 50u) & 1u) != 0;          /* ~10 Hz emergency blink */
+    } else if (target_alert) {
+        on = ((now / 125u) & 1u) != 0;         /* ~4 Hz weapon alarm blink */
     } else if (!wifi_connected) {
         on = ((now / 100u) & 1u) != 0;         /* ~5 Hz Wi-Fi search blink */
     } else if (server_fresh) {
@@ -185,6 +188,20 @@ static void publishDetection(const EdgeDetection &det, uint32_t now) {
     taskENTER_CRITICAL(&g_state_mux);
     g_detection = d;
     taskEXIT_CRITICAL(&g_state_mux);
+}
+
+/* A target was sighted by the server, a swarm neighbour or our own EdgeCV:
+ * the built-in LED blinks as a weapon alarm in every mode. */
+static bool targetAlertActive(uint32_t now) {
+    const SharedDetection det = getDetection();
+    if (det.found && (uint32_t)(now - det.ms) <= CAM_TARGET_ALERT_HOLD_MS) {
+        return true;
+    }
+    const uint32_t alert_ms = g_last_target_alert_ms;
+    if (alert_ms != 0 && (uint32_t)(now - alert_ms) <= CAM_TARGET_ALERT_HOLD_MS) {
+        return true;
+    }
+    return swarm.anyNeighborTargetFound();
 }
 
 /* -------------------------------------------------------------------------- */
@@ -633,6 +650,9 @@ static void handleServerControl(const ControlPacket &ctrl,
         return; /* duplicate or replayed control packet */
     }
     g_last_server_control_ms = rx_ms;
+    if ((ctrl.flags & CTRL_FLAG_TARGET_FOUND) != 0) {
+        g_last_target_alert_ms = rx_ms;
+    }
     uart.sendControl(ctrl);
 
     if (!via_relay && auth_tag != nullptr &&
@@ -710,6 +730,9 @@ static void handleServerDatagram(const uint8_t *buf, int len) {
         g_mission_target = target;
         g_have_target = true;
         taskEXIT_CRITICAL(&g_target_mux);
+        if ((target.flags & TARGET_CFG_FLAG_TARGET_ALERT) != 0) {
+            g_last_target_alert_ms = millis();
+        }
         ++g_target_version;
         uart.sendMissionTarget(target);
     }
@@ -1191,7 +1214,7 @@ static void netTaskLoop(void *arg) {
 
         /* ---- LED status ---- */
         updateLed(now, server_ok, WiFi.status() == WL_CONNECTED,
-                  autonomous, emergency);
+                  autonomous, emergency, targetAlertActive(now));
     }
 }
 

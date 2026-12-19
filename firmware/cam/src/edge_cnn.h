@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #include "edge_cnn_data.h"
+#include "tiny_cnn.h"
 
 /* Tiny convolutional white-flag classifier for the ESP32-CAM.
  *
@@ -31,5 +32,6 @@ public:
                       uint16_t bx, uint16_t by, uint16_t bw, uint16_t bh);
 
 private:
+    TinyCnnWeights weights() const;
     float *work_ = nullptr;
 };

@@ -3,25 +3,21 @@
 #include <math.h>
 #include <string.h>
 
+#include "tiny_cnn.h"
+
 #ifdef ESP_PLATFORM
 #include <esp_heap_caps.h>
 #else
 #include <stdlib.h>
 #endif
 
+static_assert(EDGE_CNN_INPUT_SIZE == kTinyCnnInput, "exported input size mismatch");
+static_assert(EDGE_CNN_CONV1_OUT == kTinyCnnConv1Out, "exported conv1 width mismatch");
+static_assert(EDGE_CNN_CONV2_OUT == kTinyCnnConv2Out, "exported conv2 width mismatch");
+static_assert(EDGE_CNN_FEATURE_COUNT == kTinyCnnPool2Flat, "exported dense size mismatch");
+
 namespace {
-constexpr int kIn = EDGE_CNN_INPUT_SIZE;
-constexpr int kHalf = kIn / 2;
-constexpr int kQuarter = kIn / 4;
-constexpr int kC1 = EDGE_CNN_CONV1_OUT;
-constexpr int kC2 = EDGE_CNN_CONV2_OUT;
-constexpr int kConv1Flat = kIn * kIn * kC1;
-constexpr int kPool1Flat = kHalf * kHalf * kC1;
-constexpr int kConv2Flat = kHalf * kHalf * kC2;
-constexpr int kPool2Flat = kQuarter * kQuarter * kC2;
-static_assert(kConv2Flat <= kConv1Flat, "conv2 buffer must fit in conv1");
-static_assert(kPool2Flat <= kPool1Flat, "pool2 buffer must fit in pool1");
-constexpr int kWorkFloats = kConv1Flat + kPool1Flat;
+constexpr int kIn = kTinyCnnInput;
 
 inline int clampInt(int v, int lo, int hi) {
     return v < lo ? lo : (v > hi ? hi : v);
@@ -41,7 +37,7 @@ bool EdgeCnn::begin() {
     if (work_ != nullptr) {
         return true;
     }
-    const size_t bytes = (size_t)kWorkFloats * sizeof(float);
+    const size_t bytes = (size_t)kTinyCnnWorkFloats * sizeof(float);
 #ifdef ESP_PLATFORM
     work_ = (float *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (work_ == nullptr) {
@@ -65,101 +61,27 @@ void EdgeCnn::end() {
     work_ = nullptr;
 }
 
+TinyCnnWeights EdgeCnn::weights() const {
+    TinyCnnWeights w;
+    w.conv1w = &kEdgeCnnConv1W[0][0][0][0];
+    w.conv1b = kEdgeCnnConv1B;
+    w.conv2w = &kEdgeCnnConv2W[0][0][0][0];
+    w.conv2b = kEdgeCnnConv2B;
+    w.dense_w = kEdgeCnnDenseW;
+    w.dense_b = EDGE_CNN_DENSE_B;
+    return w;
+}
+
 float EdgeCnn::scoreGray(const uint8_t *gray16x16) {
     if (work_ == nullptr || gray16x16 == nullptr) {
         return -1.0f;
     }
-    float input[kIn * kIn];
-    for (int i = 0; i < kIn * kIn; ++i) {
+    float input[kTinyCnnInput * kTinyCnnInput];
+    for (int i = 0; i < kTinyCnnInput * kTinyCnnInput; ++i) {
         input[i] = ((float)gray16x16[i] * (1.0f / 255.0f) - kEdgeCnnMean[i]) /
                    kEdgeCnnStd[i];
     }
-
-    float *conv = work_;
-    float *pool = work_ + kConv1Flat;
-
-    /* conv1 + ReLU -> conv[c1][y][x] */
-    for (int oc = 0; oc < kC1; ++oc) {
-        for (int y = 0; y < kIn; ++y) {
-            for (int x = 0; x < kIn; ++x) {
-                float acc = kEdgeCnnConv1B[oc];
-                for (int ky = 0; ky < 3; ++ky) {
-                    const int iy = y + ky - 1;
-                    if (iy < 0 || iy >= kIn) continue;
-                    for (int kx = 0; kx < 3; ++kx) {
-                        const int ix = x + kx - 1;
-                        if (ix < 0 || ix >= kIn) continue;
-                        acc += kEdgeCnnConv1W[oc][0][ky][kx] * input[iy * kIn + ix];
-                    }
-                }
-                conv[(oc * kIn + y) * kIn + x] = acc > 0.0f ? acc : 0.0f;
-            }
-        }
-    }
-
-    /* 2x2 maxpool -> pool[c1][y][x], 8x8 */
-    for (int oc = 0; oc < kC1; ++oc) {
-        for (int y = 0; y < kHalf; ++y) {
-            for (int x = 0; x < kHalf; ++x) {
-                float best = -1e30f;
-                for (int j = 0; j < 2; ++j) {
-                    for (int i = 0; i < 2; ++i) {
-                        const float v = conv[(oc * kIn + (y * 2 + j)) * kIn +
-                                             (x * 2 + i)];
-                        if (v > best) best = v;
-                    }
-                }
-                pool[(oc * kHalf + y) * kHalf + x] = best;
-            }
-        }
-    }
-
-    /* conv2 + ReLU -> conv[c2][y][x], 8x8 (reusing conv buffer) */
-    for (int oc = 0; oc < kC2; ++oc) {
-        for (int y = 0; y < kHalf; ++y) {
-            for (int x = 0; x < kHalf; ++x) {
-                float acc = kEdgeCnnConv2B[oc];
-                for (int ic = 0; ic < kC1; ++ic) {
-                    for (int ky = 0; ky < 3; ++ky) {
-                        const int iy = y + ky - 1;
-                        if (iy < 0 || iy >= kHalf) continue;
-                        for (int kx = 0; kx < 3; ++kx) {
-                            const int ix = x + kx - 1;
-                            if (ix < 0 || ix >= kHalf) continue;
-                            acc += kEdgeCnnConv2W[oc][ic][ky][kx] *
-                                   pool[(ic * kHalf + iy) * kHalf + ix];
-                        }
-                    }
-                }
-                conv[(oc * kHalf + y) * kHalf + x] = acc > 0.0f ? acc : 0.0f;
-            }
-        }
-    }
-
-    /* 2x2 maxpool -> pool[c2][y][x], 4x4 (reusing pool buffer) */
-    for (int oc = 0; oc < kC2; ++oc) {
-        for (int y = 0; y < kQuarter; ++y) {
-            for (int x = 0; x < kQuarter; ++x) {
-                float best = -1e30f;
-                for (int j = 0; j < 2; ++j) {
-                    for (int i = 0; i < 2; ++i) {
-                        const float v = conv[(oc * kHalf + (y * 2 + j)) * kHalf +
-                                             (x * 2 + i)];
-                        if (v > best) best = v;
-                    }
-                }
-                pool[(oc * kQuarter + y) * kQuarter + x] = best;
-            }
-        }
-    }
-
-    float logit = EDGE_CNN_DENSE_B;
-    for (int i = 0; i < kPool2Flat; ++i) {
-        logit += kEdgeCnnDenseW[i] * pool[i];
-    }
-    if (logit > 30.0f) return 1.0f;
-    if (logit < -30.0f) return 0.0f;
-    return 1.0f / (1.0f + expf(-logit));
+    return tinyCnnForward(weights(), input, work_);
 }
 
 float EdgeCnn::scoreRgb565(const uint8_t *buf, uint16_t width, uint16_t height,

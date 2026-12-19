@@ -169,6 +169,8 @@ extern "C" {
 #define TARGET_CFG_FLAG_GRID_SEARCH   0x02u
 #define TARGET_CFG_FLAG_MAPPING       0x04u  /* pre-deployment mapping sweep */
 #define TARGET_CFG_FLAG_RECON         0x08u  /* recon-request phase */
+/* Server currently sees a target: the CAM blinks its LED as a weapon alarm. */
+#define TARGET_CFG_FLAG_TARGET_ALERT  0x10u
 
 /* UART framing: 0xAA 0x55 | type(1) | len(2 LE) | payload | crc16(2 LE) */
 #define SWARM_UART_SYNC0              0xAAu

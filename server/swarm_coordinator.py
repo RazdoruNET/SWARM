@@ -40,6 +40,7 @@ from protocol import (
     CTRL_FLAG_ALT_HOLD,
     CTRL_FLAG_ESTOP,
     CTRL_FLAG_TARGET_FOUND,
+    TARGET_CFG_FLAG_TARGET_ALERT,
 )
 
 try:
@@ -151,6 +152,7 @@ class DroneState:
     last_cam_config_time: float = 0.0
     last_cam_config_sig: int = -1
     last_mission_time: float = 0.0
+    last_mission_alert: int = -1
 
     pids: Dict[str, Pid] = field(default_factory=dict)
 
@@ -795,10 +797,15 @@ class SwarmCoordinator:
 
     def _send_mission_target(self, d: DroneState, now: float) -> None:
         pkt = self.cfg.build_mission_target(d.drone_id)
+        alert = self.shared_contact_active(now)
+        if alert:
+            # Keeps the CAM weapon alarm alive in phases that send no control.
+            pkt.flags |= TARGET_CFG_FLAG_TARGET_ALERT
         pkt.seq = d.mission_seq
         pkt.timestamp_ms = int(now * 1000.0) & 0xFFFFFFFF
         d.mission_seq = (d.mission_seq + 1) & 0xFFFF
         d.last_mission_time = now
+        d.last_mission_alert = int(alert)
         self._send(d, pkt)
 
     def tick(self, now: Optional[float] = None) -> None:
@@ -818,8 +825,10 @@ class SwarmCoordinator:
                 continue
 
             # Sync the autonomous mission target and camera traffic policy.
+            alert_sig = int(self.shared_contact_active(now))
             if (d.last_mission_time == 0.0 or
-                    (now - d.last_mission_time) >= self.cfg.mission_sync_period_s):
+                    (now - d.last_mission_time) >= self.cfg.mission_sync_period_s or
+                    d.last_mission_alert != alert_sig):
                 self._send_mission_target(d, now)
             tracking_sig = int(d.drone_id == self.active_tracker_id and d.target_found
                                and not d.force_autonomous)
@@ -837,8 +846,13 @@ class SwarmCoordinator:
                 self._send_control(d, now, CTRL_FLAG_ESTOP, 0, 0, 0, 0)
                 continue
 
+            # Shared vision: every drone knows the swarm sees a target.  The
+            # flag rides on every phase so the CAM can blink its weapon alarm
+            # LED even while the unit sits disarmed on the bench.
+            alert_flag = CTRL_FLAG_TARGET_FOUND if self.shared_contact_active(now) else 0
+
             if d.phase in ("DISARMED", "RELEASE"):
-                flags = 0
+                flags = alert_flag
                 if d.estop_pulse_left > 0:
                     flags |= CTRL_FLAG_ESTOP
                     d.estop_pulse_left -= 1
@@ -852,7 +866,7 @@ class SwarmCoordinator:
 
             if d.phase == "ARMING":
                 # FC requires >=10 ARM packets with throttle < 50.
-                self._send_control(d, now, CTRL_FLAG_ARM, 0, 0, 0,
+                self._send_control(d, now, CTRL_FLAG_ARM | alert_flag, 0, 0, 0,
                                    float(self.cfg.arm_throttle_limit))
                 d.phase_left -= 1
                 if d.phase_left <= 0:
@@ -875,18 +889,15 @@ class SwarmCoordinator:
                     log.info("Drone %d LANDED / DISARMED", d.drone_id)
                     continue
                 throttle = max(0.0, d.landing_throttle)
-                flags = CTRL_FLAG_ARM | CTRL_FLAG_ALT_HOLD
+                flags = CTRL_FLAG_ARM | CTRL_FLAG_ALT_HOLD | alert_flag
                 self._send_control(d, now, flags, 0, 0, 0, throttle)
                 continue
 
             if d.phase == "ARMED":
                 roll_f, pitch_f, yaw_f, throttle = self._compute_guidance(d, now, dt)
-                flags = CTRL_FLAG_ARM | CTRL_FLAG_ALT_HOLD
+                flags = CTRL_FLAG_ARM | CTRL_FLAG_ALT_HOLD | alert_flag
                 if self.cfg.control_angle_mode:
                     flags |= CTRL_FLAG_ANGLE_MODE
-                if self.shared_contact_active(now):
-                    # Shared vision: every drone knows a swarm mate sees a target.
-                    flags |= CTRL_FLAG_TARGET_FOUND
                 self._send_control(d, now, flags, roll_f, pitch_f, yaw_f, throttle)
 
     def status_summary(self, now: Optional[float] = None) -> Dict[int, Dict[str, object]]:
