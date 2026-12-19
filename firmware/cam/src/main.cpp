@@ -557,7 +557,11 @@ static void videoTxTaskLoop(void *arg) {
 /* -------------------------------------------------------------------------- */
 
 static bool controlSeqIsNew(uint16_t seq) {
-    if (!g_have_ctrl_seq) {
+    /* Accept a fresh sequence after server restart/silence: the new server
+     * starts seq at 0, which could otherwise look older than the previous
+     * session for a long time. */
+    if (!g_have_ctrl_seq ||
+        (uint32_t)(millis() - g_last_server_control_ms) > 1000u) {
         g_have_ctrl_seq = true;
         g_last_ctrl_seq = seq;
         return true;

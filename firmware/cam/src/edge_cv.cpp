@@ -128,6 +128,9 @@ bool EdgeCv::pixelMatches(uint8_t h, uint8_t s, uint8_t v) const {
     default:
         /* Brightness/contrast based patterns: only V range is enforced. */
         return true;
+    case TARGET_TYPE_WEAPON_SHAPE:
+        /* Colour-invariant weapon silhouettes are classified on the server. */
+        return false;
     }
 }
 

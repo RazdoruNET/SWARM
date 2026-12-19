@@ -612,5 +612,15 @@ python export_to_firmware.py               # writes headers + manifest, verifies
   (server: `SWARM_TARGET_TYPE=cnn_flag`, which defaults the HSV window to the
   achromatic white mask). If the model is missing/disabled the detector falls
   back to the plain HSV path.
+- Colour-invariant weapon detector: `train_weapon_cnn.py` trains a 16x16
+  grayscale silhouette CNN on randomly painted weapon shapes
+  (`models/weapon_cnn.npz`). The server uses it with
+  `SWARM_TARGET_TYPE=weapon` (`TARGET_TYPE_WEAPON_SHAPE = 5`): frames are
+  converted to grayscale, scanned with 16x16 sliding windows and each window
+  is per-crop normalized, so paint colour/lighting does not matter. In the web
+  console use **＋ Есть оружие** / **－ Нет оружия** to save the current frame
+  with the active detection bbox into `models/weapon_feedback/`; then fine-tune
+  on real captures with
+  `python train_weapon_cnn.py --feedback-dir models/weapon_feedback --init-model models/weapon_cnn.npz`.
 - Manifest: `sim/models/export/deploy_manifest.json` (git-ignored).
 - Details, feature table and transfer caveats: see [`docs/SIMULATION_AND_TRAINING.md`](../docs/SIMULATION_AND_TRAINING.md) §4.5.
