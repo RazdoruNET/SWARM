@@ -812,7 +812,7 @@ static void netTaskLoop(void *arg) {
 
     for (;;) {
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(CAM_NET_TICK_MS));
-        const uint32_t now = millis();
+        uint32_t now = millis();
 
         /* ---- Receive server UDP datagrams ---- */
         uint8_t rxbuf[1600];
@@ -830,6 +830,11 @@ static void netTaskLoop(void *arg) {
                xQueueReceive(g_relay_ctrl_queue, &relay_msg, 0) == pdTRUE) {
             handleServerControl(relay_msg.pkt, nullptr, relay_msg.rx_ms, true);
         }
+        /* handleServerDatagram stamps g_last_server_control_ms with millis()
+         * during the receive loop; refresh now so the unsigned age check
+         * below never underflows (which caused SERVER_GUIDED/AUTONOMOUS
+         * mode flapping and camera re-init, killing the video FPS). */
+        now = millis();
 
         /* ---- UART frames from flight controller ---- */
         UartFrameMsg uart_msg;
