@@ -942,6 +942,8 @@ static void netTaskLoop(void *arg) {
     uint16_t cam_status_seq = 0;
     uint8_t last_mode = 0xFF;
     bool server_fresh = false;
+    bool had_server = false;
+    bool dead_hand_latched = false;
     bool ir_link_active = false;
     bool had_rf_peer = false;
     uint32_t rf_restore_since_ms = 0;
@@ -1029,6 +1031,12 @@ static void netTaskLoop(void *arg) {
             (g_last_server_control_ms != 0) &&
             ((uint32_t)(now - g_last_server_control_ms) <= CAM_SERVER_LOSS_TIMEOUT_MS);
         server_fresh = server_ok;
+        if (server_ok) {
+            had_server = true;
+        } else if (had_server && !dead_hand_latched) {
+            dead_hand_latched = true;
+            Serial.println("[DEAD-HAND] mothership link lost -> latched");
+        }
         const uint8_t req_mode = server_ok ? RUN_SERVER_GUIDED : RUN_AUTONOMOUS;
         if (req_mode != g_cam_mode_request) {
             g_cam_mode_request = req_mode;
@@ -1134,6 +1142,9 @@ static void netTaskLoop(void *arg) {
         /* ---- Publish swarm local state + beacons (10-20 Hz) ---- */
         SwarmLocalState local =
             buildSwarmLocalState(server_ok, autonomous, emergency, now);
+        if (dead_hand_latched) {
+            local.beacon_flags |= BEACON_FLAG_DEAD_HAND;
+        }
         if (ir_link_active) {
             local.beacon_flags |= BEACON_FLAG_IR_LINK;
             local.mission_mode_flags |= MISSION_FLAG_IR_LINK;

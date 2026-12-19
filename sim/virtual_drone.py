@@ -2057,8 +2057,6 @@ class VirtualDrone:
         self.touching_wall = False
         self.battery_used_mah = 0.0
         self.battery_mv = self.battery_full_mv
-        self.battery_policy = SWARM_BATTERY_POLICY_RETURN_TO_CHARGE
-        self.charging = False
         self.last_tof_time = -1e9
         self.last_control_latency_ms = 0.0
         self.payload_run = False

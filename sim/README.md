@@ -176,8 +176,9 @@ no central guidance, using only onboard sensors and ESP-NOW:
   - **attack-first DRT layer** (`resilient_tasking.py`): per-drone signed
     `MissionLease` (epoch/sector/backup sector/altitude layer/TTL), hysteresis
     degradation levels `D0..D4`, FSM `EXECUTE_TASK → ENGAGE →
-    SEARCH_LOST_TARGET` with `EVADE` overlay.  Low battery is a "last pass"
-    (`D3`) and never a combat RTB; only a physically incapable airframe (`D4`)
+    SEARCH_LOST_TARGET` with `EVADE` overlay.  Low battery defaults to
+    `RETURN_TO_CHARGE` (`RTB`/`CHARGE`); operator lease override `LAST_PASS`
+    keeps attacking (`D3`). Only a physically incapable airframe (`D4`)
     lands.  When the 2.4 GHz band is jammed, `SwarmRadio.resilient_link_ok`
     falls back to IR line-of-sight for swarm messages; the sector of a lost
     drone is taken over by the next healthy drone in a deterministic ring;

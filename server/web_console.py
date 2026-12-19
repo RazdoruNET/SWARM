@@ -721,9 +721,9 @@ class WebConsole:
                 "vision_mode": getattr(self.cfg, "vision_mode", "classic"),
                 "classic_mode": getattr(self.cfg, "classic_mode", "hsv"),
                 "target_type": int(getattr(self.cfg, "target_type", 0)),
-                "battery_policy": int(getattr(coord, "battery_policy", lambda: 0)())
-                                  if callable(getattr(coord, "battery_policy", None))
-                                  else int(getattr(self.cfg, "battery_policy", 0)),
+                "battery_policy": (int(coord.battery_policy())
+                                   if callable(getattr(coord, "battery_policy", None))
+                                   else int(getattr(self.cfg, "battery_policy", 0))),
                 "map_enabled": bool(getattr(self.cfg, "map_enabled", False)),
                 "csi_enabled": bool(getattr(self.cfg, "csi_enabled", False)),
                 "web_port": int(getattr(self.cfg, "web_port", 8080)),

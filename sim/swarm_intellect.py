@@ -982,7 +982,7 @@ class SwarmMind:
                     self.mode[did] = "CHARGE"
                 else:
                     self.mode[did] = "RTB"
-                    if self.stats.get("rtb", 0) >= 0 and self._rtb_counted.get(did) != policy:
+                    if self._rtb_counted.get(did) != policy:
                         self.stats["rtb"] += 1
                         self._rtb_counted[did] = policy
                 continue
