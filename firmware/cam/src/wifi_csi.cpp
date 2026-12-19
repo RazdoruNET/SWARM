@@ -97,6 +97,7 @@ void WifiCsi::handleCsi(wifi_csi_info_t *info) {
     if (info == nullptr || info->buf == nullptr || info->len < 2) {
         return;
     }
+    return; /* TEMP debug: isolate CSI driver load vs callback work */
     /* Capture CSI from every transmitter: a lone node mostly sees AP beacons
      * and downlink data from the server, and a second swarm node shows up as
      * its own link. Sparse ambient links are filtered server-side. */
