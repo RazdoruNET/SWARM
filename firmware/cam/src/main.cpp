@@ -37,6 +37,7 @@ static portMUX_TYPE g_target_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static volatile uint8_t g_cam_mode_request = RUN_SERVER_GUIDED;
 static volatile uint32_t g_last_server_control_ms = 0;
+static volatile uint32_t g_dbg_rx_total = 0;
 
 static CamConfigPacket g_cam_cfg;
 static volatile uint32_t g_config_version = 1;
@@ -822,6 +823,7 @@ static void netTaskLoop(void *arg) {
             if (n <= 0) {
                 break;
             }
+            ++g_dbg_rx_total;
             handleServerDatagram(rxbuf, n);
         }
 
@@ -1082,6 +1084,20 @@ static void netTaskLoop(void *arg) {
             }
         }
 #endif
+
+        {
+            static uint32_t last_dbg_ms = 0;
+            static uint32_t last_rx_count = 0;
+            if ((uint32_t)(now - last_dbg_ms) >= 1000u) {
+                last_dbg_ms = now;
+                Serial.printf("[LINK] ctrl_age=%lu rx=%lu/%lu mode=%s\n",
+                              (unsigned long)(now - g_last_server_control_ms),
+                              (unsigned long)g_dbg_rx_total,
+                              (unsigned long)(g_dbg_rx_total - last_rx_count),
+                              server_ok ? "SERVER_GUIDED" : "AUTONOMOUS");
+                last_rx_count = g_dbg_rx_total;
+            }
+        }
 
         /* ---- LED status ---- */
         updateLed(now, server_ok, WiFi.status() == WL_CONNECTED,
