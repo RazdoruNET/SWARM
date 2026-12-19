@@ -29,6 +29,7 @@ extern "C" {
 #define SWARM_SIM_OPPONENTS_MAX       32u
 #define SWARM_MAGIC_CSI               0x53574349UL  /* "SWCI" CSI sensing frame */
 #define SWARM_MAGIC_CSI_PROBE         0x53575052UL  /* "SWPR" ESP-NOW CSI probe */
+#define SWARM_MAGIC_MAG_DETECT        0x53574D44UL  /* "SWMD" inductive magnetic detector */
 
 #define SWARM_UDP_PORT_VIDEO          5600u
 #define SWARM_UDP_PORT_TELEM          5601u
@@ -177,6 +178,7 @@ extern "C" {
 #define SWARM_UART_TYPE_MISSION_TARGET 0x05u
 #define SWARM_UART_TYPE_SWARM_BEACON  0x06u  /* CAM -> FC: neighbour beacon */
 #define SWARM_UART_TYPE_SWARM_MISSION 0x07u  /* CAM -> FC: shared target vector */
+#define SWARM_UART_TYPE_MAG_DETECT    0x08u  /* inductive detector -> main controller */
 #define SWARM_UART_MAX_PAYLOAD        128u
 #define SWARM_UART_FRAME_MAX          (5u + SWARM_UART_MAX_PAYLOAD + 2u)
 
@@ -389,6 +391,34 @@ typedef struct SWARM_PACKED {                    /* 10 bytes, ESP-NOW probe */
     uint16_t crc16;          /* over bytes [0..7] */
 } WifiCsiProbePacket;
 
+/* Inductive magnetic detector telemetry packet (400-4000 Hz signature).
+ * Sent as SWARM_UART_TYPE_MAG_DETECT over the dedicated UART link. */
+#define SWARM_MAG_DETECT_FLAG_ALERT       0x01u
+#define SWARM_MAG_DETECT_FLAG_TRACK_VALID 0x02u
+#define SWARM_MAG_DETECT_FLAG_HARMONIC    0x04u
+#define SWARM_MAG_DETECT_FLAG_SATURATED   0x08u
+
+#define SWARM_MAG_DETECT_TREND_UNKNOWN     0u
+#define SWARM_MAG_DETECT_TREND_STABLE      1u
+#define SWARM_MAG_DETECT_TREND_APPROACHING 2u
+#define SWARM_MAG_DETECT_TREND_RECEDING    3u
+
+typedef struct SWARM_PACKED {                    /* 26 bytes */
+    uint32_t magic;            /* SWARM_MAGIC_MAG_DETECT */
+    uint8_t  version;
+    uint8_t  flags;            /* SWARM_MAG_DETECT_FLAG_* */
+    uint8_t  trend;            /* SWARM_MAG_DETECT_TREND_* */
+    uint8_t  confidence;       /* 0..100 % */
+    uint16_t seq;
+    uint32_t timestamp_ms;     /* detector uptime */
+    uint16_t peak_freq_hz;     /* dominant peak, 400..4000 Hz */
+    int16_t  snr_db_x10;       /* peak / median noise floor, 0.1 dB */
+    int16_t  amplitude_db_x10; /* peak amplitude, dBFS x10 */
+    int16_t  noise_floor_db_x10;
+    uint16_t peak_raw;         /* normalized amplitude in ADC counts */
+    uint16_t crc16;            /* over bytes [0..23] */
+} MagDetectPacket;
+
 /* -------------------------------------------------------------------------- */
 /*  Compile-time contract checks                                              */
 /* -------------------------------------------------------------------------- */
@@ -413,6 +443,8 @@ SWARM_STATIC_ASSERT(offsetof(SwarmIrFrame, crc16) == 58, "SwarmIrFrame CRC offse
 SWARM_STATIC_ASSERT(sizeof(WifiCsiPacket) == 154, "WifiCsiPacket must be 154 bytes");
 SWARM_STATIC_ASSERT(offsetof(WifiCsiPacket, crc16) == 152, "WifiCsiPacket CRC offset");
 SWARM_STATIC_ASSERT(sizeof(WifiCsiProbePacket) == 10, "WifiCsiProbePacket must be 10 bytes");
+SWARM_STATIC_ASSERT(sizeof(MagDetectPacket) == 26, "MagDetectPacket must be 26 bytes");
+SWARM_STATIC_ASSERT(offsetof(MagDetectPacket, crc16) == 24, "MagDetectPacket CRC offset");
 
 /* -------------------------------------------------------------------------- */
 /*  CRC16-CCITT (poly 0x1021, init 0xFFFF, no final xor)                      */
@@ -567,6 +599,11 @@ static inline int swarm_validate_csi(const WifiCsiPacket *p) {
 static inline int swarm_validate_csi_probe(const WifiCsiProbePacket *p) {
     return p->magic == SWARM_MAGIC_CSI_PROBE && p->version == SWARM_VERSION &&
            p->crc16 == swarm_crc16_prefix(p, offsetof(WifiCsiProbePacket, crc16));
+}
+
+static inline int swarm_validate_mag_detect(const MagDetectPacket *p) {
+    return p->magic == SWARM_MAGIC_MAG_DETECT && p->version == SWARM_VERSION &&
+           p->crc16 == swarm_crc16_prefix(p, offsetof(MagDetectPacket, crc16));
 }
 
 #ifdef __cplusplus
