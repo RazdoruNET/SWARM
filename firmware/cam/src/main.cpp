@@ -1225,7 +1225,7 @@ static void netTaskLoop(void *arg) {
                 last_dbg_ms = now;
                 Serial.printf("[LINK] ctrl_age=%lu rx=%lu/%lu mode=%s "
                               "telem=%lu/%lu video=%lu/%lu csi=%lu/%lu "
-                              "cap=%lu drop=%lu\n",
+                              "cap=%lu drop=%lu alert=%d\n",
                               (unsigned long)(now - g_last_server_control_ms),
                               (unsigned long)g_dbg_rx_total,
                               (unsigned long)(g_dbg_rx_total - last_rx_count),
@@ -1237,7 +1237,8 @@ static void netTaskLoop(void *arg) {
                               (unsigned long)g_dbg_tx_csi_ok,
                               (unsigned long)g_dbg_tx_csi_fail,
                               (unsigned long)cam.capturedFrames(),
-                              (unsigned long)cam.droppedFrames());
+                              (unsigned long)cam.droppedFrames(),
+                              (int)targetAlertActive(now));
                 wifi_ps_type_t ps = WIFI_PS_MIN_MODEM;
                 esp_wifi_get_ps(&ps);
                 Serial.printf("[LINK] vlen=%lu gap=%lu heap=%lu ps=%d rssi=%d\n",

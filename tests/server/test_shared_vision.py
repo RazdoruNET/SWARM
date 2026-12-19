@@ -19,8 +19,11 @@ import config as config_module  # noqa: E402
 from protocol import (  # noqa: E402
     CTRL_FLAG_TARGET_FOUND,
     SWARM_MAGIC_CTRL,
+    SWARM_MAGIC_MISSION_TARGET,
     SWARM_STATE_ARMED,
+    TARGET_CFG_FLAG_TARGET_ALERT,
     ControlPacket,
+    MissionTargetPacket,
 )
 from swarm_coordinator import SwarmCoordinator  # noqa: E402
 from occupancy_map import OccupancyMap  # noqa: E402
@@ -70,6 +73,41 @@ class SharedContactTests(unittest.TestCase):
         for did, flags in flags_by_drone.items():
             self.assertTrue(flags & CTRL_FLAG_TARGET_FOUND,
                             f"drone {did} did not receive shared TARGET_FOUND")
+
+    def test_disarmed_drone_is_told_about_the_contact(self):
+        """The CAM LED alarm must blink on the bench too (DISARMED phase)."""
+        now = time.monotonic()
+        cfg = config_module.Config()
+        coord = SwarmCoordinator(cfg)
+        sent = []
+        coord.send_datagram = lambda ip, data: sent.append((ip, data))
+        d = coord._ensure_drone(1, "10.0.0.11")
+        d.ip = "10.0.0.11"
+        d.last_packet_time = now
+        d.last_telemetry_time = now
+        d.last_mission_time = now
+        d.last_cam_config_time = now
+        d.phase = "DISARMED"
+        coord.update_detection(
+            1, TargetDetection(found=True, confidence=0.8), now)
+
+        sent.clear()
+        coord.tick(now + 0.01)
+        control_flags = []
+        mission_flags = []
+        for _ip, data in sent:
+            if len(data) < 24:
+                continue
+            magic = int.from_bytes(data[:4], "little")
+            if magic == SWARM_MAGIC_CTRL:
+                control_flags.append(ControlPacket.unpack(data[:24]).flags)
+            elif magic == SWARM_MAGIC_MISSION_TARGET:
+                mission_flags.append(MissionTargetPacket.unpack(data[:32]).flags)
+        self.assertTrue(control_flags, "no control packet while disarmed")
+        self.assertTrue(any(f & CTRL_FLAG_TARGET_FOUND for f in control_flags))
+        self.assertTrue(mission_flags, "mission target not resent on alert change")
+        self.assertTrue(any(f & TARGET_CFG_FLAG_TARGET_ALERT
+                            for f in mission_flags))
 
     def test_shared_contact_expires(self):
         now = time.monotonic()

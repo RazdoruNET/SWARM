@@ -166,7 +166,12 @@ class VisionEngine:
             for wy in range(0, target_h - 16 + 1, stride):
                 for wx in range(0, target_w - 16 + 1, stride):
                     win = resized[wy:wy + 16, wx:wx + 16]
-                    win = (win - float(win.mean())) / (float(win.std()) + 1e-6)
+                    std = float(win.std())
+                    if std < (1.0 / 255.0):
+                        # A flat patch normalizes to all zeros, which the CNN
+                        # scores as a weapon; a blank wall must not fire.
+                        continue
+                    win = (win - float(win.mean())) / (std + 1e-6)
                     win_list.append(win.reshape(-1))
                     coords.append((wx, wy))
             if not win_list:

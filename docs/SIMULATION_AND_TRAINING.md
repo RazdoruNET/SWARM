@@ -255,7 +255,7 @@ python sim_runner.py --drones 3 --maze labyrinth_1 --headless --duration 60 \
 Система зрения двухуровневая:
 
 1. **Сервер (`server/vision_engine.py`)** — основной трекер: `classic` (HSV/ArUco) или `yolo` (YOLOv8n / YOLO11n); получает VGA/JPEG, отдаёт `err_x/err_y`, bbox, confidence, distance.
-2. **Борт (`firmware/cam/src/edge_cv.cpp`)** — резервный детектор на ESP32-CAM по `MissionTargetPacket`; работает на QVGA RGB565 в PSRAM, нужен при обрыве связи с сервером. При `target_type = TARGET_TYPE_CNN_FLAG (4)` кандидаты дополнительно проверяются маленькой CNN (`edge_cnn.cpp`), иначе используется прежний HSV-путь.
+2. **Борт (`firmware/cam/src/edge_cv.cpp`)** — резервный детектор на ESP32-CAM по `MissionTargetPacket`; работает на QVGA RGB565 в PSRAM, нужен при обрыве связи с сервером. При `target_type = TARGET_TYPE_CNN_FLAG (4)` кандидаты дополнительно проверяются маленькой CNN (`edge_cnn.cpp`), при `target_type = TARGET_TYPE_WEAPON_SHAPE (5)` включается скользящее окно 16×16 с CNN силуэта оружия (`weapon_cnn.cpp`), иначе используется прежний HSV-путь.
 
 ### 2.1 Сбор синтетического датасета из 3D-сцен
 
@@ -551,6 +551,25 @@ python train_cnn_vision.py --samples 1200 --epochs 40 --dataset /tmp/flag_crops.
 cd ../tools
 python export_cnn_to_firmware.py   # пишет edge_cnn_data.h + хост-сверка C++/numpy
 ```
+
+#### Бортовая CNN силуэта оружия (`weapon_cnn.cpp`, `TARGET_TYPE_WEAPON_SHAPE`)
+
+Оружие не имеет цветового признака, поэтому HSV-путь для него отключён и вместо него работает то же скользящее окно 16×16, что и на сервере (`VisionEngine._detect_weapon_shape`): кадр QVGA RGB565 → grayscale **160×120** → три масштаба **32×24 / 64×48 / 96×72** (окно 16 px покрывает ~12–40 %, ~6–20 % и ~4–13 % ширины кадра) → окно нормализуется zero-mean/unit-variance уже внутри `WeaponCnn::scoreGray` (поэтому цвет и яркость не влияют) → та же архитектура `conv3×3 1→8 → pool → conv3×3 8→16 → pool → dense 256→1 → sigmoid`, порог `max(WEAPON_CNN_THRESHOLD, min(0.95, min_confidence/100))` (как на сервере).
+
+Стоимость: один инференс ≈12 мс на ESP32 FPU (≈90k MAC), поэтому полный проход (38 окон, шаг = пол-окна) идёт **инкрементально**: за один кадр в пределах `CAM_WEAPON_SCAN_BUDGET_MS` (40 мс) оценивается 2–3 окна, base- и level-буферы перестраиваются один раз на масштаб за проход. Полный проход ≈1,5–2 с, результат держится `CAM_WEAPON_RESULT_TTL_MS` (1800 мс). Плоские окна (`var < 1`) пропускаются — они нормализуются в нули, которые CNN ошибочно оценивает как оружие (та же защита есть и на сервере). Найденный bbox/центр/дистанция публикуются как обычный `EdgeDetection` → уходят в `MissionTargetPacket`-логику локального наведения FC и в LED-тревогу CAM.
+
+Веса: `cd tools && python export_cnn_to_firmware.py --kind weapon` (пишет `firmware/cam/include/weapon_cnn_data.h` и сверяет `WeaponCnn::scoreGray` с numpy).
+
+#### LED-тревога CAM (`main.cpp`, `CAM_LED_GPIO 33`)
+
+Встроенный светодиод CAM (active-low) мигает **~4 Гц**, когда борт «видит цель» в любом режиме:
+
+- сервер прислал `CTRL_FLAG_TARGET_FOUND` в `ControlPacket` (флаг теперь стоит во всех фазах, включая `DISARMED`/`ARMING`/`LANDING`, а не только `ARMED`);
+- сервер прислал `TARGET_CFG_FLAG_TARGET_ALERT` в `MissionTargetPacket` (живёт и в `force_autonomous`, где `ControlPacket` не отправляется);
+- собственный `EdgeCv` в автономном режиме нашёл цель (`g_detection.found`, свежесть `CAM_TARGET_ALERT_HOLD_MS` = 700 мс);
+- сосед по ESP-NOW маяку видит цель (`BEACON_FLAG_TARGET_FOUND`).
+
+Приоритет индикации: авария `EMERGENCY/FS/ERROR` (10 Гц) → тревога цели (4 Гц) → нет Wi-Fi (5 Гц) → есть связь с сервером (постоянно) → автономная группа (1 Гц) → выключен. В `[LINK]`-логе CAM печатается `alert=0/1` — по нему удобно проверять цепочку без наблюдения за светодиодом.
 
 **Дефолты прошивки (`edge_cv.h`):**
 

@@ -507,9 +507,22 @@ EdgeDetection EdgeCv::detectWeaponRgb565(const uint8_t *buf, uint16_t width,
                    src + (size_t)(weapon_wy_ + y) * lv.w + weapon_wx_,
                    kWeaponWin);
         }
-        const float prob = weapon_cnn_.scoreGray(win);
-        ++weapon_windows_;
-        ++last_call_windows_;
+        /* A flat patch normalizes to all zeros, which the CNN scores as a
+         * weapon; skip it instead of burning a 12 ms inference. */
+        uint32_t wsum = 0;
+        uint32_t wsq = 0;
+        for (uint16_t i = 0; i < (uint16_t)(kWeaponWin * kWeaponWin); ++i) {
+            wsum += win[i];
+            wsq += (uint32_t)win[i] * win[i];
+        }
+        const float wmean = (float)wsum / 256.0f;
+        const float wvar = (float)wsq / 256.0f - wmean * wmean;
+        float prob = 0.0f;
+        if (wvar >= 1.0f) {
+            prob = weapon_cnn_.scoreGray(win);
+            ++weapon_windows_;
+            ++last_call_windows_;
+        }
         if (prob > weapon_best_prob_) {
             weapon_best_prob_ = prob;
             weapon_best_x_ = weapon_wx_;
