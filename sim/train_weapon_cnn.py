@@ -34,7 +34,14 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
-from train_cnn_vision import TinyCnn, train_cnn  # noqa: E402
+from train_cnn_vision import (  # noqa: E402
+    TinyCnn,
+    _conv_forward,
+    _pool_forward,
+    _relu,
+    _sigmoid,
+    train_cnn,
+)
 
 CNN_INPUT = 16
 WINDOW_SCENE = 64  # render at 64x64, downsample to 16x16
@@ -216,7 +223,23 @@ def _frame_windows(resized, coords):
                        for (x, y) in coords])
 
 
-def load_feedback_dataset(feedback_dir, rng: random.Random):
+def _window_probabilities(feats, state) -> np.ndarray:
+    """Score candidate windows with an existing TinyCnn weight dict."""
+    x = np.asarray(feats, dtype=np.float64).reshape(-1, 1, CNN_INPUT, CNN_INPUT)
+    w1 = np.asarray(state["w1"], dtype=np.float64)
+    b1 = np.asarray(state["b1"], dtype=np.float64)
+    w2 = np.asarray(state["w2"], dtype=np.float64)
+    b2 = np.asarray(state["b2"], dtype=np.float64)
+    w3 = np.asarray(state["w3"], dtype=np.float64).reshape(-1)
+    b3 = float(np.asarray(state["b3"], dtype=np.float64).reshape(-1)[0])
+    h1 = _pool_forward(_relu(_conv_forward(x, w1, b1)))[0]
+    h2 = _pool_forward(_relu(_conv_forward(h1, w2, b2)))[0]
+    logit = h2.reshape(h2.shape[0], -1) @ w3 + b3
+    return _sigmoid(logit).reshape(-1)
+
+
+def load_feedback_dataset(feedback_dir, rng: random.Random,
+                          localizer_state=None):
     """Turn labeled full-frame captures into 16x16 training windows.
 
     ``labels.csv`` is written by the web console's reinforce endpoint.  Optional
@@ -267,6 +290,10 @@ def load_feedback_dataset(feedback_dir, rng: random.Random):
             if not grid:
                 continue
             centers = [(x + 8.0, y + 8.0) for (x, y) in grid]
+            feats_all = _frame_windows(resized, grid)
+            probs = (_window_probabilities(feats_all, localizer_state)
+                     if localizer_state is not None else None)
+            take: List[int] = []
             if bbox is not None:
                 bx, by, bw, bh = bbox
                 # Map bbox to the resized frame; add generous context margin.
@@ -275,37 +302,67 @@ def load_feedback_dataset(feedback_dir, rng: random.Random):
                 b_radius = max(bw, bh) * scale * 0.5 + 10.0
                 near_idx = [i for i, (cx, cy) in enumerate(centers)
                             if math.hypot(cx - bc_x, cy - bc_y) <= b_radius + 8.0]
+                if not near_idx:
+                    near_idx = [min(range(len(centers)),
+                                    key=lambda i: math.hypot(centers[i][0] - bc_x,
+                                                             centers[i][1] - bc_y))]
+                rng.shuffle(near_idx)
+                if label > 0.5:
+                    take = near_idx[:8]
+                else:
+                    take = near_idx[:10]
+            elif probs is not None:
+                order = [int(i) for i in np.argsort(-probs)]
+                if label > 0.5:
+                    # No saved bbox: localize the weapon as the coherent
+                    # cluster around the single best-scoring window.  Taking
+                    # several unrelated top windows would label background
+                    # (lamps, shoulders) as positive and fight the negatives.
+                    best_idx = order[0]
+                    bx0, by0 = centers[best_idx]
+                    cluster = [i for i in order
+                               if math.hypot(centers[i][0] - bx0,
+                                             centers[i][1] - by0) <= 16.0]
+                    take = cluster[:6]
+                else:
+                    # False-positive frame: reinforce the exact windows the
+                    # model currently fires on as hard negatives.
+                    take = order[:6]
             else:
                 bc_x = target_w * 0.5
                 bc_y = target_h * 0.5
                 near_idx = [i for i, (cx, cy) in enumerate(centers)
                             if abs(cx - bc_x) <= target_w * 0.25 and
                             abs(cy - bc_y) <= target_h * 0.25]
-            if not near_idx:
-                nearest = min(range(len(centers)),
-                              key=lambda i: math.hypot(centers[i][0] - bc_x,
-                                                       centers[i][1] - bc_y))
-                near_idx = [nearest]
-            rng.shuffle(near_idx)
-            far_idx = [i for i in range(len(grid)) if i not in set(near_idx)]
+                if not near_idx:
+                    near_idx = [min(range(len(centers)),
+                                    key=lambda i: math.hypot(centers[i][0] - bc_x,
+                                                             centers[i][1] - bc_y))]
+                rng.shuffle(near_idx)
+                take = near_idx[:8] if label > 0.5 else near_idx[:10]
 
+            take_set = set(take)
+            xs.extend(feats_all[take])
+            ys.extend([1.0 if label > 0.5 else 0.0] * len(take))
+
+            rest = [i for i in range(len(grid)) if i not in take_set]
+            rng.shuffle(rest)
             if label > 0.5:
-                take = near_idx[:8]
-                xs.extend(_frame_windows(resized, [grid[i] for i in take]))
-                ys.extend([1.0] * len(take))
-                if far_idx:
-                    rng.shuffle(far_idx)
-                    neg_count = min(4, len(far_idx))
-                    take_neg = far_idx[:neg_count]
-                    xs.extend(_frame_windows(resized, [grid[i] for i in take_neg]))
-                    ys.extend([0.0] * len(take_neg))
+                # Background windows from the same positive frame are useful
+                # hard negatives; prefer low-scoring ones when available.
+                if probs is not None:
+                    low = [i for i in rest if probs[i] < 0.25]
+                    if low:
+                        rest = low
+                neg_take = rest[:4]
+                if neg_take:
+                    xs.extend(feats_all[neg_take])
+                    ys.extend([0.0] * len(neg_take))
             else:
-                hard_idx = near_idx[:10] if bbox is not None else []
-                rng.shuffle(far_idx)
-                soft_idx = far_idx[:max(4, 10 - len(hard_idx))]
-                take = hard_idx + soft_idx
-                xs.extend(_frame_windows(resized, [grid[i] for i in take]))
-                ys.extend([0.0] * len(take))
+                soft_take = rest[:4]
+                if soft_take:
+                    xs.extend(feats_all[soft_take])
+                    ys.extend([0.0] * len(soft_take))
     pos = int(sum(1 for y in ys if y > 0.5))
     return xs, ys, pos, len(ys) - pos
 
@@ -340,6 +397,17 @@ def main(argv=None) -> int:
     xs: List[np.ndarray] = []
     ys: List[float] = []
     pos = neg = 0
+    init_state = None
+    if args.init_model:
+        try:
+            data = np.load(args.init_model)
+            init_state = {k: np.asarray(data[k]) for k in
+                          ("w1", "b1", "w2", "b2", "w3", "b3")}
+            print(f"[weapon] fine-tuning from {args.init_model}", flush=True)
+        except Exception as exc:
+            print(f"[weapon] cannot load init model {args.init_model}: {exc}",
+                  file=sys.stderr)
+            return 2
     if args.samples > 0:
         print(f"[weapon] generating {args.samples} synthetic colour-random windows ...",
               flush=True)
@@ -347,7 +415,8 @@ def main(argv=None) -> int:
         xs.extend(sxs)
         ys.extend(sys_)
     if not args.no_feedback:
-        fxs, fys, fpos, fneg = load_feedback_dataset(args.feedback_dir, rng)
+        fxs, fys, fpos, fneg = load_feedback_dataset(
+            args.feedback_dir, rng, localizer_state=init_state)
         if fxs:
             repeat = max(1, int(args.feedback_repeat))
             xs.extend(fxs * repeat)
@@ -365,17 +434,6 @@ def main(argv=None) -> int:
         print("[weapon] need both classes; collect feedback and retry",
               file=sys.stderr)
         return 2
-    init_state = None
-    if args.init_model:
-        try:
-            data = np.load(args.init_model)
-            init_state = {k: np.asarray(data[k]) for k in
-                          ("w1", "b1", "w2", "b2", "w3", "b3")}
-            print(f"[weapon] fine-tuning from {args.init_model}", flush=True)
-        except Exception as exc:
-            print(f"[weapon] cannot load init model {args.init_model}: {exc}",
-                  file=sys.stderr)
-            return 2
     stats = train_cnn(
         xs, ys, epochs=args.epochs, lr=args.lr, batch=args.batch,
         seed=args.seed, augment=True, brightness_aug=False,
