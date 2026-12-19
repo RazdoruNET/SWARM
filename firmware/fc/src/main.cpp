@@ -127,6 +127,30 @@ static RadarInterceptPacket g_radar_intercept;
 static volatile bool g_have_radar_intercept = false;
 static volatile uint32_t g_radar_intercept_ms = 0;
 
+/* Onboard magnetic detector ThreatAlert/ThreatAlertPacket (Project B) via
+ * dedicated UART1 link.  The detector also drives TARGET_LOCK physically;
+ * the packet flag carries the same alert to the FC logic. */
+#define MAG_ALERT_TTL_MS 1500u
+struct MagAlertState {
+    bool valid = false;
+    uint8_t flags = 0;
+    uint8_t trend = 0;
+    uint8_t confidence = 0;
+    uint8_t axis_mask = 0;
+    int16_t bearing_deg_x10 = -1;
+    uint16_t peak_freq_hz = 0;
+    int16_t snr_db_x10 = 0;
+    uint32_t rx_ms = 0;
+};
+static portMUX_TYPE g_mag_mux = portMUX_INITIALIZER_UNLOCKED;
+static MagAlertState g_mag_alert;
+
+/* Resilient mission contract forwarded by the CAM (epoch wins). */
+static portMUX_TYPE g_lease_mux = portMUX_INITIALIZER_UNLOCKED;
+static MissionLeasePacket g_mission_lease;
+static volatile bool g_have_mission_lease = false;
+static volatile uint32_t g_mission_lease_rx_ms = 0;
+
 struct ControlRx {
     ControlPacket pkt;
     uint32_t rx_ms;
@@ -149,6 +173,7 @@ static Mpu6050 imu;
 static TofArray tof;
 static PidMixer mixer;
 static UartBridge uart;
+static UartBridge onboard_uart;
 static AutonomousNav nav;
 
 /* -------------------------------------------------------------------------- */
@@ -188,8 +213,56 @@ extern "C" void fcInjectServerControl(const ControlPacket *pkt) {
 }
 
 /* -------------------------------------------------------------------------- */
-/*  UART RX callback (runs in uart_rx task on Core 0)                         */
+/*  UART RX callbacks (run in uart*_rx tasks on Core 0)                       */
 /* -------------------------------------------------------------------------- */
+
+static void handleMagUnifiedFrame(uint8_t type, const uint8_t *payload,
+                                  uint16_t len) {
+    if (type != SWARM_UART_TYPE_MAG_UNIFIED || len != sizeof(MagUnifiedPacket)) {
+        return;
+    }
+    MagUnifiedPacket pkt;
+    memcpy(&pkt, payload, sizeof(pkt));
+    if (!swarm_validate_mag_unified(&pkt)) {
+        return;
+    }
+    const uint32_t now_ms = millis();
+    taskENTER_CRITICAL(&g_mag_mux);
+    g_mag_alert.valid = true;
+    g_mag_alert.flags = pkt.flags;
+    g_mag_alert.trend = pkt.trend;
+    g_mag_alert.confidence = pkt.confidence;
+    g_mag_alert.axis_mask = pkt.axis_mask;
+    g_mag_alert.bearing_deg_x10 = pkt.bearing_deg_x10;
+    g_mag_alert.peak_freq_hz = pkt.peak_freq_hz;
+    g_mag_alert.snr_db_x10 = pkt.snr_db_x10;
+    g_mag_alert.rx_ms = now_ms;
+    taskEXIT_CRITICAL(&g_mag_mux);
+    {
+        static uint32_t last_log_ms = 0;
+        static uint8_t last_flags = 0;
+        const bool alert = (pkt.flags &
+            (SWARM_MAG_FLAG_ALERT | SWARM_MAG_FLAG_TARGET_LOCK)) != 0;
+        if (alert && ((uint32_t)(now_ms - last_log_ms) >= 500u ||
+                      pkt.flags != last_flags)) {
+            last_log_ms = now_ms;
+            last_flags = pkt.flags;
+            Serial.printf("[FC] mag alert node=%u flags=0x%02X conf=%u%% "
+                          "freq=%uHz snr=%.1fdB bearing=%.1f deg\n",
+                          (unsigned)pkt.node_id, (unsigned)pkt.flags,
+                          (unsigned)pkt.confidence,
+                          (unsigned)pkt.peak_freq_hz,
+                          (double)pkt.snr_db_x10 / 10.0,
+                          (double)pkt.bearing_deg_x10 / 10.0);
+        }
+    }
+}
+
+static void onOnboardUartFrame(void *user, uint8_t type,
+                               const uint8_t *payload, uint16_t len) {
+    (void)user;
+    handleMagUnifiedFrame(type, payload, len);
+}
 
 static void onUartFrame(void *user, uint8_t type,
                         const uint8_t *payload, uint16_t len) {
@@ -210,6 +283,60 @@ static void onUartFrame(void *user, uint8_t type,
             g_shared_vision.rx_ms = millis();
             taskEXIT_CRITICAL(&g_shared_vision_mux);
         }
+        return;
+    }
+    if (type == SWARM_UART_TYPE_MISSION_LEASE &&
+        len == sizeof(MissionLeasePacket)) {
+        MissionLeasePacket lease;
+        memcpy(&lease, payload, sizeof(lease));
+        if (!swarm_validate_mission_lease(&lease)) {
+            return;
+        }
+        if (lease.drone_id != SWARM_DRONE_ID_BROADCAST &&
+            lease.drone_id != g_drone_id) {
+            return;
+        }
+        bool accept = false;
+        taskENTER_CRITICAL(&g_lease_mux);
+        if (!g_have_mission_lease || lease.epoch > g_mission_lease.epoch ||
+            (lease.epoch == g_mission_lease.epoch &&
+             (int16_t)(lease.seq - g_mission_lease.seq) > 0)) {
+            g_mission_lease = lease;
+            g_have_mission_lease = true;
+            g_mission_lease_rx_ms = millis();
+            accept = true;
+        }
+        taskEXIT_CRITICAL(&g_lease_mux);
+        if (!accept) {
+            return;
+        }
+        g_battery_policy = (uint8_t)(lease.battery_policy & SWARM_BATTERY_POLICY_MASK);
+        if (lease.altitude_layer_mm > 0) {
+            g_altitude_layer_mm = lease.altitude_layer_mm;
+        }
+        {
+            static uint32_t last_log_ms = 0;
+            static uint16_t last_epoch = 0xFFFFu;
+            const uint32_t now_ms = millis();
+            if ((uint32_t)(now_ms - last_log_ms) >= 2000u ||
+                lease.epoch != last_epoch) {
+                last_log_ms = now_ms;
+                last_epoch = lease.epoch;
+                Serial.printf("[FC] lease epoch=%u seq=%u sector=%u backup=%u "
+                              "alt=%umm ttl=%us policy=%u mission=%lu\n",
+                              (unsigned)lease.epoch, (unsigned)lease.seq,
+                              (unsigned)lease.sector_id,
+                              (unsigned)lease.backup_sector_id,
+                              (unsigned)lease.altitude_layer_mm,
+                              (unsigned)lease.lease_ttl_s,
+                              (unsigned)lease.battery_policy,
+                              (unsigned long)lease.mission_id);
+            }
+        }
+        return;
+    }
+    if (type == SWARM_UART_TYPE_MAG_UNIFIED) {
+        handleMagUnifiedFrame(type, payload, len);
         return;
     }
     if (type == SWARM_UART_TYPE_RADAR_INTERCEPT &&
@@ -356,6 +483,23 @@ static void telemetryTaskLoop(void *arg) {
         pkt.battery_mv = battery_mv;
 
         uart.sendTelemetry(pkt);
+
+        /* Project B onboard detector needs motor RPM/​throttle for its
+         * harmonic excision.  The FC has no tachometer, so send the normalized
+         * motor commands (0..1000 -> 0..2000) with VALUE_IS_THROTTLE. */
+        TelemetryRpmPacket rpm{};
+        rpm.magic = SWARM_MAGIC_RPM_TELEMETRY;
+        rpm.version = SWARM_VERSION;
+        rpm.flags = SWARM_RPM_FLAG_VALID | SWARM_RPM_FLAG_VALUE_IS_THROTTLE;
+        rpm.pole_pairs = 0;
+        rpm.motor_count = 4;
+        rpm.seq = seq;
+        rpm.timestamp_ms = millis();
+        for (int i = 0; i < 4; ++i) {
+            uint32_t v = (uint32_t)s.motor[i] * 2u;
+            rpm.motor[i] = (uint16_t)(v > 2000u ? 2000u : v);
+        }
+        onboard_uart.sendRpmTelemetry(rpm);
     }
 }
 
@@ -691,6 +835,16 @@ static void fcTaskLoop(void *arg) {
                       (radar_pkt.flags & SWARM_RADAR_INTERCEPT_FLAG_ENGAGE) != 0 &&
                       (uint32_t)(now - g_radar_intercept_ms) <= RADAR_INTERCEPT_TTL_MS;
         taskEXIT_CRITICAL(&g_radar_mux);
+
+        MagAlertState mag_snap;
+        taskENTER_CRITICAL(&g_mag_mux);
+        mag_snap = g_mag_alert;
+        taskEXIT_CRITICAL(&g_mag_mux);
+        const bool mag_alert_active = mag_snap.valid &&
+            mag_snap.flags != 0 &&
+            (mag_snap.flags & (SWARM_MAG_FLAG_ALERT |
+                               SWARM_MAG_FLAG_TARGET_LOCK)) != 0 &&
+            (uint32_t)(now - mag_snap.rx_ms) <= MAG_ALERT_TTL_MS;
 
         const bool estop_cmd =
             (server_fresh && (server_ctrl.flags & CTRL_FLAG_ESTOP) != 0) ||
@@ -1149,7 +1303,7 @@ static void fcTaskLoop(void *arg) {
             state == SWARM_STATE_FS_DESCEND) {
             snap.flags |= TELEM_FLAG_EMERGENCY;
         }
-        if (target_found_flag || g_target_found) {
+        if (target_found_flag || g_target_found || mag_alert_active) {
             snap.flags |= TELEM_FLAG_TARGET_FOUND;
         }
         snap.link_age_ms = (server_age > 65535u) ? 65535u : (uint16_t)server_age;
@@ -1267,6 +1421,20 @@ void setup() {
     } else {
         uart.setCallback(onUartFrame, nullptr);
         uart.startRxTask(UART_TASK_PRIO, AUX_CORE);
+    }
+
+    if (!onboard_uart.begin(FC_ONBOARD_UART_PORT, FC_ONBOARD_UART_TX_PIN,
+                            FC_ONBOARD_UART_RX_PIN, FC_ONBOARD_UART_BAUD)) {
+        Serial.println("[FC] onboard UART1 init failed (magnetic detector disabled)");
+    } else {
+        onboard_uart.setCallback(onOnboardUartFrame, nullptr);
+        if (!onboard_uart.startRxTask(UART_TASK_PRIO, AUX_CORE)) {
+            Serial.println("[FC] onboard UART1 rx task failed");
+        } else {
+            Serial.printf("[FC] onboard UART1 ready TX=%d RX=%d @%u\n",
+                          FC_ONBOARD_UART_TX_PIN, FC_ONBOARD_UART_RX_PIN,
+                          (unsigned)FC_ONBOARD_UART_BAUD);
+        }
     }
 
     g_last_swarm_ms = millis();

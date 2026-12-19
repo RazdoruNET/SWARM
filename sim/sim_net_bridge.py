@@ -42,6 +42,7 @@ from protocol import (
     CamStatusPacket,
     ControlPacket,
     DEFAULT_AUTH_KEY,
+    MissionLeasePacket,
     MissionTargetPacket,
     RadarInterceptPacket,
     SWARM_AUTH_TAG_LEN,
@@ -49,6 +50,7 @@ from protocol import (
     SWARM_MAGIC_BEACON,
     SWARM_MAGIC_CAM_CFG,
     SWARM_MAGIC_CTRL,
+    SWARM_MAGIC_MISSION_LEASE,
     SWARM_MAGIC_MISSION_TARGET,
     SWARM_MAGIC_RADAR_INTERCEPT,
     SWARM_MAGIC_SWARM_MISSION,
@@ -74,6 +76,7 @@ _SERVER_PACKET_LENGTHS = {
     SWARM_MAGIC_CAM_CFG: 20 + SWARM_AUTH_TAG_LEN,
     SWARM_MAGIC_MISSION_TARGET: 32 + SWARM_AUTH_TAG_LEN,
     SWARM_MAGIC_RADAR_INTERCEPT: 32 + SWARM_AUTH_TAG_LEN,
+    SWARM_MAGIC_MISSION_LEASE: 32 + SWARM_AUTH_TAG_LEN,
     SWARM_MAGIC_SWARM_MISSION: 32 + SWARM_AUTH_TAG_LEN,
     SWARM_MAGIC_BEACON: 32 + SWARM_AUTH_TAG_LEN,
 }
@@ -108,6 +111,12 @@ def _parse_server_packet(data: bytes):
             return None
         pkt = RadarInterceptPacket.unpack(body)
         return ("radar_intercept", pkt) if pkt.valid() else None
+    if magic == SWARM_MAGIC_MISSION_LEASE and len(data) == 32 + SWARM_AUTH_TAG_LEN:
+        body, tag = data[:32], data[32:]
+        if not verify_auth_tag(_AUTH_KEY, body, tag):
+            return None
+        pkt = MissionLeasePacket.unpack(body)
+        return ("mission_lease", pkt) if pkt.valid() else None
     return None
 
 
@@ -140,6 +149,7 @@ class DroneNetClient:
             "rx_cam_config": 0,
             "rx_mission_target": 0,
             "rx_radar_intercept": 0,
+            "rx_mission_lease": 0,
             "rx_invalid": 0,
             "tx_video_frames": 0,
             "tx_video_chunks": 0,
@@ -199,6 +209,8 @@ class DroneNetClient:
                     self.stats["rx_mission_target"] += 1
                 elif kind == "radar_intercept":
                     self.stats["rx_radar_intercept"] += 1
+                elif kind == "mission_lease":
+                    self.stats["rx_mission_lease"] += 1
                 self.rx_queue.append((kind, pkt, now))
 
     # ------------------------------------------------------------------ rx
@@ -324,6 +336,7 @@ class SwarmNetBridge:
             "cam_config_rx": 0,
             "mission_target_rx": 0,
             "radar_intercept_rx": 0,
+            "mission_lease_rx": 0,
         }
         self.last_server_addr: Optional[Tuple[str, int]] = None
 
@@ -409,5 +422,7 @@ class SwarmNetBridge:
                     self.stats["mission_target_rx"] += 1
                 elif magic == SWARM_MAGIC_RADAR_INTERCEPT:
                     self.stats["radar_intercept_rx"] += 1
+                elif magic == SWARM_MAGIC_MISSION_LEASE:
+                    self.stats["mission_lease_rx"] += 1
                 drone_id = data[5]
                 self._route(data, drone_id)

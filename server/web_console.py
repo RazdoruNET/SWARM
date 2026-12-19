@@ -659,6 +659,8 @@ class WebConsole:
                     "target_id": int(getattr(ri, "target_id", 0)),
                     "range_m": round(float(getattr(ri, "range_m", 0.0)), 2),
                 } if ri_active else None),
+                "lease_epoch": int(getattr(d, "lease_epoch", 0)),
+                "lease_altitude_mm": int(getattr(d, "lease_altitude_mm", 0)),
             })
 
         self._update_target_points(coord, now)

@@ -257,6 +257,12 @@ class Config:
     radar_intercept_enabled: bool = os.environ.get("SWARM_RADAR_INTERCEPT", "1") != "0"
     radar_intercept_period_s: float = _env_float("SWARM_RADAR_INTERCEPT_PERIOD_S", 0.2)
 
+    # Mission Lease contract (server -> CAM/FC): epoch/sector/altitude/TTL.
+    mission_lease_enabled: bool = os.environ.get("SWARM_MISSION_LEASE", "1") != "0"
+    mission_lease_period_s: float = _env_float("SWARM_MISSION_LEASE_PERIOD_S", 2.0)
+    mission_lease_ttl_s: int = _env_int("SWARM_MISSION_LEASE_TTL_S", 0)
+    mission_id: int = _env_int("SWARM_MISSION_ID", 1)
+
     # ----------------------------------------------------------- web console
     # Lightweight HTTP operator console for the LAN (http://<host>:<port>).
     # No authentication: expose only inside a trusted local network.

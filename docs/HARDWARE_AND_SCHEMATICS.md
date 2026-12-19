@@ -48,6 +48,7 @@ flowchart LR
     VBUS --> BEC["BEC 5 В / 3 А<br/>TPS5430DDAR<br/>или MP1584EN"]
     BEC --> V5["+5V"]
     V5 --> CAM["ESP32-CAM<br/>OV2640 + PSRAM"]
+    V5 --> ONB["ONBOARD ESP32<br/>магнитно-индуктивный детектор"]
     V5 --> LDO["LDO 3.3 В / 1 А<br/>AMS1117-3.3"]
     V5 --> FC5["ESP32-WROOM-DA<br/>(через 3.3 В LDO или 5 В dev-board)"]
     LDO --> V33["+3.3V"]
@@ -63,6 +64,7 @@ flowchart LR
     FC <-->|"I2C 400 кГц"| TOF
     FC -->|"XSHUT: 18,19,4,13,33"| TOF
     FC <-->|"UART2 921600<br/>TX17/RX16<br/>3.3 В 8N1"| CAM
+    FC <-->|"UART1 921600<br/>TX14/RX5<br/>3.3 В 8N1"| ONB
     FC -->|"PWM 20 кГц / DShot<br/>25,26,27,32"| ESC
     CAM <-->|"Wi-Fi 2.4 ГГц UDP<br/>видео 5600 / телеметрия 5601<br/>управление 5602"| SRV["Сервер-матка<br/>192.168.0.216"]
     FC <-->|"ESP-NOW 2.4 ГГц<br/>маяки / релеи"| SWARM["Соседние борта"]
@@ -107,6 +109,7 @@ flowchart LR
 ДАННЫЕ:
 ESP32-WROOM-DA ──I2C(21/22)──► MPU-6050(0x68) + 5×VL53L1X(0x30–0x34, XSHUT 18/19/4/13/33)
 ESP32-WROOM-DA ──UART2(17 TX / 16 RX, 921600)──► ESP32-CAM(14 TX / 15 RX)
+ESP32-WROOM-DA ──UART1(14 TX / 5 RX, 921600)──► ONBOARD ESP32(16 RX / 17 TX)
 ESP32-WROOM-DA ──PWM/DShot(25/26/27/32)──► 4-in-1 ESC ──3 фазы ×4──► M1..M4
 ESP32-WROOM-DA ──ADC34──► делитель 10к/1.8к ──► АКБ 4S
 ESP32-CAM ──Wi-Fi UDP 5600/5601/5602──► сервер 192.168.0.216
@@ -446,6 +449,8 @@ PHASE_U ──[R_top 10 кОм 1%]──┬──► BEMF_U (ADC/COMP MCU)
 | 23 | MPU-6050 INT | data ready; подтяжка 10 кОм к 3.3 В (если open-drain), rising edge |
 | 16 | UART2 RX | ← `ESP32-CAM` GPIO14 (TX); 921600 8N1, 3.3 В |
 | 17 | UART2 TX | → `ESP32-CAM` GPIO15 (RX); 921600 8N1, 3.3 В |
+| 14 | UART1 TX | → `ONBOARD` ESP32 GPIO16 (RX); 921600 8N1, 3.3 В |
+| 5 | UART1 RX | ← `ONBOARD` ESP32 GPIO17 (TX); 921600 8N1, 3.3 В |
 | 25 | M1 (FR, CW) | PWM 20 кГц / DShot1 → ESC канал 1; послед. резистор 100–330 Ом |
 | 26 | M2 (FL, CCW) | PWM/DShot2 → ESC канал 2 |
 | 27 | M3 (RR, CCW) | PWM/DShot3 → ESC канал 3 |
@@ -494,6 +499,18 @@ PHASE_U ──[R_top 10 кОм 1%]──┬──► BEMF_U (ADC/COMP MCU)
 - Питание CAM — отдельная ветка 5 В от BEC с локальным bulk-конденсатором; импульсный ток Wi-Fi TX не должен просаживать 3.3 В датчиков.
 - Линии UART — короткие (<50 мм), экран/витая пара при возможности; общий GND; допустимы последовательные резисторы 22–100 Ом.
 
+#### 2.4.2a `ONBOARD` ESP32 — бортовой магнитно-индуктивный детектор
+
+| Пин ONBOARD | К FC / питанию | Примечание |
+|---|---|---|
+| GPIO16 (RX) | ← FC GPIO14 (UART1 TX) | 921600 8N1, 3.3 В |
+| GPIO17 (TX) | → FC GPIO5 (UART1 RX) | 921600 8N1, 3.3 В |
+| GPIO26 (`TARGET_LOCK`) | → FC GPIO36 (вход) | опционально; не соединять с FC GPIO26 (там мотор M2) |
+| GPIO34 | ← выход МШУ | ADC1_CH6, 1.65 В VREF, только вход |
+| 5V / GND | +5V BEC / STAR GND | свой LDO 3.3 В, 3.3 В с FC не объединять |
+
+- Линк с FC выделен на отдельный `UART1` (`GPIO14 TX / GPIO5 RX`), чтобы не конфликтовать с CAM на `UART2`.
+
 #### 2.4.3 Виброразвязка IMU `GY-521 (MPU-6050)`
 
 - Модуль устанавливается на **TPU 95A**-демпфер (толщина 2–3 мм, 3–4 стойки/винта M2 с резиновыми/TPU-втулками).
@@ -508,6 +525,7 @@ PHASE_U ──[R_top 10 кОм 1%]──┬──► BEMF_U (ADC/COMP MCU)
 | XSHUT | 18, 19, 4, 13, 33 | 5-pin pad | порядок: down/front/left/right/rear; подтяжка 10 кОм к GND |
 | I2C | 21, 22 | 4-pin pad (SDA/SCL/3.3/GND) | подтяжки 4.7 кОм; экранирование |
 | UART CAM | 16, 17 | 4-pin pad (RX/TX/5V/GND) | перекрёстно TX↔RX |
+| UART ONBOARD | 14, 5 | 4-pin pad (TX/RX/5V/GND) | перекрёстно TX↔RX; отдельный UART1 |
 | Моторы | 25, 26, 27, 32 | 4-pin pad к ESC | послед. резисторы 100–330 Ом |
 | ADC АКБ | 34 | 2-pin pad | делитель на плате; 100 нФ у ADC |
 | USB/прошивка | 0, 2, 12, 15 | кнопки/пады | не занимать силовой периферией |

@@ -28,7 +28,7 @@ cover: "/images/articles/onboard-cover.webp"
 | Разрешение по частоте | 31,25 Гц/бин |
 | Компенсация помех | RPM-маскирование гармоник + слепое отбеливание |
 | Задержка `TARGET_LOCK` | ~40 мс (2 окна) |
-| Линк с FC | UART2 921600, `TelemetryRpmPacket` 200–500 Гц |
+| Линк с FC | UART2 детектора ↔ UART1 FC (GPIO14/5), 921600, `TelemetryRpmPacket` 50 Гц |
 | Пакет тревоги | `ThreatAlert` = `MagUnifiedPacket`, 36 байт, CRC16 |
 | Ресурсы ESP32 | RAM 67 224 Б (20,5 %), Flash 531 КБ (40,5 %) |
 
@@ -67,7 +67,7 @@ AGND и GND ESP32 соединяются в одной точке; TVS на вх
 | GPIO | Назначение |
 |---|---|
 | GPIO34 | ADC1_CH6 — вход МШУ |
-| GPIO17 / GPIO16 | UART2 TX / RX, 921600 — двусторонний линк с FC |
+| GPIO17 / GPIO16 | UART2 TX / RX, 921600 — линк с UART1 FC: FC GPIO14 TX → GPIO16 RX, FC GPIO5 RX ← GPIO17 TX |
 | GPIO26 | `TARGET_LOCK`, активный HIGH |
 | GPIO2 | светодиод статуса |
 | GND | общая земля с полётным контроллером |
@@ -119,7 +119,7 @@ $$f_{elec} = \frac{RPM}{60} \cdot pole\_pairs$$
 
 ## 4. Протокол с полётным контроллером
 
-Оба направления идут по одному UART2 921600 в общем UART-кадре SWARM:
+Оба направления идут по одному линку UART2 детектора ↔ UART1 FC (GPIO14 TX / GPIO5 RX) на 921600 в общем UART-кадре SWARM:
 
 ```text
 0xAA 0x55 | type | len(LE16) | payload | CRC16(LE16)

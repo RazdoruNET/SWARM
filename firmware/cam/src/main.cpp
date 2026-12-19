@@ -35,6 +35,7 @@ static portMUX_TYPE g_state_mux = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE g_cfg_mux = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE g_target_mux = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE g_radar_mux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE g_lease_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static volatile uint8_t g_cam_mode_request = RUN_SERVER_GUIDED;
 static volatile uint8_t g_wifi_channel = (uint8_t)CAM_WIFI_CHANNEL;
@@ -60,6 +61,10 @@ static volatile uint32_t g_target_version = 1;
 static RadarInterceptPacket g_radar_intercept;
 static volatile bool g_have_radar_intercept = false;
 static volatile uint32_t g_radar_intercept_ms = 0;
+
+static MissionLeasePacket g_mission_lease;
+static volatile bool g_have_mission_lease = false;
+static volatile uint32_t g_mission_lease_ms = 0;
 
 static TelemetryPacket g_telemetry;
 static volatile bool g_have_telemetry = false;
@@ -182,6 +187,26 @@ static bool getMissionTarget(MissionTargetPacket &out) {
     have = g_have_target;
     taskEXIT_CRITICAL(&g_target_mux);
     return have;
+}
+
+static bool getMissionLease(MissionLeasePacket &out, uint32_t now_ms) {
+    bool have = false;
+    MissionLeasePacket lease;
+    uint32_t rx_ms = 0;
+    taskENTER_CRITICAL(&g_lease_mux);
+    lease = g_mission_lease;
+    have = g_have_mission_lease;
+    rx_ms = g_mission_lease_ms;
+    taskEXIT_CRITICAL(&g_lease_mux);
+    if (!have || lease.lease_ttl_s == 0) {
+        out = lease;
+        return have;
+    }
+    if ((uint32_t)(now_ms - rx_ms) > (uint32_t)lease.lease_ttl_s * 1000u) {
+        return false;
+    }
+    out = lease;
+    return true;
 }
 
 static TelemetryPacket getTelemetry(bool &have) {
@@ -844,6 +869,60 @@ static void handleServerDatagram(const uint8_t *buf, int len) {
                               (unsigned)radar.confidence);
             }
         }
+    } else if (len == (int)(sizeof(MissionLeasePacket) + SWARM_AUTH_TAG_LEN) &&
+               magic == SWARM_MAGIC_MISSION_LEASE) {
+        MissionLeasePacket lease;
+        memcpy(&lease, buf, sizeof(lease));
+        if (!swarm_auth_verify(buf, sizeof(lease), buf + sizeof(lease))) {
+            return;
+        }
+        if (!swarm_validate_mission_lease(&lease)) {
+            return;
+        }
+        if (lease.drone_id != SWARM_DRONE_ID_BROADCAST &&
+            lease.drone_id != (uint8_t)g_drone_id) {
+            return;
+        }
+        /* Epoch wins; same epoch is a periodic renewal when seq advances. */
+        bool accept = false;
+        taskENTER_CRITICAL(&g_lease_mux);
+        if (!g_have_mission_lease || lease.epoch > g_mission_lease.epoch ||
+            (lease.epoch == g_mission_lease.epoch &&
+             (int16_t)(lease.seq - g_mission_lease.seq) > 0)) {
+            g_mission_lease = lease;
+            g_have_mission_lease = true;
+            g_mission_lease_ms = millis();
+            accept = true;
+        }
+        taskEXIT_CRITICAL(&g_lease_mux);
+        if (!accept) {
+            return;
+        }
+        if (lease.altitude_layer_mm > 0) {
+            g_altitude_layer_mm = lease.altitude_layer_mm;
+        }
+        MissionLeasePacket fwd = lease;
+        fwd.drone_id = SWARM_DRONE_ID_BROADCAST;
+        uart.sendMissionLease(fwd);
+        {
+            static uint32_t last_log_ms = 0;
+            static uint16_t last_epoch = 0xFFFFu;
+            const uint32_t now_ms = millis();
+            if ((uint32_t)(now_ms - last_log_ms) >= 2000u ||
+                lease.epoch != last_epoch) {
+                last_log_ms = now_ms;
+                last_epoch = lease.epoch;
+                Serial.printf("[LEASE] epoch=%u seq=%u sector=%u backup=%u "
+                              "alt=%umm ttl=%us policy=%u mission=%lu\n",
+                              (unsigned)lease.epoch, (unsigned)lease.seq,
+                              (unsigned)lease.sector_id,
+                              (unsigned)lease.backup_sector_id,
+                              (unsigned)lease.altitude_layer_mm,
+                              (unsigned)lease.lease_ttl_s,
+                              (unsigned)lease.battery_policy,
+                              (unsigned long)lease.mission_id);
+            }
+        }
     }
 }
 
@@ -1099,7 +1178,13 @@ static void netTaskLoop(void *arg) {
         if (req_mode != last_mode) {
             last_mode = req_mode;
             if (req_mode == RUN_AUTONOMOUS) {
-                g_altitude_layer_mm = (uint16_t)(350u + ((uint32_t)g_drone_id % 3u) * 150u);
+                MissionLeasePacket lease;
+                if (getMissionLease(lease, millis()) && lease.altitude_layer_mm > 0) {
+                    g_altitude_layer_mm = lease.altitude_layer_mm;
+                } else {
+                    g_altitude_layer_mm =
+                        (uint16_t)(350u + ((uint32_t)g_drone_id % 3u) * 150u);
+                }
                 Serial.printf("[MODE] altitude layer=%u mm\n",
                               (unsigned)g_altitude_layer_mm);
             }

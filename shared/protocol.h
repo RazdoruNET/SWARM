@@ -35,6 +35,7 @@ extern "C" {
 #define SWARM_MAGIC_RADAR_TRACK       0x53575244UL  /* "SWRD" radar target track */
 #define SWARM_MAGIC_RADAR_STATUS      0x53575253UL  /* "SWRS" radar node status / vitals */
 #define SWARM_MAGIC_RADAR_INTERCEPT   0x53575249UL  /* "SWRI" server -> interceptor radar target */
+#define SWARM_MAGIC_MISSION_LEASE     0x53574D4CUL  /* "SWML" server -> drone mission lease */
 
 #define SWARM_UDP_PORT_VIDEO          5600u
 #define SWARM_UDP_PORT_TELEM          5601u
@@ -202,6 +203,7 @@ extern "C" {
 #define SWARM_UART_TYPE_RADAR_TRACK   0x0Bu  /* radar node -> main post: RadarTrackPacket */
 #define SWARM_UART_TYPE_RADAR_STATUS  0x0Cu  /* radar node -> main post: RadarStatusPacket */
 #define SWARM_UART_TYPE_RADAR_INTERCEPT 0x0Du /* CAM -> FC: RadarInterceptPacket */
+#define SWARM_UART_TYPE_MISSION_LEASE 0x0Eu  /* CAM -> FC: MissionLeasePacket */
 #define SWARM_UART_MAX_PAYLOAD        128u
 #define SWARM_UART_FRAME_MAX          (5u + SWARM_UART_MAX_PAYLOAD + 2u)
 
@@ -574,6 +576,36 @@ typedef struct SWARM_PACKED {                    /* 42 bytes */
     uint16_t crc16;            /* over bytes [0..39] */
 } RadarStatusPacket;
 
+/* Server -> drone: resilient mission contract (versioned epoch wins).
+ * Mirrors sim/resilient_tasking.py MissionLease; HMAC-authenticated on UDP
+ * and forwarded by the CAM to the FC over UART. */
+#define SWARM_LEASE_TASK_ATTACK        0u
+#define SWARM_LEASE_TASK_PATROL        1u
+#define SWARM_LEASE_TASK_RECON         2u
+#define SWARM_LEASE_TASK_RETURN        3u
+#define SWARM_LEASE_FLAG_ATTACK_ONLY   0x01u
+#define SWARM_LEASE_FLAG_ACTIVE        0x02u
+
+typedef struct SWARM_PACKED {                    /* 32 bytes */
+    uint32_t magic;            /* SWARM_MAGIC_MISSION_LEASE */
+    uint8_t  version;
+    uint8_t  drone_id;         /* 0xFF = broadcast */
+    uint8_t  task_type;        /* SWARM_LEASE_TASK_* */
+    uint8_t  sector_id;
+    uint8_t  backup_sector_id;
+    uint8_t  flags;            /* SWARM_LEASE_FLAG_* */
+    uint16_t epoch;            /* higher wins; stale leases ignored */
+    uint16_t seq;
+    uint16_t altitude_layer_mm;
+    uint16_t lease_ttl_s;      /* 0 = whole sortie */
+    uint16_t time_slot_period_s;
+    uint32_t issued_at_ms;
+    uint32_t mission_id;
+    uint8_t  time_slot;
+    uint8_t  battery_policy;   /* SWARM_BATTERY_POLICY_* */
+    uint16_t crc16;            /* over bytes [0..29] */
+} MissionLeasePacket;
+
 /* Server -> interceptor: radar-derived intercept order.  Coordinates are
  * relative to the radar node (x forward, y left, z up); cm resolution keeps
  * the packet compact and covers >300 m.  The server sends it to the CAM on
@@ -656,6 +688,8 @@ SWARM_STATIC_ASSERT(sizeof(RadarStatusPacket) == 42, "RadarStatusPacket must be 
 SWARM_STATIC_ASSERT(offsetof(RadarStatusPacket, crc16) == 40, "RadarStatusPacket CRC offset");
 SWARM_STATIC_ASSERT(sizeof(RadarInterceptPacket) == 32, "RadarInterceptPacket must be 32 bytes");
 SWARM_STATIC_ASSERT(offsetof(RadarInterceptPacket, crc16) == 30, "RadarInterceptPacket CRC offset");
+SWARM_STATIC_ASSERT(sizeof(MissionLeasePacket) == 32, "MissionLeasePacket must be 32 bytes");
+SWARM_STATIC_ASSERT(offsetof(MissionLeasePacket, crc16) == 30, "MissionLeasePacket CRC offset");
 
 /* -------------------------------------------------------------------------- */
 /*  CRC16-CCITT (poly 0x1021, init 0xFFFF, no final xor)                      */
@@ -849,6 +883,11 @@ static inline int swarm_validate_radar_status(const RadarStatusPacket *p) {
 static inline int swarm_validate_radar_intercept(const RadarInterceptPacket *p) {
     return p->magic == SWARM_MAGIC_RADAR_INTERCEPT && p->version == SWARM_VERSION &&
            p->crc16 == swarm_crc16_prefix(p, offsetof(RadarInterceptPacket, crc16));
+}
+
+static inline int swarm_validate_mission_lease(const MissionLeasePacket *p) {
+    return p->magic == SWARM_MAGIC_MISSION_LEASE && p->version == SWARM_VERSION &&
+           p->crc16 == swarm_crc16_prefix(p, offsetof(MissionLeasePacket, crc16));
 }
 
 #ifdef __cplusplus

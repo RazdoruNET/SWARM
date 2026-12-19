@@ -37,6 +37,7 @@ SWARM_MAGIC_RPM_TELEMETRY = 0x53575250
 SWARM_MAGIC_RADAR_TRACK = 0x53575244
 SWARM_MAGIC_RADAR_STATUS = 0x53575253
 SWARM_MAGIC_RADAR_INTERCEPT = 0x53575249
+SWARM_MAGIC_MISSION_LEASE = 0x53574D4C
 
 SWARM_UDP_PORT_VIDEO = 5600
 SWARM_UDP_PORT_TELEM = 5601
@@ -186,6 +187,7 @@ SWARM_UART_TYPE_RPM_TELEMETRY = 0x0A
 SWARM_UART_TYPE_RADAR_TRACK = 0x0B
 SWARM_UART_TYPE_RADAR_STATUS = 0x0C
 SWARM_UART_TYPE_RADAR_INTERCEPT = 0x0D
+SWARM_UART_TYPE_MISSION_LEASE = 0x0E
 SWARM_UART_MAX_PAYLOAD = 128
 
 # ---------------------------------------------------------------------------
@@ -211,6 +213,7 @@ RPM_TELEMETRY_STRUCT = struct.Struct("<IBBBBHI4HH")
 RADAR_TRACK_STRUCT = struct.Struct("<I8BHIIiiihhiiHH")
 RADAR_STATUS_STRUCT = struct.Struct("<I8BHIiiHHBBhhIH")
 RADAR_INTERCEPT_STRUCT = struct.Struct("<I6BHIhhhhhHBBH")
+MISSION_LEASE_STRUCT = struct.Struct("<I6B5HIIBBH")
 
 assert CONTROL_STRUCT.size == 24
 assert TELEMETRY_STRUCT.size == 86
@@ -230,6 +233,7 @@ assert RPM_TELEMETRY_STRUCT.size == 24
 assert RADAR_TRACK_STRUCT.size == 50
 assert RADAR_STATUS_STRUCT.size == 42
 assert RADAR_INTERCEPT_STRUCT.size == 32
+assert MISSION_LEASE_STRUCT.size == 32
 
 
 def _make_crc_table() -> List[int]:
@@ -1032,6 +1036,13 @@ SWARM_RADAR_INTERCEPT_FLAG_ENGAGE = 0x02
 SWARM_RADAR_INTERCEPT_FLAG_UAV = 0x04
 SWARM_RADAR_INTERCEPT_FLAG_HUMAN = 0x08
 
+SWARM_LEASE_TASK_ATTACK = 0
+SWARM_LEASE_TASK_PATROL = 1
+SWARM_LEASE_TASK_RECON = 2
+SWARM_LEASE_TASK_RETURN = 3
+SWARM_LEASE_FLAG_ATTACK_ONLY = 0x01
+SWARM_LEASE_FLAG_ACTIVE = 0x02
+
 
 @dataclass
 class RadarTrackPacket:
@@ -1197,6 +1208,63 @@ class RadarInterceptPacket:
             and self.version == SWARM_VERSION
             and self.crc16 == crc16_ccitt(body[:-2])
         )
+
+
+# ---------------------------------------------------------------------------
+# MissionLeasePacket (32 bytes, server -> CAM/FC mission contract)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class MissionLeasePacket:
+    magic: int = SWARM_MAGIC_MISSION_LEASE
+    version: int = SWARM_VERSION
+    drone_id: int = SWARM_DRONE_ID_BROADCAST
+    task_type: int = SWARM_LEASE_TASK_ATTACK
+    sector_id: int = 0
+    backup_sector_id: int = 0
+    flags: int = SWARM_LEASE_FLAG_ATTACK_ONLY
+    epoch: int = 1
+    seq: int = 0
+    altitude_layer_mm: int = 350
+    lease_ttl_s: int = 0
+    time_slot_period_s: int = 0
+    issued_at_ms: int = 0
+    mission_id: int = 1
+    time_slot: int = 0
+    battery_policy: int = SWARM_BATTERY_POLICY_RETURN_TO_CHARGE
+    crc16: int = 0
+
+    def _values(self) -> tuple:
+        return (
+            self.magic, self.version, self.drone_id, self.task_type,
+            self.sector_id, self.backup_sector_id, self.flags,
+            self.epoch, self.seq, self.altitude_layer_mm, self.lease_ttl_s,
+            self.time_slot_period_s, self.issued_at_ms, self.mission_id,
+            self.time_slot, self.battery_policy, self.crc16,
+        )
+
+    def pack(self) -> bytes:
+        body = MISSION_LEASE_STRUCT.pack(*self._values())
+        crc = crc16_ccitt(body[:-2])
+        return body[:-2] + struct.pack("<H", crc)
+
+    @classmethod
+    def unpack(cls, data: bytes) -> "MissionLeasePacket":
+        if len(data) != MISSION_LEASE_STRUCT.size:
+            raise ValueError("MissionLeasePacket size != 32")
+        return cls(*MISSION_LEASE_STRUCT.unpack(data))
+
+    def valid(self) -> bool:
+        body = MISSION_LEASE_STRUCT.pack(*self._values())
+        return (
+            self.magic == SWARM_MAGIC_MISSION_LEASE
+            and self.version == SWARM_VERSION
+            and self.crc16 == crc16_ccitt(body[:-2])
+        )
+
+    @property
+    def attack_only(self) -> bool:
+        return bool(self.flags & SWARM_LEASE_FLAG_ATTACK_ONLY)
 
 
 # ---------------------------------------------------------------------------

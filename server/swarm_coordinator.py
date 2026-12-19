@@ -23,6 +23,7 @@ from protocol import (
     SWARM_BATTERY_POLICY_MASK,
     SWARM_BATTERY_POLICY_RETURN_TO_CHARGE,
     ControlPacket,
+    MissionLeasePacket,
     MissionTargetPacket,
     RadarInterceptPacket,
     TelemetryPacket,
@@ -50,6 +51,9 @@ from protocol import (
     SWARM_RADAR_INTERCEPT_FLAG_HUMAN,
     SWARM_RADAR_INTERCEPT_FLAG_UAV,
     SWARM_RADAR_INTERCEPT_FLAG_VALID,
+    SWARM_LEASE_FLAG_ACTIVE,
+    SWARM_LEASE_FLAG_ATTACK_ONLY,
+    SWARM_LEASE_TASK_ATTACK,
 )
 
 try:
@@ -165,6 +169,11 @@ class DroneState:
     radar_intercept: Optional[object] = None
     radar_intercept_seq: int = 0
     last_radar_intercept_time: float = 0.0
+    lease_epoch: int = 1
+    lease_seq: int = 0
+    last_lease_time: float = 0.0
+    last_lease_policy: int = -1
+    lease_altitude_mm: int = 0
 
     pids: Dict[str, Pid] = field(default_factory=dict)
 
@@ -659,10 +668,46 @@ class SwarmCoordinator:
                          SWARM_BATTERY_POLICY_LAST_PASS):
             raise ValueError("battery policy must be 0 or 1")
         self.cfg.battery_policy = value
+        for d in self.drones.values():
+            d.lease_epoch = (d.lease_epoch + 1) & 0xFFFF
+            if d.lease_epoch == 0:
+                d.lease_epoch = 1
+            d.last_lease_time = 0.0
         log.info("Battery policy -> %s",
                  "LAST_PASS" if value == SWARM_BATTERY_POLICY_LAST_PASS
                  else "RETURN_TO_CHARGE")
         return value
+
+    # ------------------------------------------------------- mission lease
+    def _send_mission_lease(self, d: DroneState, now: float) -> None:
+        ids = sorted(self.drones.keys())
+        backup = d.drone_id
+        if d.drone_id in ids and len(ids) > 1:
+            backup = ids[(ids.index(d.drone_id) + 1) % len(ids)]
+        layer = (int(getattr(self.cfg, "altitude_layer_base_mm", 350)) +
+                 (d.drone_id % 3) * int(getattr(self.cfg, "altitude_layer_step_mm", 150)))
+        policy = self.battery_policy()
+        pkt = MissionLeasePacket(
+            drone_id=d.drone_id,
+            task_type=SWARM_LEASE_TASK_ATTACK,
+            sector_id=d.drone_id,
+            backup_sector_id=backup,
+            flags=SWARM_LEASE_FLAG_ATTACK_ONLY | SWARM_LEASE_FLAG_ACTIVE,
+            epoch=d.lease_epoch,
+            seq=d.lease_seq,
+            altitude_layer_mm=max(0, min(65535, layer)),
+            lease_ttl_s=max(0, int(getattr(self.cfg, "mission_lease_ttl_s", 0))),
+            time_slot_period_s=0,
+            issued_at_ms=int(now * 1000.0) & 0xFFFFFFFF,
+            mission_id=max(0, int(getattr(self.cfg, "mission_id", 1))) & 0xFFFFFFFF,
+            time_slot=d.drone_id & 0xFF,
+            battery_policy=policy,
+        )
+        d.lease_seq = (d.lease_seq + 1) & 0xFFFF
+        d.last_lease_time = now
+        d.last_lease_policy = policy
+        d.lease_altitude_mm = layer
+        self._send(d, pkt)
 
     # ------------------------------------------------------- radar intercept
     def _radar_contact_active(self, d: DroneState, now: float) -> bool:
@@ -920,6 +965,15 @@ class SwarmCoordinator:
             if d.packets_age(now) > self.cfg.drone_offline_timeout_s:
                 continue
 
+            # Mission Lease refresh (epoch/sector/altitude/TTL/policy).
+            if bool(getattr(self.cfg, "mission_lease_enabled", True)):
+                policy_now = self.battery_policy()
+                period = float(getattr(self.cfg, "mission_lease_period_s", 2.0))
+                if (d.last_lease_time == 0.0 or
+                        (now - d.last_lease_time) >= period or
+                        d.last_lease_policy != policy_now):
+                    self._send_mission_lease(d, now)
+
             # Radar intercept orders go out independently of the manual
             # control phases; stale contacts are dropped after the TTL.
             if d.radar_intercept is not None:
@@ -1035,5 +1089,8 @@ class SwarmCoordinator:
                         "target_id": int(getattr(d.radar_intercept, "target_id", 0)),
                         "range_m": round(float(getattr(d.radar_intercept, "range_m", 0.0)), 2),
                     } if self._radar_contact_active(d, now) else None),
+                "lease_epoch": int(d.lease_epoch),
+                "lease_altitude_mm": int(d.lease_altitude_mm),
+                "lease_battery_policy": int(d.last_lease_policy),
             }
         return out

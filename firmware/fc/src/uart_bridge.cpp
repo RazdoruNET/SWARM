@@ -3,23 +3,24 @@
 #include <driver/uart.h>
 #include <esp_idf_version.h>
 
+#include <stdio.h>
 #include <string.h>
 
 namespace {
-constexpr uart_port_t kUart = UART_NUM_2;
 constexpr int kUartRxBufSize = 4096;
 constexpr int kUartTxBufSize = 4096;
 constexpr int kUartEventQueueLen = 16;
 } // namespace
 
-bool UartBridge::begin() {
+bool UartBridge::begin(uint8_t port, int tx_pin, int rx_pin, uint32_t baud) {
+    port_ = port;
     tx_mutex_ = xSemaphoreCreateMutex();
     if (tx_mutex_ == nullptr) {
         return false;
     }
 
     uart_config_t cfg = {};
-    cfg.baud_rate = FC_UART_BAUD;
+    cfg.baud_rate = (int)baud;
     cfg.data_bits = UART_DATA_8_BITS;
     cfg.parity = UART_PARITY_DISABLE;
     cfg.stop_bits = UART_STOP_BITS_1;
@@ -30,24 +31,25 @@ bool UartBridge::begin() {
     cfg.source_clk = UART_SCLK_APB;
 #endif
 
-    esp_err_t err = uart_driver_install(kUart, kUartRxBufSize, kUartTxBufSize,
+    const uart_port_t uart = (uart_port_t)port_;
+    esp_err_t err = uart_driver_install(uart, kUartRxBufSize, kUartTxBufSize,
                                         kUartEventQueueLen, &uart_queue_, 0);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        Serial.printf("[UART] driver install failed: %d\n", (int)err);
+        Serial.printf("[UART%u] driver install failed: %d\n", (unsigned)port_, (int)err);
         return false;
     }
-    err = uart_param_config(kUart, &cfg);
+    err = uart_param_config(uart, &cfg);
     if (err != ESP_OK) {
-        Serial.printf("[UART] param config failed: %d\n", (int)err);
+        Serial.printf("[UART%u] param config failed: %d\n", (unsigned)port_, (int)err);
         return false;
     }
-    err = uart_set_pin(kUart, FC_UART_TX_PIN, FC_UART_RX_PIN,
+    err = uart_set_pin(uart, tx_pin, rx_pin,
                        UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
     if (err != ESP_OK) {
-        Serial.printf("[UART] set_pin failed: %d\n", (int)err);
+        Serial.printf("[UART%u] set_pin failed: %d\n", (unsigned)port_, (int)err);
         return false;
     }
-    uart_flush_input(kUart);
+    uart_flush_input(uart);
     resetParser();
     begun_ = true;
     return true;
@@ -57,7 +59,9 @@ bool UartBridge::startRxTask(UBaseType_t priority, BaseType_t core) {
     if (!begun_) {
         return false;
     }
-    BaseType_t ok = xTaskCreatePinnedToCore(&UartBridge::rxTaskThunk, "uart_rx",
+    char name[16];
+    snprintf(name, sizeof(name), "uart%u_rx", (unsigned)port_);
+    BaseType_t ok = xTaskCreatePinnedToCore(&UartBridge::rxTaskThunk, name,
                                              4096, this, priority, &rx_task_, core);
     return ok == pdPASS;
 }
@@ -148,6 +152,7 @@ void UartBridge::rxTaskThunk(void *arg) {
 }
 
 void UartBridge::rxTaskLoop() {
+    const uart_port_t uart = (uart_port_t)port_;
     uart_event_t event;
     uint8_t buf[128];
     for (;;) {
@@ -159,7 +164,7 @@ void UartBridge::rxTaskLoop() {
             size_t remaining = event.size;
             while (remaining > 0) {
                 const size_t want = remaining > sizeof(buf) ? sizeof(buf) : remaining;
-                const int n = uart_read_bytes(kUart, buf, want, pdMS_TO_TICKS(10));
+                const int n = uart_read_bytes(uart, buf, want, pdMS_TO_TICKS(10));
                 if (n <= 0) {
                     break;
                 }
@@ -185,7 +190,7 @@ void UartBridge::rxTaskLoop() {
         case UART_FIFO_OVF:
         case UART_BUFFER_FULL:
             ++framing_errors_;
-            uart_flush_input(kUart);
+            uart_flush_input(uart);
             xQueueReset(uart_queue_);
             resetParser();
             break;
@@ -217,11 +222,12 @@ bool UartBridge::sendFrame(uint8_t type, const void *payload, uint16_t len) {
     frame[5 + len] = (uint8_t)(crc & 0xFFu);
     frame[5 + len + 1] = (uint8_t)((crc >> 8) & 0xFFu);
 
+    const uart_port_t uart = (uart_port_t)port_;
     const size_t total = (size_t)5 + len + 2u;
-    const int written = uart_write_bytes(kUart, (const char *)frame, total);
+    const int written = uart_write_bytes(uart, (const char *)frame, total);
     bool ok = (written == (int)total);
     if (ok) {
-        uart_wait_tx_done(kUart, pdMS_TO_TICKS(20));
+        uart_wait_tx_done(uart, pdMS_TO_TICKS(20));
     }
 
     if (tx_mutex_ != nullptr) {
@@ -236,4 +242,12 @@ bool UartBridge::sendTelemetry(const TelemetryPacket &pkt) {
     copy.version = SWARM_VERSION;
     copy.crc16 = swarm_crc16_prefix(&copy, offsetof(TelemetryPacket, crc16));
     return sendFrame(SWARM_UART_TYPE_TELEMETRY, &copy, (uint16_t)sizeof(copy));
+}
+
+bool UartBridge::sendRpmTelemetry(const TelemetryRpmPacket &pkt) {
+    TelemetryRpmPacket copy = pkt;
+    copy.magic = SWARM_MAGIC_RPM_TELEMETRY;
+    copy.version = SWARM_VERSION;
+    copy.crc16 = swarm_crc16_prefix(&copy, offsetof(TelemetryRpmPacket, crc16));
+    return sendFrame(SWARM_UART_TYPE_RPM_TELEMETRY, &copy, (uint16_t)sizeof(copy));
 }

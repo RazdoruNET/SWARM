@@ -56,6 +56,7 @@ from protocol import (
     CamConfigPacket,
     CamStatusPacket,
     ControlPacket,
+    MissionLeasePacket,
     MissionTargetPacket,
     RadarInterceptPacket,
     SWARM_RADAR_INTERCEPT_FLAG_ENGAGE,
@@ -668,6 +669,9 @@ class VirtualDrone:
         self.radar_intercept: Optional[RadarInterceptPacket] = None
         self.radar_intercept_time = 0.0
         self.radar_guidance_active = False
+        self.mission_lease: Optional[MissionLeasePacket] = None
+        self.lease_epoch = -1
+        self.lease_seq = -1
         self.cam_cfg = CamConfigState()
         self.server_tracking_config_seen = False
         self.server_tracking_time = 0.0
@@ -910,6 +914,17 @@ class VirtualDrone:
                 return
             self.radar_intercept = pkt
             self.radar_intercept_time = recv_time
+        elif kind == "mission_lease":
+            if pkt.drone_id not in (self.drone_id, 0xFF):
+                return
+            if (pkt.epoch > self.lease_epoch or
+                    (pkt.epoch == self.lease_epoch and pkt.seq > self.lease_seq)):
+                self.mission_lease = pkt
+                self.lease_epoch = int(pkt.epoch)
+                self.lease_seq = int(pkt.seq)
+                self.battery_policy = int(pkt.battery_policy) & 0x03
+                if pkt.altitude_layer_mm > 0:
+                    self.altitude_layer_mm = int(pkt.altitude_layer_mm)
 
     def note_swarm_rx(self, now: float) -> None:
         self.last_swarm_rx_time = now
@@ -969,6 +984,8 @@ class VirtualDrone:
             "ir_fallback": bool(self.ir_fallback_active),
             "dead_hand": bool(self.dead_hand),
             "radar_guidance": bool(self.radar_guidance_active),
+            "lease_epoch": int(self.lease_epoch),
+            "lease_altitude_mm": int(self.altitude_layer_mm),
             "charging": bool(self.charging),
             "telemetry_bytes": self.last_telemetry_bytes,
             "cam_status_bytes": self.last_cam_status_bytes,
@@ -2240,6 +2257,9 @@ class VirtualDrone:
     def clear_dead_hand(self, now: float) -> None:
         self.dead_hand = False
         self.dead_hand_since = 0.0
+        self.mission_lease = None
+        self.lease_epoch = -1
+        self.lease_seq = -1
         self.battery_policy = SWARM_BATTERY_POLICY_RETURN_TO_CHARGE
         self.charging = False
         self.autonomous_role = SWARM_ROLE_AUTONOMOUS_SEARCH

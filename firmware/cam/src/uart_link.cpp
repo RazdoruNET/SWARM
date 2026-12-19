@@ -268,3 +268,11 @@ bool UartLink::sendRadarIntercept(const RadarInterceptPacket &pkt) {
     copy.crc16 = swarm_crc16_prefix(&copy, offsetof(RadarInterceptPacket, crc16));
     return sendFrame(SWARM_UART_TYPE_RADAR_INTERCEPT, &copy, (uint16_t)sizeof(copy));
 }
+
+bool UartLink::sendMissionLease(const MissionLeasePacket &pkt) {
+    MissionLeasePacket copy = pkt;
+    copy.magic = SWARM_MAGIC_MISSION_LEASE;
+    copy.version = SWARM_VERSION;
+    copy.crc16 = swarm_crc16_prefix(&copy, offsetof(MissionLeasePacket, crc16));
+    return sendFrame(SWARM_UART_TYPE_MISSION_LEASE, &copy, (uint16_t)sizeof(copy));
+}

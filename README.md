@@ -129,7 +129,7 @@
 - **Единый бинарный протокол:** [shared/protocol.h](./shared/protocol.h), [shared/protocol.py](./shared/protocol.py) — `struct` little-endian, packed, CRC16; общие константы и валидаторы для обоих ПАК.
 - **UDP (Wi-Fi 2.4 ГГц):** `5600` видео, `5601` телеметрия, `5602` управление, `5603` Wi-Fi CSI, `5604` радарный шлюз (борта/посты ↔ «матка»).
 - **ESP-NOW:** внутри ПАК «Рой» (beacon/mission/relay/CSI probe); **ИК-резерв** при подавлении радио.
-- **UART:** FC ↔ CAM 921 600; радарный модуль ↔ ESP32-хост; команда перехвата CAM → FC — `RADAR_INTERCEPT` (`0x0D`); **RS-485:** стационарные посты ПАК «Периметр» → «матка» (MAG `0x09`, RADAR_TRACK `0x0B`, RADAR_STATUS `0x0C`).
+- **UART:** FC ↔ CAM — UART2, 921 600 (GPIO17 TX / GPIO16 RX ↔ CAM GPIO15 RX / GPIO14 TX); FC ↔ бортовой магнитометр — отдельный UART1, 921 600 (GPIO14 TX / GPIO5 RX ↔ ONBOARD GPIO16 RX / GPIO17 TX); радарный модуль ↔ ESP32-хост; команда перехвата CAM → FC — `RADAR_INTERCEPT` (`0x0D`), Mission Lease CAM → FC — `MISSION_LEASE` (`0x0E`); FC → бортовой магнитометр — `RPM_TELEMETRY` (`0x0A`), обратно `MAG_UNIFIED` (`0x09`); **RS-485:** стационарные посты ПАК «Периметр» → «матка» (MAG `0x09`, RADAR_TRACK `0x0B`, RADAR_STATUS `0x0C`).
 - **HTTP/JSON:** только локальная веб-консоль оператора на «матке»; на бортах JSON/HTTP не используются.
 
 ---
@@ -184,7 +184,8 @@
                  ┌──────────────────── ESP32-WROOM-DA (полётный контроллер) ───────────────────┐
                  │  Core 1 (240 МГц): IMU → фильтр ориентации → PID 500–1000 Гц → микшер → PWM   │
                  │                     виртуальный бампер (стены + соседи), failsafe-автомат     │
-                 │  Core 0: UART2↔ESP32-CAM, I2C-опрос VL53L1X ×5, ESP-NOW RX/TX, телеметрия     │
+                 │  Core 0: UART2↔ESP32-CAM, UART1↔бортовой детектор, I2C-опрос VL53L1X ×5,      │
+                 │          ESP-NOW RX/TX, телеметрия                                            │
                  └───┬───────────────────────┬────────────────────────────┬──────────────────────┘
                      │ I2C 400–800 кГц       │ UART2 921600 8N1           │ PWM/DShot
           ┌──────────┴──────────┐   ┌────────┴─────────┐         ┌────────┴─────────┐
@@ -204,6 +205,7 @@ IMU и дальномеры делят одну шину I2C (`GPIO 21/22`); MPU
 |---|---|---|---|
 | Полётный контроллер | `ESP32-WROOM-DA` (2 ядра, 240 МГц) | Core 1 — контур стабилизации 500–1000 Гц; Core 0 — датчики/связь | — |
 | Видео- и радиомост | `ESP32-CAM` (AI-Thinker) + `OV2640` | 640×480 VGA, `PIXFORMAT_JPEG`, качество 12–15, внешняя антенна IPEX, без SD-карты (GPIO 14/15 свободны) | Wi-Fi 2.4 ГГц STA; UART2 |
+| Бортовой детектор | `ESP32` DevKit + МШУ/градиентометр (Project B) | БПФ 512, RPM-маскирование, `ThreatAlert`, `TARGET_LOCK` | UART1 FC (`GPIO14 TX / GPIO5 RX`), ADC `GPIO34`, `TARGET_LOCK` `GPIO26` |
 | IMU | `GY-521` (`MPU-6050`, I2C-адрес `0x68`) | I2C 400 кГц (до 800 кГц при коротких проводах); DLPF `0x1A=3` (42 Гц), гироскоп ±2000 °/с (по умолчанию) или ±1000 °/с, акселерометр ±8g; burst-read `0x3B..0x48` (14 байт); калибровка смещений 2 с покоя | I2C (`21/22`), INT `23` |
 | Дальномеры (антистолкновение) | 5× `VL53L1X` | Режим Short Distance (до 1.3–2 м), период 20–33 мс (30–50 Гц), неблокирующий асинхронный опрос на Core 0; адреса `0x30`–`0x34` | I2C (`21/22`) + XSHUT `18/19/4/13/33` |
 | Силовая часть | Кастомная PDB (FR4, CNC 3020) + импульсный BEC **5 В / 3 А** (`MP1584EN` / `TPS5430`) | Питание борта 5 В; контроль напряжения АКБ через делитель | — |
@@ -219,6 +221,8 @@ IMU и дальномеры делят одну шину I2C (`GPIO 21/22`); MPU
 | 23 | MPU-6050 INT | Data Ready (latch + clear-on-read) |
 | 16 | UART2 RX | ← `ESP32-CAM` GPIO 14 (TX), 921600 8N1, 3.3 В |
 | 17 | UART2 TX | → `ESP32-CAM` GPIO 15 (RX), 921600 8N1 |
+| 14 | UART1 TX | → `ONBOARD` GPIO 16 (RX), 921600 8N1, 3.3 В |
+| 5 | UART1 RX | ← `ONBOARD` GPIO 17 (TX), 921600 8N1, 3.3 В |
 | 25 | Мотор M1 (FR) | PWM 20 кГц / DShot; CW |
 | 26 | Мотор M2 (FL) | PWM 20 кГц / DShot; CCW |
 | 27 | Мотор M3 (RR) | PWM 20 кГц / DShot; CCW |
@@ -245,6 +249,8 @@ IMU и дальномеры делят одну шину I2C (`GPIO 21/22`); MPU
 | — | Питание | 5 В от BEC (или 3.3 В от отдельного LDO); общий GND с FC |
 
 Соединение плат: **CAM GPIO14 (TX) → WROOM GPIO16 (RX)**, **CAM GPIO15 (RX) ← WROOM GPIO17 (TX)**, **GND ↔ GND**, уровни 3.3 В. UART2 на FC настраивается через `uart_set_pin(UART_NUM_2, 17, 16, ...)`.
+
+Отдельный линк FC ↔ бортовой детектор (`firmware/onboard`): **WROOM GPIO14 (UART1 TX) → ONBOARD GPIO16 (RX)**, **WROOM GPIO5 (UART1 RX) ← ONBOARD GPIO17 (TX)**, **GND ↔ GND**, 921600 8N1, 3.3 В. `UART1` настраивается в `UartBridge::begin(1, 14, 5, 921600)`; линк CAM (`UART2`) при этом не затрагивается.
 
 ### 3.5 Последовательность инициализации VL53L1X (переназначение адресов)
 
@@ -298,11 +304,13 @@ M4 (RL, CW)  = T + roll + pitch - yaw
 | Канал | Транспорт | Содержимое | Частота | Задержка (цель) |
 |---|---|---|---|---|
 | FC ↔ CAM (внутри борта) | UART2, 921600 8N1, кадры `0xAA 0x55 … CRC16` | `ControlPacket`, `TelemetryPacket`, `CamConfigPacket`, `CamStatusPacket` | управление 30–60 Гц, телеметрия 50 Гц + по запросу | 0.1–0.5 мс |
+| FC ↔ бортовой детектор (внутри борта) | UART1, 921600 8N1, кадры `0xAA 0x55 … CRC16` | FC → детектор `TelemetryRpmPacket` (`0x0A`), детектор → FC `MagUnifiedPacket/ThreatAlert` (`0x09`) | RPM 50 Гц; тревога по событию | 0.1–0.5 мс |
 | CAM → Сервер (видео) | Wi-Fi 2.4 ГГц UDP, порт **5600** | `VideoChunkPacket` (фрагменты JPEG) | 25–30 FPS (активный) / 5–10 FPS (поиск) | кадр 15–30 мс + сеть 1–4 мс |
 | CAM → Сервер (телеметрия) | Wi-Fi UDP, порт **5601** | `TelemetryPacket` (86 байт) | 50 Гц | 1–4 мс |
 | CAM → Сервер (Wi-Fi CSI) | Wi-Fi UDP, порт **5603** | `WifiCsiPacket` (154 байта) | по кадру с принимаемых probe/beacon | 1–4 мс |
 | Радарный шлюз → Сервер | UDP, порт **5604** | `RadarTrackPacket` (50 Б) / `RadarStatusPacket` (42 Б) | по мере трека/статуса | до 10 мс |
 | Сервер → CAM (перехват) | Wi-Fi UDP, порт **5602** + HMAC; далее CAM → FC UART `0x0D` | `RadarInterceptPacket` (32 Б) | 5 Гц на назначенный борт | 1–4 мс + UART |
+| Сервер → CAM (миссия) | Wi-Fi UDP, порт **5602** + HMAC; далее CAM → FC UART `0x0E` | `MissionLeasePacket` (32 Б): epoch/сектор/высота/TTL/политика АКБ | 0.5 Гц + при смене политики | 1–4 мс + UART |
 | Борт ↔ Борт (CSI probe) | **ESP-NOW**, 2.4 ГГц | `WifiCsiProbePacket` (10 байт) | `CAM_CSI_PROBE_HZ` (по умолчанию 100 Гц) | < 3 мс |
 | Сервер → CAM (управление) | Wi-Fi UDP, порт **5602** | `ControlPacket` (24 байта), `CamConfigPacket` | 30–60 Гц | 1–4 мс |
 | Борт ↔ Борт (рой) | **ESP-NOW**, 2.4 ГГц, фиксированный канал AP | `SwarmBeaconPacket`, `SwarmRelayPacket` | маяки 10–20 Гц, ретрансляция по событию | < 3 мс на хоп |
@@ -311,13 +319,13 @@ M4 (RL, CW)  = T + roll + pitch - yaw
 
 Порты UDP задаются в одном месте (общий заголовок `shared/protocol.h`): `5600/5601/5602/5603/5604`. Сервер слушает 5600/5601/5603/5604 и шлёт на 5602. IP бортов назначаются DHCP с резервированием по MAC; IP сервера фиксирован `192.168.0.216`.
 
-**Безопасность канала управления.** Все пакеты сервер → борт (`ControlPacket`, `CamConfigPacket`, `MissionTargetPacket`, `RadarInterceptPacket`) дополняются 16-байтовым тегом HMAC-SHA256; тот же ключ (`SWARM_AUTH_KEY` на сервере, `CAM_AUTH_KEY` в прошивке) подписывает кадры ESP-NOW (beacon/mission/relay) и резервные кадры ИК-канала (`SwarmIrFrame`, payload 32 Б + 16 Б тег). CAM принимает UDP-команды только с IP сервера (`CAM_SERVER_IP`), проверяет `drone_id` и монотонный `seq` (защита от повтора). Wi-Fi-учётные данные, IP сервера и ключ хранятся в git-ignored `firmware/cam/include/swarm_secrets.h` (шаблон — `swarm_secrets.example.h`). Сервер по умолчанию слушает только `127.0.0.1`; для реального стенда задайте `SWARM_HOST=0.0.0.0` (или адрес интерфейса), `SWARM_AUTH_KEY` и, при необходимости, `SWARM_ALLOWED_DRONE_IPS`. SoftAP на CAM по умолчанию выключен (`CAM_ENABLE_SOFTAP=0`).
+**Безопасность канала управления.** Все пакеты сервер → борт (`ControlPacket`, `CamConfigPacket`, `MissionTargetPacket`, `RadarInterceptPacket`, `MissionLeasePacket`) дополняются 16-байтовым тегом HMAC-SHA256; тот же ключ (`SWARM_AUTH_KEY` на сервере, `CAM_AUTH_KEY` в прошивке) подписывает кадры ESP-NOW (beacon/mission/relay) и резервные кадры ИК-канала (`SwarmIrFrame`, payload 32 Б + 16 Б тег). CAM принимает UDP-команды только с IP сервера (`CAM_SERVER_IP`), проверяет `drone_id` и монотонный `seq` (защита от повтора). Wi-Fi-учётные данные, IP сервера и ключ хранятся в git-ignored `firmware/cam/include/swarm_secrets.h` (шаблон — `swarm_secrets.example.h`). Сервер по умолчанию слушает только `127.0.0.1`; для реального стенда задайте `SWARM_HOST=0.0.0.0` (или адрес интерфейса), `SWARM_AUTH_KEY` и, при необходимости, `SWARM_ALLOWED_DRONE_IPS`. SoftAP на CAM по умолчанию выключен (`CAM_ENABLE_SOFTAP=0`).
 
 ### 4.3 Бинарный протокол UDP и UART
 
 Общие правила: little-endian, packed-структуры, `magic` + `version` + `crc16` (CRC16-CCITT, полином `0x1021`, init `0xFFFF`, без финального XOR) в каждом пакете. При несовпадении CRC/версии пакет отбрасывается и учитывается в счётчике ошибок; на UART парсер скользит по байтам до следующего `0xAA 0x55`.
 
-**Типы пакетов:** `ControlPacket`, `TelemetryPacket`, `VideoChunkPacket`, `CamConfigPacket`, `CamStatusPacket`, `SwarmBeaconPacket`, `SwarmRelayPacket`, `RadarTrackPacket`, `RadarStatusPacket`, `RadarInterceptPacket`. Полные C-структуры — в Приложении A.
+**Типы пакетов:** `ControlPacket`, `TelemetryPacket`, `VideoChunkPacket`, `CamConfigPacket`, `CamStatusPacket`, `SwarmBeaconPacket`, `SwarmRelayPacket`, `RadarTrackPacket`, `RadarStatusPacket`, `RadarInterceptPacket`, `MissionLeasePacket`. Полные C-структуры — в Приложении A.
 
 - `ControlPacket` (сервер → борт, 24 Б): `flags` (ARM, ANGLE_MODE, ALT_HOLD, ESTOP), `roll/pitch` (сантиградусы в ANGLE-режиме или 0.1 °/с в RATE-режиме), `yaw_rate` (0.1 °/с), `throttle` 0..1000, `seq`, `timestamp_ms`.
 - `TelemetryPacket` (борт → сервер, 86 Б): `drone_id`, состояние, `link_age_ms`, `timestamp_us`, углы/скорости/ускорения IMU, высота, опциональный оптический поток, `motor[4]`, **`dist_mm[5]`** (низ, перед, лево, право, зад; `0xFFFF` — нет данных), напряжение АКБ.
@@ -685,7 +693,8 @@ typedef struct __attribute__((packed)) {          /* 60 bytes, IR fallback */
 /* UART frame: 0xAA 0x55 | type(1) | len(2 LE) | payload[len] | crc16(2 LE)
  * CRC16-CCITT (poly 0x1021, init 0xFFFF) over type+len+payload.
  * type: 0x01 CONTROL, 0x02 TELEMETRY, 0x03 CAM_CONFIG, 0x04 CAM_STATUS,
- *       0x0B RADAR_TRACK, 0x0C RADAR_STATUS, 0x0D RADAR_INTERCEPT
+ *       0x0B RADAR_TRACK, 0x0C RADAR_STATUS, 0x0D RADAR_INTERCEPT,
+ *       0x0E MISSION_LEASE
  */
 ```
 

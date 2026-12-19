@@ -49,7 +49,7 @@ OPA1612 (или NE5532) на +5 В, VREF = 1,65 В; две ступени:
 | GPIO | Назначение |
 |---|---|
 | GPIO34 | ADC1_CH6 — вход МШУ (через 1 кОм + 10 нФ) |
-| GPIO17 / GPIO16 | UART2 TX / RX — 921600, двусторонний линк с полётным контроллером |
+| GPIO17 / GPIO16 | UART2 TX / RX — 921600; TX → FC GPIO5 (UART1 RX), RX ← FC GPIO14 (UART1 TX) |
 | GPIO26 | `TARGET_LOCK` — HIGH при подтверждённой чужой цели |
 | GPIO2 | LED статуса |
 | GND | общая земля с FC |
@@ -58,6 +58,8 @@ OPA1612 (или NE5532) на +5 В, VREF = 1,65 В; две ступени:
 
 Оба направления используют общий UART-кадр SWARM:
 `0xAA 0x55 | type | len(LE16) | payload | CRC16(LE16)`, CRC16-CCITT (0x1021, init 0xFFFF).
+Физически линк идёт через UART2 детектора ↔ выделенный UART1 полётного контроллера
+(`FC GPIO14 TX → ONBOARD GPIO16 RX`, `FC GPIO5 RX ← ONBOARD GPIO17 TX`), 921600 8N1, общий GND.
 
 ### 2.1 FC -> детектор: `TelemetryRpmPacket` (type 0x0A, 24 байта)
 
