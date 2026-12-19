@@ -541,6 +541,7 @@ class WebConsole:
                 "control_hz": float(getattr(self.cfg, "control_hz", 30.0)),
                 "vision_mode": getattr(self.cfg, "vision_mode", "classic"),
                 "classic_mode": getattr(self.cfg, "classic_mode", "hsv"),
+                "target_type": int(getattr(self.cfg, "target_type", 0)),
                 "map_enabled": bool(getattr(self.cfg, "map_enabled", False)),
                 "csi_enabled": bool(getattr(self.cfg, "csi_enabled", False)),
                 "web_port": int(getattr(self.cfg, "web_port", 8080)),
