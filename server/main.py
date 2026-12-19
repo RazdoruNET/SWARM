@@ -59,6 +59,8 @@ class FrameProcessor:
         self._executor = ThreadPoolExecutor(max_workers=max_workers,
                                             thread_name_prefix="vision")
         self.dropped_frames = 0
+        self.last_latency_s: Optional[float] = None
+        self._cam_clock: Dict[int, dict] = {}
 
     def submit(self, frame: AssembledFrame) -> None:
         if frame.image is None and not frame.jpeg:
@@ -101,10 +103,29 @@ class FrameProcessor:
                     continue
                 self.coordinator.update_detection(drone_id, det, time.monotonic())
                 self.frames[drone_id] = image
+                self._track_latency(drone_id, frame)
                 # Bound HUD cache.
                 if len(self.frames) > 16:
                     oldest = next(iter(self.frames))
                     self.frames.pop(oldest, None)
+
+    def _track_latency(self, drone_id: int, frame) -> None:
+        """Estimate capture->display latency from the CAM millis stamp.
+
+        The CAM puts the low 16 bits of its uptime in VideoChunkHeader.reserved;
+        unwrap consecutive samples and anchor the clock on the first frame.
+        """
+        now = time.monotonic()
+        raw = int(getattr(frame, "cam_ms", 0)) & 0xFFFF
+        state = self._cam_clock.get(drone_id)
+        if state is None:
+            state = {"last_raw": raw, "unwrapped": raw, "offset": now - raw / 1000.0}
+            self._cam_clock[drone_id] = state
+        else:
+            state["unwrapped"] += (raw - state["last_raw"]) & 0xFFFF
+            state["last_raw"] = raw
+        latency = now - (state["unwrapped"] / 1000.0 + state["offset"])
+        self.last_latency_s = max(0.0, min(60.0, latency))
 
     def close(self) -> None:
         self.stop()
@@ -143,7 +164,9 @@ class SwarmServerApp:
         self.web = WebConsole(
             cfg, self.coordinator, self.wifi_sensing,
             frames_getter=lambda: (self.frame_processor.frames
-                                   if self.frame_processor is not None else {}))
+                                   if self.frame_processor is not None else {}),
+            latency_getter=lambda: (self.frame_processor.last_latency_s
+                                    if self.frame_processor is not None else None))
         self.stop_event: Optional[asyncio.Event] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._auto_arm_since: Optional[float] = None

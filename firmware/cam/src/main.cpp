@@ -511,17 +511,30 @@ static void cameraTaskLoop(void *arg) {
 static void videoTxTaskLoop(void *arg) {
     (void)arg;
     static uint8_t pkt_buf[sizeof(VideoChunkHeader) + SWARM_VIDEO_CHUNK_MAX];
-    /* Pace video chunks so the weak uplink keeps headroom for telemetry,
-     * CamStatus and CSI. Without pacing the TX queue saturates, sendto()
-     * starts failing for every packet and the server drops the drone link. */
-    uint32_t chunk_gap_ms = 500u;
-    uint32_t ok_streak = 0u;
+    /* Frame-level pacing keeps the weak uplink below saturation while always
+     * sending the freshest queued frame (older ones are dropped) so the video
+     * delay stays low. Adaptive: backs off on sendto() failures. */
+    uint32_t frame_gap_ms = 420u;
+    uint32_t next_send_ms = 0u;
     for (;;) {
         CamFrameMeta meta;
-        if (!cam.receiveFrame(meta, pdMS_TO_TICKS(100))) {
+        if (!cam.receiveFrame(meta, pdMS_TO_TICKS(50))) {
             continue;
         }
+        /* Drain the queue: send only the newest frame, release the rest. */
+        CamFrameMeta newer;
+        while (cam.receiveFrame(newer, 0)) {
+            cam.releaseSlot(meta.slot);
+            meta = newer;
+        }
         if (g_cam_mode_request != RUN_SERVER_GUIDED) {
+            cam.releaseSlot(meta.slot);
+            continue;
+        }
+        const uint32_t now = millis();
+        if ((int32_t)(next_send_ms - now) > 0) {
+            /* Not enough uplink budget yet: drop this frame and wait for a
+             * fresher one instead of queueing latency. */
             cam.releaseSlot(meta.slot);
             continue;
         }
@@ -551,7 +564,9 @@ static void videoTxTaskLoop(void *arg) {
             hdr.version = SWARM_VERSION;
             hdr.drone_id = g_drone_id;
             hdr.flags = meta.flags;
-            hdr.reserved = 0;
+            /* Low 16 bits of CAM millis at capture: lets the server measure
+             * real capture->receive->UI latency. */
+            hdr.reserved = (uint16_t)(meta.capture_ms & 0xFFFFu);
             hdr.frame_id = meta.frame_id;
             hdr.chunk_idx = chunk_idx;
             hdr.chunk_count = chunk_count;
@@ -562,28 +577,26 @@ static void videoTxTaskLoop(void *arg) {
             memcpy(pkt_buf, &hdr, sizeof(hdr));
             memcpy(pkt_buf + sizeof(hdr), frame + off, plen);
             if (!udpSendPort(SWARM_UDP_PORT_VIDEO, pkt_buf, sizeof(hdr) + plen)) {
-                /* TX queue is full: stop this frame, slow down and let the
-                 * Wi-Fi driver drain so small critical packets still fit. */
                 send_ok = false;
-                ok_streak = 0u;
-                chunk_gap_ms = (chunk_gap_ms * 3u) / 2u;
-                if (chunk_gap_ms > 1500u) {
-                    chunk_gap_ms = 1500u;
+                frame_gap_ms = (frame_gap_ms * 3u) / 2u;
+                if (frame_gap_ms > 1200u) {
+                    frame_gap_ms = 1200u;
                 }
-                g_dbg_video_gap_ms = chunk_gap_ms;
                 break;
             }
             ++chunk_idx;
-            g_dbg_video_gap_ms = chunk_gap_ms;
-            vTaskDelay(pdMS_TO_TICKS(chunk_gap_ms));
+            if (off + plen < frame_len) {
+                vTaskDelay(pdMS_TO_TICKS(15));
+            }
         }
         cam.releaseSlot(meta.slot);
+        g_dbg_video_gap_ms = frame_gap_ms;
         if (!send_ok) {
-            vTaskDelay(pdMS_TO_TICKS(200));
-        } else if (++ok_streak >= 2u) {
-            ok_streak = 0u;
-            if (chunk_gap_ms > 400u) {
-                chunk_gap_ms = (chunk_gap_ms * 85u) / 100u;
+            next_send_ms = millis() + frame_gap_ms;
+        } else {
+            next_send_ms = millis() + frame_gap_ms;
+            if (frame_gap_ms > 320u) {
+                frame_gap_ms = (frame_gap_ms * 97u) / 100u;
             }
         }
     }

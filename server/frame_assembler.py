@@ -34,6 +34,7 @@ class AssembledFrame:
     chunk_count: int
     addr: Tuple[str, int] = ("", 0)
     received_at: float = field(default_factory=time.monotonic)
+    cam_ms: int = 0
 
 
 @dataclass
@@ -46,6 +47,7 @@ class _Assembly:
     addr: Tuple[str, int]
     started: float
     updated: float
+    cam_ms: int = 0
     chunks: Dict[int, bytes] = field(default_factory=dict)
 
 
@@ -158,6 +160,7 @@ class FrameAssembler:
                 addr=addr,
                 started=now,
                 updated=now,
+                cam_ms=int(hdr.reserved),
             )
             self._pending[key] = assembly
         else:
@@ -200,6 +203,7 @@ class FrameAssembler:
             chunk_count=assembly.chunk_count,
             addr=assembly.addr,
             received_at=now,
+            cam_ms=assembly.cam_ms,
         )
 
     @staticmethod

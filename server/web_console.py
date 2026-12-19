@@ -60,11 +60,13 @@ class WebConsole:
     """Asyncio HTTP server exposing state and controls for the swarm."""
 
     def __init__(self, cfg, coordinator, sensing,
-                 frames_getter: Optional[Callable[[], Dict[int, object]]] = None) -> None:
+                 frames_getter: Optional[Callable[[], Dict[int, object]]] = None,
+                 latency_getter: Optional[Callable[[], Optional[float]]] = None) -> None:
         self.cfg = cfg
         self.coordinator = coordinator
         self.sensing = sensing
         self.frames_getter = frames_getter or (lambda: {})
+        self.latency_getter = latency_getter or (lambda: None)
         self._server: Optional[asyncio.AbstractServer] = None
         self._events: Deque[dict] = deque(maxlen=80)
         self._jpeg_cache: Dict[int, Tuple[object, bytes]] = {}
@@ -667,6 +669,13 @@ class WebConsole:
                 "summary": sensing.summary(now),
                 "links": sensing.links_summary(now),
             }
+
+        latency = self.latency_getter()
+        latency_ms = (int(round(float(latency) * 1000.0))
+                      if latency is not None else None)
+        for drone in drones:
+            if latency_ms is not None:
+                drone["video_latency_ms"] = latency_ms
 
         threats = []
         for drone in drones:

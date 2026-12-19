@@ -117,7 +117,11 @@
     const empty = $("video-empty");
     const stale = $("video-stale");
     $("video-title").textContent = drone ? `— борт #${drone.drone_id}` : "—";
-    $("video-fps").textContent = drone ? `${Number(drone.video_fps).toFixed(1)} fps` : "";
+    const localDelay = Number(drone ? drone.video_latency_ms : NaN);
+    const delayText = Number.isFinite(localDelay)
+      ? ` · задержка ${(localDelay / 1000).toFixed(2)} с` : "";
+    $("video-fps").textContent = drone
+      ? `${Number(drone.video_fps).toFixed(1)} fps${delayText}` : "";
     if (!drone) {
       img.classList.remove("live");
       stale.classList.add("hidden");
@@ -143,7 +147,7 @@
     }
     stale.classList.add("hidden");
     const now = performance.now();
-    if (lastVideoId !== drone.drone_id || now - lastVideoAt > 450) {
+    if (lastVideoId !== drone.drone_id || now - lastVideoAt > 250) {
       lastVideoId = drone.drone_id;
       lastVideoAt = now;
       img.src = `/api/frame/${drone.drone_id}.jpg?t=${Date.now()}`;
@@ -529,5 +533,5 @@
   }, 1000);
 
   refresh();
-  setInterval(refresh, 350);
+  setInterval(refresh, 250);
 })();

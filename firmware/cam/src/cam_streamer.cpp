@@ -164,6 +164,7 @@ bool CamStreamer::captureJpegToQueue(uint16_t frame_id, uint8_t flags, bool &dro
         return false;
     }
 
+    const uint32_t capture_ms = millis();
     int slot = -1;
     portENTER_CRITICAL(&slot_mux_);
     for (int i = 0; i < 2; ++i) {
@@ -204,6 +205,7 @@ bool CamStreamer::captureJpegToQueue(uint16_t frame_id, uint8_t flags, bool &dro
     CamFrameMeta meta;
     meta.slot = (uint8_t)slot;
     meta.len = len;
+    meta.capture_ms = capture_ms;
     meta.frame_id = frame_id;
     meta.flags = flags;
 

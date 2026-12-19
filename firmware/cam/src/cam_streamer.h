@@ -16,6 +16,7 @@ enum CamMode : uint8_t {
 struct CamFrameMeta {
     uint8_t slot = 0;
     uint32_t len = 0;
+    uint32_t capture_ms = 0;
     uint16_t frame_id = 0;
     uint8_t flags = 0;       /* VIDEO_FLAG_KEYFRAME */
 };
