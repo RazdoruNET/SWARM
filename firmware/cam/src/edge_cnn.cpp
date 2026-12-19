@@ -68,7 +68,7 @@ TinyCnnInt8Weights EdgeCnn::weights() const {
     w.conv2w = &kEdgeCnnConv2W[0][0][0][0];
     w.conv2b = kEdgeCnnConv2B;
     w.dense_w = kEdgeCnnDenseW;
-    w.dense_b = EDGE_CNN_DENSE_B;
+    w.dense_b = kEdgeCnnDenseB;
     w.input_scale = EDGE_CNN_INPUT_SCALE;
     w.output_scale = EDGE_CNN_OUTPUT_SCALE;
     w.conv1_mult = EDGE_CNN_CONV1_MULT;

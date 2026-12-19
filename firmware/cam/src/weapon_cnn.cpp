@@ -50,7 +50,7 @@ TinyCnnInt8Weights WeaponCnn::weights() const {
     w.conv2w = &kWeaponCnnConv2W[0][0][0][0];
     w.conv2b = kWeaponCnnConv2B;
     w.dense_w = kWeaponCnnDenseW;
-    w.dense_b = WEAPON_CNN_DENSE_B;
+    w.dense_b = kWeaponCnnDenseB;
     w.input_scale = WEAPON_CNN_INPUT_SCALE;
     w.output_scale = WEAPON_CNN_OUTPUT_SCALE;
     w.conv1_mult = WEAPON_CNN_CONV1_MULT;

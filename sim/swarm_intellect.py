@@ -153,12 +153,14 @@ class SwarmMind:
 
     def __init__(self, maze, scenario, drone_ids: List[int],
                  launch_xy: Optional[Tuple[float, float]] = None,
-                 config: Optional[SwarmConfig] = None) -> None:
+                 config: Optional[SwarmConfig] = None,
+                 lease_auth_key: Optional[bytes] = None) -> None:
         self.maze = maze
         self.scenario = scenario
         self.drone_ids = [int(d) for d in drone_ids]
         self.launch_xy = launch_xy or maze.start_center
         self.cfg = config or SwarmConfig()
+        self.lease_auth_key = lease_auth_key
         self.cqb = CqbPlanner(
             maze, getattr(scenario, "reachable_cells", None),
             launch_xy=self.launch_xy)
@@ -225,6 +227,7 @@ class SwarmMind:
             evade_hold_s=self.cfg.evade_hold_s,
             critical_battery_mv=self.cfg.rtb_battery_mv,
             battery_policy=self.cfg.battery_policy,
+            lease_auth_key=self.lease_auth_key,
         )
         self._issue_default_leases()
 
@@ -271,6 +274,7 @@ class SwarmMind:
             evade_hold_s=self.cfg.evade_hold_s,
             critical_battery_mv=self.cfg.rtb_battery_mv,
             battery_policy=self.cfg.battery_policy,
+            lease_auth_key=self.lease_auth_key,
         )
         self._issue_default_leases()
 

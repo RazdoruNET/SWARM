@@ -31,6 +31,7 @@ from resilient_tasking import (  # noqa: E402
     FSM_SEARCH,
     MissionLease,
     ResilientTasking,
+    sign_lease,
 )
 from swarm_intellect import SwarmConfig, SwarmMind  # noqa: E402
 from swarm_radio import SwarmRadio  # noqa: E402
@@ -150,6 +151,17 @@ class ResilienceUnitTests(unittest.TestCase):
             MissionLease("m1", 1, "assault", 1, 0, 1), 0.1))
         self.assertFalse(rt.issue_lease(
             MissionLease("m1", 2, "assault", 1, 0, 1), 0.2))
+        self.assertEqual(rt.lease_epoch(1), 2)
+
+    def test_lease_signature_is_verified_when_key_is_configured(self):
+        key = b"unit-test-lease-key"
+        rt = ResilientTasking([1], lease_auth_key=key)
+        lease = MissionLease("m1", 2, "assault", 1, 0, 1)
+        self.assertFalse(rt.issue_lease(lease, 0.0))
+        sign_lease(lease, key)
+        self.assertTrue(rt.issue_lease(lease, 0.1))
+        bad = MissionLease("m1", 3, "assault", 1, 0, 1, signature="00" * 16)
+        self.assertFalse(rt.issue_lease(bad, 0.2))
         self.assertEqual(rt.lease_epoch(1), 2)
 
     def test_degradation_hysteresis_and_physical_failsafe(self):

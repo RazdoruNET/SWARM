@@ -541,7 +541,7 @@ PY
 - `conv3x3` 8→16 + ReLU + maxpool 2 → `4×4×16`;
 - dense `256→1` + sigmoid; порог `EDGE_CNN_THRESHOLD`, веса — в `firmware/cam/include/edge_cnn_data.h`.
 
-Кандидат отбрасывается при `prob < EDGE_CNN_THRESHOLD`; лучший выбирается по `prob`, `confidence = round(prob*100)`. Workspace (~10 КБ) выделяется один раз в PSRAM с fallback на внутреннюю кучу; float-инференс на ESP32 FPU ≈90k MAC на кандидата. Если `edge_cnn_data.h`/память недоступны, `EdgeCv` автоматически возвращается к HSV-скорингу.
+Кандидат отбрасывается при `prob < EDGE_CNN_THRESHOLD`; лучший выбирается по `prob`, `confidence = round(prob*100)`. **Веса и активации — int8**, накопление — int32, межслойное масштабирование — fixed-point multiplier/shift; float остаётся только на входе/выходе. Workspace (`kTinyCnnWorkBytes ≈ 2.5 КБ`) выделяется один раз в PSRAM с fallback на внутреннюю кучу. Экспортёр `tools/export_cnn_to_firmware.py` считает калибровочные scale, квантует веса/биасы и на хосте сверяет int8-инференс с float-эталоном (для white-flag max err ≈ 0.039, для weapon ≈ 0.016). Если `edge_cnn_data.h`/память недоступны, `EdgeCv` автоматически возвращается к HSV-скорингу.
 
 Обучение и экспорт:
 
@@ -549,16 +549,16 @@ PY
 cd sim
 python train_cnn_vision.py --samples 1200 --epochs 40 --dataset /tmp/flag_crops.npz
 cd ../tools
-python export_cnn_to_firmware.py   # пишет edge_cnn_data.h + хост-сверка C++/numpy
+python export_cnn_to_firmware.py   # пишет int8 edge_cnn_data.h + хост-сверка C++/numpy
 ```
 
 #### Бортовая CNN силуэта оружия (`weapon_cnn.cpp`, `TARGET_TYPE_WEAPON_SHAPE`)
 
 Оружие не имеет цветового признака, поэтому HSV-путь для него отключён и вместо него работает то же скользящее окно 16×16, что и на сервере (`VisionEngine._detect_weapon_shape`): кадр QVGA RGB565 → grayscale **160×120** → три масштаба **32×24 / 64×48 / 96×72** (окно 16 px покрывает ~12–40 %, ~6–20 % и ~4–13 % ширины кадра) → окно нормализуется zero-mean/unit-variance уже внутри `WeaponCnn::scoreGray` (поэтому цвет и яркость не влияют) → та же архитектура `conv3×3 1→8 → pool → conv3×3 8→16 → pool → dense 256→1 → sigmoid`, порог `max(WEAPON_CNN_THRESHOLD, min(0.95, min_confidence/100))` (как на сервере).
 
-Стоимость: один инференс ≈12 мс на ESP32 FPU (≈90k MAC), поэтому полный проход (38 окон, шаг = пол-окна) идёт **инкрементально**: за один кадр в пределах `CAM_WEAPON_SCAN_BUDGET_MS` (40 мс) оценивается 2–3 окна, base- и level-буферы перестраиваются один раз на масштаб за проход. Полный проход ≈1,5–2 с, результат держится `CAM_WEAPON_RESULT_TTL_MS` (1800 мс). Плоские окна (`var < 1`) пропускаются — они нормализуются в нули, которые CNN ошибочно оценивает как оружие (та же защита есть и на сервере). Найденный bbox/центр/дистанция публикуются как обычный `EdgeDetection` → уходят в `MissionTargetPacket`-логику локального наведения FC и в LED-тревогу CAM.
+Стоимость: один инференс — ≈90k int8 MAC + int32 аккумуляция и fixed-point requantization (точный бюджет времени зависит от платы и требует замера на ESP32-CAM), поэтому полный проход (38 окон, шаг = пол-окна) идёт **инкрементально**: за один кадр в пределах `CAM_WEAPON_SCAN_BUDGET_MS` (40 мс) оценивается 2–3 окна, base- и level-буферы перестраиваются один раз на масштаб за проход. Полный проход ≈1,5–2 с, результат держится `CAM_WEAPON_RESULT_TTL_MS` (1800 мс). Плоские окна (`var < 1`) пропускаются — они нормализуются в нули, которые CNN ошибочно оценивает как оружие (та же защита есть и на сервере). Найденный bbox/центр/дистанция публикуются как обычный `EdgeDetection` → уходят в `MissionTargetPacket`-логику локального наведения FC и в LED-тревогу CAM.
 
-Веса: `cd tools && python export_cnn_to_firmware.py --kind weapon` (пишет `firmware/cam/include/weapon_cnn_data.h` и сверяет `WeaponCnn::scoreGray` с numpy).
+Веса int8: `cd tools && python export_cnn_to_firmware.py --kind weapon` (пишет `firmware/cam/include/weapon_cnn_data.h` и сверяет int8 `WeaponCnn::scoreGray` с float-эталоном).
 
 #### LED-тревога CAM (`main.cpp`, `CAM_LED_GPIO 33`)
 

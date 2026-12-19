@@ -19,16 +19,21 @@ Implements the degraded-mode layer described in the project design:
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Dict, List, Optional, Tuple
 
 try:
     from protocol import (
+        SWARM_AUTH_TAG_LEN,
         SWARM_BATTERY_POLICY_LAST_PASS,
         SWARM_BATTERY_POLICY_RETURN_TO_CHARGE,
     )
 except ImportError:  # pragma: no cover
+    SWARM_AUTH_TAG_LEN = 16
     SWARM_BATTERY_POLICY_RETURN_TO_CHARGE = 0
     SWARM_BATTERY_POLICY_LAST_PASS = 1
 
@@ -90,6 +95,26 @@ class MissionLease:
         }
 
 
+def lease_signing_bytes(lease: "MissionLease") -> bytes:
+    data = lease.to_dict()
+    data.pop("signature", None)
+    return json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def sign_lease(lease: "MissionLease", key: bytes) -> str:
+    """Sign a lease in-place with a truncated HMAC-SHA256 tag (hex)."""
+    digest = hmac.new(key, lease_signing_bytes(lease), hashlib.sha256).digest()
+    lease.signature = digest[:SWARM_AUTH_TAG_LEN].hex()
+    return lease.signature
+
+
+def verify_lease_signature(lease: "MissionLease", key: bytes) -> bool:
+    if not lease.signature:
+        return False
+    expected = hmac.new(key, lease_signing_bytes(lease), hashlib.sha256).digest()
+    return hmac.compare_digest(lease.signature, expected[:SWARM_AUTH_TAG_LEN].hex())
+
+
 @dataclass
 class DroneResilience:
     level: DegradationLevel = DegradationLevel.NOMINAL
@@ -111,7 +136,8 @@ class ResilientTasking:
                  search_timeout_s: float = 5.0,
                  evade_hold_s: float = 1.5,
                  critical_battery_mv: float = 7250.0,
-                 battery_policy: int = SWARM_BATTERY_POLICY_RETURN_TO_CHARGE) -> None:
+                 battery_policy: int = SWARM_BATTERY_POLICY_RETURN_TO_CHARGE,
+                 lease_auth_key: Optional[bytes] = None) -> None:
         self.drone_ids = [int(d) for d in drone_ids]
         self.degrade_hold_s = float(degrade_hold_s)
         self.recover_hold_s = float(recover_hold_s)
@@ -119,6 +145,7 @@ class ResilientTasking:
         self.evade_hold_s = float(evade_hold_s)
         self.critical_battery_mv = float(critical_battery_mv)
         self.battery_policy = int(battery_policy)
+        self.lease_auth_key = lease_auth_key
         self.leases: Dict[int, MissionLease] = {}
         self.drones: Dict[int, DroneResilience] = {
             int(d): DroneResilience(battery_policy=self.battery_policy)
@@ -127,8 +154,11 @@ class ResilientTasking:
 
     # ----------------------------------------------------------- leases
     def issue_lease(self, lease: MissionLease, now: float) -> bool:
-        """Accept a lease only if its epoch is newer; returns True if applied."""
+        """Accept a lease only if signed (when configured) and epoch is newer."""
         if lease.epoch < 0:
+            return False
+        if self.lease_auth_key is not None and not verify_lease_signature(
+                lease, self.lease_auth_key):
             return False
         cur = self.leases.get(int(lease.drone_id))
         if cur is not None and lease.epoch <= cur.epoch:

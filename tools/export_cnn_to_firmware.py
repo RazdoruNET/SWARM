@@ -4,8 +4,9 @@
 ``--kind flag`` reads ``sim/models/white_flag_cnn.npz`` and writes
 ``firmware/cam/include/edge_cnn_data.h``; ``--kind weapon`` reads
 ``sim/models/weapon_cnn.npz`` and writes ``firmware/cam/include/weapon_cnn_data.h``.
-Both headers carry the float weight tables, decision threshold and an FNV-1a
-checksum.
+Both headers carry int8 weight tables/activations scales, decision threshold and
+an FNV-1a checksum; the host verifier compares the int8 C++ inference against
+the float reference.
 
 The flag model is normalized with the per-pixel ``mean``/``std`` tables stored
 in the model; the weapon model is normalized per 16x16 window inside
@@ -143,7 +144,8 @@ def _requant_params(ratio: float):
     return mult, shift
 
 
-def _calibration_inputs(kind: str, model: dict, n: int = 192):
+def _calibration_inputs(kind: str, data: dict, n: int = 192):
+    spec = KINDS[kind]
     rng = np.random.RandomState(17)
     grays = []
     for i in range(n):
@@ -162,9 +164,9 @@ def _calibration_inputs(kind: str, model: dict, n: int = 192):
             g = rng.uniform(0, 255, (CNN_INPUT, CNN_INPUT))
         grays.append(np.clip(g, 0, 255) / 255.0)
     x = np.stack(grays)[:, None, :, :]
-    if model["normalize"] == "pixel":
-        mean = np.asarray(model["mean"], dtype=np.float64).reshape(1, 1, CNN_INPUT, CNN_INPUT)
-        std = np.asarray(model["std"], dtype=np.float64).reshape(1, 1, CNN_INPUT, CNN_INPUT)
+    if spec["normalize"] == "pixel":
+        mean = np.asarray(data["mean"], dtype=np.float64).reshape(1, 1, CNN_INPUT, CNN_INPUT)
+        std = np.asarray(data["std"], dtype=np.float64).reshape(1, 1, CNN_INPUT, CNN_INPUT)
         std = np.where(std > 1e-9, std, 1.0)
         x = (x - mean) / std
     else:
