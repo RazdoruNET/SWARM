@@ -152,6 +152,7 @@ extern "C" {
 /* CamConfig / CamStatus frame-size codes */
 #define CAM_FRAME_SIZE_QVGA           0u
 #define CAM_FRAME_SIZE_VGA            1u
+#define CAM_FRAME_SIZE_QQVGA          2u
 
 /* MissionTargetPacket target types and flags */
 #define TARGET_TYPE_HSV_COLOR         0u

@@ -961,7 +961,7 @@ static void netTaskLoop(void *arg) {
                 last_wifi_retry_ms = now;
                 WiFi.begin(CAM_STA_SSID, CAM_STA_PASS, CAM_WIFI_CHANNEL);
                 esp_wifi_set_ps(WIFI_PS_NONE);
-                WiFi.setTxPower(WIFI_POWER_13dBm);
+                WiFi.setTxPower(WIFI_POWER_17dBm);
             }
         }
 
@@ -1154,9 +1154,10 @@ static void netTaskLoop(void *arg) {
                               (unsigned long)g_dbg_tx_csi_fail,
                               (unsigned long)cam.capturedFrames(),
                               (unsigned long)cam.droppedFrames());
-                Serial.printf("[LINK] vlen=%lu gap=%lu\n",
+                Serial.printf("[LINK] vlen=%lu gap=%lu heap=%lu\n",
                               (unsigned long)g_dbg_video_len,
-                              (unsigned long)g_dbg_video_gap_ms);
+                              (unsigned long)g_dbg_video_gap_ms,
+                              (unsigned long)ESP.getFreeHeap());
                 last_rx_count = g_dbg_rx_total;
             }
         }
@@ -1181,7 +1182,7 @@ static bool wifiInit() {
     WiFi.setSleep(false);
     esp_wifi_set_ps(WIFI_PS_NONE);
     /* Moderate TX power: avoids supply sag/brown-out on long camera streams. */
-    WiFi.setTxPower(WIFI_POWER_13dBm);
+    WiFi.setTxPower(WIFI_POWER_17dBm);
 
     bool ap_ok = true;
 #if CAM_ENABLE_SOFTAP

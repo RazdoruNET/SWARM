@@ -15,6 +15,22 @@ inline uint8_t clampU8(int v, int lo, int hi) {
 void logCameraError(const char *what, esp_err_t err) {
     Serial.printf("[CAM] %s failed: 0x%04X\n", what, (unsigned)err);
 }
+
+framesize_t frameSizeEnum(uint8_t fs) {
+    if (fs == CAM_FRAME_SIZE_VGA) return FRAMESIZE_VGA;
+    if (fs == CAM_FRAME_SIZE_QQVGA) return FRAMESIZE_QQVGA;
+    return FRAMESIZE_QVGA;
+}
+
+void frameDimensions(uint8_t fs, uint16_t &w, uint16_t &h) {
+    if (fs == CAM_FRAME_SIZE_VGA) {
+        w = 640; h = 480;
+    } else if (fs == CAM_FRAME_SIZE_QQVGA) {
+        w = 160; h = 120;
+    } else {
+        w = 320; h = 240;
+    }
+}
 } // namespace
 
 camera_config_t CamStreamer::buildConfig(CamMode mode) {
@@ -44,8 +60,7 @@ camera_config_t CamStreamer::buildConfig(CamMode mode) {
 
     if (mode == CAM_MODE_SERVER_GUIDED) {
         config.pixel_format = PIXFORMAT_JPEG;
-        config.frame_size = (configured_frame_size_ == CAM_FRAME_SIZE_VGA)
-                                ? FRAMESIZE_VGA : FRAMESIZE_QVGA;
+        config.frame_size = frameSizeEnum(configured_frame_size_);
         config.jpeg_quality = configured_quality_;
     } else {
         config.pixel_format = PIXFORMAT_RGB565;
@@ -70,11 +85,12 @@ bool CamStreamer::initCamera(CamMode mode) {
     sensor_t *sensor = esp_camera_sensor_get();
     if (sensor != nullptr) {
         if (mode == CAM_MODE_SERVER_GUIDED) {
-            const bool vga = configured_frame_size_ == CAM_FRAME_SIZE_VGA;
-            sensor->set_framesize(sensor, vga ? FRAMESIZE_VGA : FRAMESIZE_QVGA);
+            sensor->set_framesize(sensor, frameSizeEnum(configured_frame_size_));
             sensor->set_quality(sensor, configured_quality_);
-            width_ = vga ? 640 : 320;
-            height_ = vga ? 480 : 240;
+            uint16_t w = 320, h = 240;
+            frameDimensions(configured_frame_size_, w, h);
+            width_ = w;
+            height_ = h;
             active_frame_size_ = configured_frame_size_;
             active_quality_ = configured_quality_;
             active_fps_ = CAM_SERVER_DEFAULT_FPS;
@@ -250,7 +266,9 @@ bool CamStreamer::applyServerConfig(const CamConfigPacket &cfg) {
     const uint8_t quality = clampU8(cfg.jpeg_quality, 0, 63);
     const uint8_t drop = clampU8(cfg.drop_ratio, 0, 100);
     const uint8_t frame_size = (cfg.frame_size == CAM_FRAME_SIZE_VGA)
-                                   ? CAM_FRAME_SIZE_VGA : CAM_FRAME_SIZE_QVGA;
+        ? CAM_FRAME_SIZE_VGA
+        : ((cfg.frame_size == CAM_FRAME_SIZE_QQVGA) ? CAM_FRAME_SIZE_QQVGA
+                                                     : CAM_FRAME_SIZE_QVGA);
 
     bool changed = (fps != active_fps_) || (quality != active_quality_) ||
                    (frame_size != active_frame_size_) ||
@@ -280,8 +298,10 @@ bool CamStreamer::applyServerConfig(const CamConfigPacket &cfg) {
     active_quality_ = quality;
     active_drop_ratio_ = drop;
     active_frame_size_ = frame_size;
-    width_ = (frame_size == CAM_FRAME_SIZE_QVGA) ? 320 : 640;
-    height_ = (frame_size == CAM_FRAME_SIZE_QVGA) ? 240 : 480;
+    uint16_t w = 320, h = 240;
+    frameDimensions(frame_size, w, h);
+    width_ = w;
+    height_ = h;
     return true;
 }
 
