@@ -422,6 +422,121 @@ def load_feedback_dataset(feedback_dir, rng: random.Random,
     return xs, ys, pos, len(ys) - pos
 
 
+def _frame_training_windows(frame: np.ndarray, label: float,
+                           rng: random.Random, probs=None):
+    """Extract 16x16 training windows from one full frame without bbox.
+
+    For positive frames the coherent cluster around the best-scoring window
+    is used when an existing model is supplied; otherwise the centre region.
+    Negative frames reinforce the top-scoring (false-positive) windows as
+    hard negatives plus a few random background windows.
+    """
+    xs: List[np.ndarray] = []
+    ys: List[float] = []
+    if frame is None:
+        return xs, ys
+    h, w = frame.shape[:2]
+    for target_w in (64, 96):
+        scale = float(target_w) / float(max(1, w))
+        target_h = max(16, int(round(h * scale)))
+        resized = cv2.resize(frame, (target_w, target_h),
+                             interpolation=cv2.INTER_AREA)
+        stride = max(2, target_w // 16)
+        grid = [(x, y)
+                for y in range(0, target_h - 16 + 1, stride)
+                for x in range(0, target_w - 16 + 1, stride)]
+        if not grid:
+            continue
+        centers = [(x + 8.0, y + 8.0) for (x, y) in grid]
+        feats_all = _frame_windows(resized, grid)
+        if probs is not None and len(probs) == len(feats_all):
+            order = [int(i) for i in np.argsort(-probs)]
+            if label > 0.5:
+                bx0, by0 = centers[order[0]]
+                cluster = [i for i in order
+                           if math.hypot(centers[i][0] - bx0,
+                                         centers[i][1] - by0) <= 16.0]
+                take = cluster[:6]
+            else:
+                take = order[:6]
+        else:
+            bc_x, bc_y = target_w * 0.5, target_h * 0.5
+            near = [i for i, (cx, cy) in enumerate(centers)
+                    if abs(cx - bc_x) <= target_w * 0.25 and
+                    abs(cy - bc_y) <= target_h * 0.25]
+            rng.shuffle(near)
+            take = near[:8] if label > 0.5 else near[:10]
+        if not take:
+            continue
+        take_set = set(take)
+        xs.extend(feats_all[take])
+        ys.extend([1.0 if label > 0.5 else 0.0] * len(take))
+        rest = [i for i in range(len(grid)) if i not in take_set]
+        rng.shuffle(rest)
+        soft = rest[:4]
+        if soft:
+            xs.extend(feats_all[soft])
+            ys.extend([0.0] * len(soft))
+    return xs, ys
+
+
+def load_image_folder_dataset(root, rng: random.Random,
+                              localizer_state=None):
+    """Train on two folders of licensed photos: ``weapon/`` and ``negative/``.
+
+    Expected layout::
+        <root>/weapon/*.jpg|png      armed people / visible weapons
+        <root>/negative/*.jpg|png    unarmed people, interiors, glare, wires
+
+    Images are weak-labelled: no bbox is required because windows are chosen
+    with the existing localizer (hard negatives on the false-positive spots).
+    """
+    root_path = Path(root)
+    if not root_path.is_dir():
+        return [], [], 0, 0
+    positive_names = ("weapon", "weapons", "armed", "positive")
+    negative_names = ("negative", "negatives", "unarmed", "civilian", "negative_background")
+    pos_dirs = [root_path / n for n in positive_names if (root_path / n).is_dir()]
+    neg_dirs = [root_path / n for n in negative_names if (root_path / n).is_dir()]
+    exts = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+    xs: List[np.ndarray] = []
+    ys: List[float] = []
+    for label, dirs in ((1.0, pos_dirs), (0.0, neg_dirs)):
+        for folder in dirs:
+            for path in sorted(folder.iterdir()):
+                if path.suffix.lower() not in exts or not path.is_file():
+                    continue
+                frame = cv2.imread(str(path))
+                if frame is None:
+                    continue
+                fx, fy = _frame_training_windows(
+                    frame, label, rng,
+                    probs=_frame_probs(frame, localizer_state))
+                xs.extend(fx)
+                ys.extend(fy)
+    pos = int(sum(1 for y in ys if y > 0.5))
+    return xs, ys, pos, len(ys) - pos
+
+
+def _frame_probs(frame: np.ndarray, state):
+    if state is None or frame is None:
+        return None
+    h, w = frame.shape[:2]
+    target_w = 96
+    scale = float(target_w) / float(max(1, w))
+    target_h = max(16, int(round(h * scale)))
+    resized = cv2.resize(frame, (target_w, target_h),
+                         interpolation=cv2.INTER_AREA)
+    stride = max(2, target_w // 16)
+    grid = [(x, y)
+            for y in range(0, target_h - 16 + 1, stride)
+            for x in range(0, target_w - 16 + 1, stride)]
+    if not grid:
+        return None
+    feats = _frame_windows(resized, grid)
+    return _window_probabilities(feats, state)
+
+
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="Train colour-invariant weapon-silhouette CNN")
     ap.add_argument("--samples", type=int, default=3000,
@@ -442,6 +557,8 @@ def parse_args(argv=None):
                     help="oversampling factor for real feedback windows")
     ap.add_argument("--init-model", default=None,
                     help="existing .npz to fine-tune from (e.g. models/weapon_cnn.npz)")
+    ap.add_argument("--dataset-dir", default=None,
+                    help="folder with weapon/ and negative/ subfolders of licensed photos")
     return ap.parse_args(argv)
 
 
@@ -483,6 +600,20 @@ def main(argv=None) -> int:
                   f"from {args.feedback_dir}", flush=True)
         else:
             print(f"[weapon] no live feedback in {args.feedback_dir} yet", flush=True)
+    if args.dataset_dir:
+        dxs, dys, dpos, dneg = load_image_folder_dataset(
+            args.dataset_dir, rng, localizer_state=init_state)
+        if dxs:
+            xs.extend(dxs)
+            ys.extend(dys)
+            pos += dpos
+            neg += dneg
+            print(f"[weapon] image folders: {len(dxs)} windows "
+                  f"(+{dpos} weapon / +{dneg} negative) from {args.dataset_dir}",
+                  flush=True)
+        else:
+            print(f"[weapon] no images found in {args.dataset_dir} "
+                  f"(expected weapon/ and negative/ subfolders)", flush=True)
     print(f"[weapon] dataset: {len(xs)} windows, positives={pos}, negatives={neg} "
           f"({time.time() - t0:.1f}s)", flush=True)
     if pos < 8 or neg < 8:
