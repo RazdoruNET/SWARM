@@ -12,8 +12,10 @@ if str(_SHARED) not in sys.path:
     sys.path.insert(0, str(_SHARED))
 
 from protocol import (  # noqa: E402
+    RadarInterceptPacket,
     RadarStatusPacket,
     RadarTrackPacket,
+    SWARM_UART_TYPE_RADAR_INTERCEPT,
     SWARM_UART_TYPE_RADAR_STATUS,
     SWARM_UART_TYPE_RADAR_TRACK,
     UartFrameParser,
@@ -89,6 +91,41 @@ class RadarProtocolTests(unittest.TestCase):
         self.assertEqual(len(got), 1)
         self.assertEqual(got[0][0], SWARM_UART_TYPE_RADAR_STATUS)
         self.assertTrue(RadarStatusPacket.unpack(got[0][1]).valid())
+
+    def test_intercept_roundtrip_and_uart_frame(self):
+        pkt = RadarInterceptPacket(
+            drone_id=3,
+            node_id=1,
+            target_id=42,
+            flags=0x07,
+            target_class=2,
+            seq=11,
+            timestamp_ms=1234,
+            x_cm=12345,
+            y_cm=-6789,
+            z_cm=450,
+            vx_cms=-1500,
+            vy_cms=25,
+            range_cm=14100,
+            confidence=91,
+        )
+        raw = pkt.pack()
+        self.assertEqual(len(raw), 32)
+        parsed = RadarInterceptPacket.unpack(raw)
+        self.assertTrue(parsed.valid())
+        self.assertEqual(parsed.x_cm, 12345)
+        self.assertEqual(parsed.y_cm, -6789)
+        self.assertEqual(parsed.target_id, 42)
+
+        corrupted = bytearray(raw)
+        corrupted[12] ^= 0x01
+        self.assertFalse(RadarInterceptPacket.unpack(bytes(corrupted)).valid())
+
+        frame = pack_uart_frame(SWARM_UART_TYPE_RADAR_INTERCEPT, raw)
+        parser = UartFrameParser()
+        got = [r for r in (parser.feed(b) for b in frame) if r]
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0], (SWARM_UART_TYPE_RADAR_INTERCEPT, raw))
 
 
 if __name__ == "__main__":

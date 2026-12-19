@@ -84,7 +84,7 @@
 #### 1.1.3 Стационарные посты «Периметра»
 
 - **Магнитно-индуктивный пост** — [firmware/perimeter](./firmware/perimeter), [MAG_PERIMETER.md](./docs/MAG_PERIMETER.md): рамка/градиентометр, МШУ, PCM1808 по I2S, длинное БПФ, CFAR, RS-485 (тип `0x09`, `MagUnifiedPacket`), опциональный 1PPS GPS.
-- **Радарный канал 60 ГГц** — [RADAR_UPGRADE.md](./docs/RADAR_UPGRADE.md): два варианта на выбор сборщика — бюджетный (LD6002/MR60BHA1 + зонная линза Френеля + сканер) и дальний (TI IWR6843ISK 3D MIMO + ESP32-S3); вывод в RS-485 пакетами `RadarTrackPacket` (`0x0B`) и `RadarStatusPacket` (`0x0C`).
+- **Радарный канал 60 ГГц** — [RADAR_UPGRADE.md](./docs/RADAR_UPGRADE.md): два варианта на выбор сборщика — бюджетный (LD6002/MR60BHA1 + зонная линза Френеля + сканер) и дальний (TI IWR6843ISK 3D MIMO + ESP32-S3); вывод в RS-485 пакетами `RadarTrackPacket` (`0x0B`) и `RadarStatusPacket` (`0x0C`); сервер назначает UAV-треки бортам и шлёт `RadarInterceptPacket` (UDP 5602 → CAM → UART `0x0D` → FC).
 - **Wi-Fi CSI sensing** — использует борта роя как источник CSI-кадров, но обработка и отображение выполняются на «матке» (см. [1.1.4](#wifi-csi)); это канал наблюдения ПАК «Периметр», а не бортовой алгоритм.
 
 <a id="wifi-csi"></a>
@@ -129,7 +129,7 @@
 - **Единый бинарный протокол:** [shared/protocol.h](./shared/protocol.h), [shared/protocol.py](./shared/protocol.py) — `struct` little-endian, packed, CRC16; общие константы и валидаторы для обоих ПАК.
 - **UDP (Wi-Fi 2.4 ГГц):** `5600` видео, `5601` телеметрия, `5602` управление, `5603` Wi-Fi CSI, `5604` радарный шлюз (борта/посты ↔ «матка»).
 - **ESP-NOW:** внутри ПАК «Рой» (beacon/mission/relay/CSI probe); **ИК-резерв** при подавлении радио.
-- **UART:** FC ↔ CAM 921 600; радарный модуль ↔ ESP32-хост; **RS-485:** стационарные посты ПАК «Периметр» → «матка» (MAG `0x09`, RADAR_TRACK `0x0B`, RADAR_STATUS `0x0C`).
+- **UART:** FC ↔ CAM 921 600; радарный модуль ↔ ESP32-хост; команда перехвата CAM → FC — `RADAR_INTERCEPT` (`0x0D`); **RS-485:** стационарные посты ПАК «Периметр» → «матка» (MAG `0x09`, RADAR_TRACK `0x0B`, RADAR_STATUS `0x0C`).
 - **HTTP/JSON:** только локальная веб-консоль оператора на «матке»; на бортах JSON/HTTP не используются.
 
 ---
@@ -302,6 +302,7 @@ M4 (RL, CW)  = T + roll + pitch - yaw
 | CAM → Сервер (телеметрия) | Wi-Fi UDP, порт **5601** | `TelemetryPacket` (86 байт) | 50 Гц | 1–4 мс |
 | CAM → Сервер (Wi-Fi CSI) | Wi-Fi UDP, порт **5603** | `WifiCsiPacket` (154 байта) | по кадру с принимаемых probe/beacon | 1–4 мс |
 | Радарный шлюз → Сервер | UDP, порт **5604** | `RadarTrackPacket` (50 Б) / `RadarStatusPacket` (42 Б) | по мере трека/статуса | до 10 мс |
+| Сервер → CAM (перехват) | Wi-Fi UDP, порт **5602** + HMAC; далее CAM → FC UART `0x0D` | `RadarInterceptPacket` (32 Б) | 5 Гц на назначенный борт | 1–4 мс + UART |
 | Борт ↔ Борт (CSI probe) | **ESP-NOW**, 2.4 ГГц | `WifiCsiProbePacket` (10 байт) | `CAM_CSI_PROBE_HZ` (по умолчанию 100 Гц) | < 3 мс |
 | Сервер → CAM (управление) | Wi-Fi UDP, порт **5602** | `ControlPacket` (24 байта), `CamConfigPacket` | 30–60 Гц | 1–4 мс |
 | Борт ↔ Борт (рой) | **ESP-NOW**, 2.4 ГГц, фиксированный канал AP | `SwarmBeaconPacket`, `SwarmRelayPacket` | маяки 10–20 Гц, ретрансляция по событию | < 3 мс на хоп |
@@ -310,13 +311,13 @@ M4 (RL, CW)  = T + roll + pitch - yaw
 
 Порты UDP задаются в одном месте (общий заголовок `shared/protocol.h`): `5600/5601/5602/5603/5604`. Сервер слушает 5600/5601/5603/5604 и шлёт на 5602. IP бортов назначаются DHCP с резервированием по MAC; IP сервера фиксирован `192.168.0.216`.
 
-**Безопасность канала управления.** Все пакеты сервер → борт (`ControlPacket`, `CamConfigPacket`, `MissionTargetPacket`) дополняются 16-байтовым тегом HMAC-SHA256; тот же ключ (`SWARM_AUTH_KEY` на сервере, `CAM_AUTH_KEY` в прошивке) подписывает кадры ESP-NOW (beacon/mission/relay) и резервные кадры ИК-канала (`SwarmIrFrame`, payload 32 Б + 16 Б тег). CAM принимает UDP-команды только с IP сервера (`CAM_SERVER_IP`), проверяет `drone_id` и монотонный `seq` (защита от повтора). Wi-Fi-учётные данные, IP сервера и ключ хранятся в git-ignored `firmware/cam/include/swarm_secrets.h` (шаблон — `swarm_secrets.example.h`). Сервер по умолчанию слушает только `127.0.0.1`; для реального стенда задайте `SWARM_HOST=0.0.0.0` (или адрес интерфейса), `SWARM_AUTH_KEY` и, при необходимости, `SWARM_ALLOWED_DRONE_IPS`. SoftAP на CAM по умолчанию выключен (`CAM_ENABLE_SOFTAP=0`).
+**Безопасность канала управления.** Все пакеты сервер → борт (`ControlPacket`, `CamConfigPacket`, `MissionTargetPacket`, `RadarInterceptPacket`) дополняются 16-байтовым тегом HMAC-SHA256; тот же ключ (`SWARM_AUTH_KEY` на сервере, `CAM_AUTH_KEY` в прошивке) подписывает кадры ESP-NOW (beacon/mission/relay) и резервные кадры ИК-канала (`SwarmIrFrame`, payload 32 Б + 16 Б тег). CAM принимает UDP-команды только с IP сервера (`CAM_SERVER_IP`), проверяет `drone_id` и монотонный `seq` (защита от повтора). Wi-Fi-учётные данные, IP сервера и ключ хранятся в git-ignored `firmware/cam/include/swarm_secrets.h` (шаблон — `swarm_secrets.example.h`). Сервер по умолчанию слушает только `127.0.0.1`; для реального стенда задайте `SWARM_HOST=0.0.0.0` (или адрес интерфейса), `SWARM_AUTH_KEY` и, при необходимости, `SWARM_ALLOWED_DRONE_IPS`. SoftAP на CAM по умолчанию выключен (`CAM_ENABLE_SOFTAP=0`).
 
 ### 4.3 Бинарный протокол UDP и UART
 
 Общие правила: little-endian, packed-структуры, `magic` + `version` + `crc16` (CRC16-CCITT, полином `0x1021`, init `0xFFFF`, без финального XOR) в каждом пакете. При несовпадении CRC/версии пакет отбрасывается и учитывается в счётчике ошибок; на UART парсер скользит по байтам до следующего `0xAA 0x55`.
 
-**Типы пакетов:** `ControlPacket`, `TelemetryPacket`, `VideoChunkPacket`, `CamConfigPacket`, `CamStatusPacket`, `SwarmBeaconPacket`, `SwarmRelayPacket`. Полные C-структуры — в Приложении A.
+**Типы пакетов:** `ControlPacket`, `TelemetryPacket`, `VideoChunkPacket`, `CamConfigPacket`, `CamStatusPacket`, `SwarmBeaconPacket`, `SwarmRelayPacket`, `RadarTrackPacket`, `RadarStatusPacket`, `RadarInterceptPacket`. Полные C-структуры — в Приложении A.
 
 - `ControlPacket` (сервер → борт, 24 Б): `flags` (ARM, ANGLE_MODE, ALT_HOLD, ESTOP), `roll/pitch` (сантиградусы в ANGLE-режиме или 0.1 °/с в RATE-режиме), `yaw_rate` (0.1 °/с), `throttle` 0..1000, `seq`, `timestamp_ms`.
 - `TelemetryPacket` (борт → сервер, 86 Б): `drone_id`, состояние, `link_age_ms`, `timestamp_us`, углы/скорости/ускорения IMU, высота, опциональный оптический поток, `motor[4]`, **`dist_mm[5]`** (низ, перед, лево, право, зад; `0xFFFF` — нет данных), напряжение АКБ.
@@ -684,7 +685,7 @@ typedef struct __attribute__((packed)) {          /* 60 bytes, IR fallback */
 /* UART frame: 0xAA 0x55 | type(1) | len(2 LE) | payload[len] | crc16(2 LE)
  * CRC16-CCITT (poly 0x1021, init 0xFFFF) over type+len+payload.
  * type: 0x01 CONTROL, 0x02 TELEMETRY, 0x03 CAM_CONFIG, 0x04 CAM_STATUS,
- *       0x0B RADAR_TRACK, 0x0C RADAR_STATUS (см. docs/RADAR_UPGRADE.md)
+ *       0x0B RADAR_TRACK, 0x0C RADAR_STATUS, 0x0D RADAR_INTERCEPT
  */
 ```
 

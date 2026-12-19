@@ -252,6 +252,10 @@ class Config:
     radar_track_ttl_s: float = _env_float("SWARM_RADAR_TRACK_TTL_S", 2.0)
     radar_node_timeout_s: float = _env_float("SWARM_RADAR_NODE_TIMEOUT_S", 5.0)
     radar_allowed_ips: tuple = _env_list("SWARM_RADAR_ALLOWED_IPS")
+    # Turn assigned UAV radar tracks into RadarInterceptPacket orders sent to
+    # the interceptor CAM/FC over the control port.
+    radar_intercept_enabled: bool = os.environ.get("SWARM_RADAR_INTERCEPT", "1") != "0"
+    radar_intercept_period_s: float = _env_float("SWARM_RADAR_INTERCEPT_PERIOD_S", 0.2)
 
     # ----------------------------------------------------------- web console
     # Lightweight HTTP operator console for the LAN (http://<host>:<port>).

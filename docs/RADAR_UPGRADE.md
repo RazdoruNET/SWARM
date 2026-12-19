@@ -6,7 +6,7 @@
 > **Прошивки:**
 > - Вариант 1: [firmware/radar_v1_lens](../firmware/radar_v1_lens)
 > - Вариант 2: [firmware/radar_v2_ti](../firmware/radar_v2_ti)
-> **Общий протокол:** [shared/protocol.h](../shared/protocol.h), [shared/protocol.py](../shared/protocol.py) — добавлены `RadarTrackPacket` (type `0x0B`) и `RadarStatusPacket` (type `0x0C`).
+> **Общий протокол:** [shared/protocol.h](../shared/protocol.h), [shared/protocol.py](../shared/protocol.py) — добавлены `RadarTrackPacket` (type `0x0B`), `RadarStatusPacket` (type `0x0C`) и `RadarInterceptPacket` (тип команды перехвата CAM → FC `0x0D`).
 
 Документ даёт сборщику комплекса два взаимоисключающих по бюджету и задачам варианта:
 
@@ -651,7 +651,7 @@ pio device monitor -b 115200
 ## 4. Интеграция в комплекс и общий протокол
 
 - **Транспорт:** общий UART-кадр `AA 55 | type | len(LE16) | payload | CRC16(LE16)` (CRC16-CCITT 0x1021, init 0xFFFF).
-- **Новые типы:** `SWARM_UART_TYPE_RADAR_TRACK = 0x0B`, `SWARM_UART_TYPE_RADAR_STATUS = 0x0C`.
+- **Новые типы:** `SWARM_UART_TYPE_RADAR_TRACK = 0x0B`, `SWARM_UART_TYPE_RADAR_STATUS = 0x0C`, `SWARM_UART_TYPE_RADAR_INTERCEPT = 0x0D` (CAM → FC).
 - **Структуры:** `RadarTrackPacket` (50 Б) и `RadarStatusPacket` (42 Б) добавлены в `shared/protocol.h` (с `SWARM_STATIC_ASSERT` на размеры и смещения CRC) и в `shared/protocol.py` (`RadarTrackPacket`, `RadarStatusPacket` с `pack()/unpack()/valid()`).
 - **Источники:** `SWARM_RADAR_SOURCE_LD6002_LENS=0`, `SWARM_RADAR_SOURCE_MR60BHA1=1`, `SWARM_RADAR_SOURCE_IWR6843=2`.
 - **Совместимость:** существующие типы (`0x01…0x0A`) и `MagUnifiedPacket` не изменены; новые типы могут идти по той же витой паре в общую шину главного поста.
@@ -693,4 +693,8 @@ pio device monitor -b 115200
 
 ## Серверный приём радара
 
-Сервер (`server/radar_tracking.py`) принимает `RadarTrackPacket` и `RadarStatusPacket` на UDP-порту **5604** (`SWARM_RADAR_PORT`, `SWARM_RADAR=0` отключает). Шлюз RS-485 → UDP формирует пакеты в формате `shared/protocol.h`; сервер проверяет CRC16, переводит дальность/азимут/угол места в X/Y/Z относительно радарного поста, ведёт TTL треков (2 с) и heartbeat постов (5 с), назначает UAV-треки свободным бортам детерминированно (ближайший трек — первому ID) и отдаёт сводку в `/api/state` (`radar.summary`, `radar.tracks`). UI-команда перехвата и единый SITL-сценарий «радар → 5 дронов» — следующий шаг P0.
+Сервер (`server/radar_tracking.py`) принимает `RadarTrackPacket` и `RadarStatusPacket` на UDP-порту **5604** (`SWARM_RADAR_PORT`, `SWARM_RADAR=0` отключает). Шлюз RS-485 → UDP формирует пакеты в формате `shared/protocol.h`; сервер проверяет CRC16, переводит дальность/азимут/угол места в X/Y/Z относительно радарного поста, ведёт TTL треков (2 с) и heartbeat постов (5 с), назначает UAV-треки свободным бортам детерминированно (ближайший трек — первому ID) и отдаёт сводку в `/api/state` (`radar.summary`, `radar.tracks`, `drones[].radar_intercept`).
+
+**Команда перехвата (P0 закрыт).** Назначенный трек превращается в `RadarInterceptPacket` (32 Б, `magic "SWRI"`): `drone_id`, `node_id`, `target_id`, флаги `VALID/ENGAGE/UAV/HUMAN`, координаты `x_cm/y_cm/z_cm` относительно радарного поста, скорость `vx_cms/vy_cms`, `range_cm`, `confidence`, CRC16. Сервер шлёт пакет на UDP **5602** с HMAC-тегом (`SWARM_RADAR_INTERCEPT=1`, период `SWARM_RADAR_INTERCEPT_PERIOD_S=0.2` с); в `ControlPacket` одновременно выставляется `CTRL_FLAG_RADAR_INTERCEPT (0x40)`. CAM проверяет HMAC/CRC/`drone_id`, зажигает тревожный LED и пересылает пакет в FC по UART (`SWARM_UART_TYPE_RADAR_INTERCEPT = 0x0D`) с `drone_id=0xFF` (у FC собственный MCU ID). FC хранит пакет с TTL 1 с, в `SERVER_GUIDED` при флаге `CTRL_FLAG_RADAR_INTERCEPT` и в `AUTONOMOUS_SWARM` при отсутствии локальной цели наводится по азимуту (`atan2(−y, x)`) и держит высоту `z_cm`; в SITL `VirtualDrone` выполняет 3D pure pursuit к точке `home_pos + (x,y,z)`. Ограничение реального FC: без локальной горизонтальной одометрии/дока (TD-5) реализовано наведение по пеленгу и высоте; полная 3D-навигация — после установки локальной навигации.
+
+**Проверка на реальном стенде.** Прошивки CAM (ESP32-CAM, MAC …:88, `192.168.0.188`) и FC (ESP32-WROOM, `drone_id=28`) собраны и прошиты; сервер поднят на `0.0.0.0` с `SWARM_AUTH_KEY=test-auth-key`. При подаче пяти `RadarTrackPacket` на UDP 5604 сервер назначил ближайший трек борту 88; в `/api/state` появилось `radar.summary` + `radar_intercept`, CAM в живом логе вывел `[RADAR] intercept node=1 target=20 x=5.00m ...` и включил тревожный LED (`alert=1 flashes=26`). UART-передача CAM→FC проверяется при физическом соединении GPIO14/15 ↔ GPIO16/17 (на текущем USB-стенде платы не соединены); FC прошит и стартует с новым обработчиком `0x0D`.

@@ -614,6 +614,10 @@ class WebConsole:
                 alt = round(float(d.altitude_m), 3)
             det = d.detection
             fresh_video = d.has_fresh_video(now)
+            ri = getattr(d, "radar_intercept", None)
+            ri_active = (ri is not None and
+                         (now - float(getattr(ri, "last_seen", 0.0))) <=
+                         float(getattr(self.cfg, "radar_track_ttl_s", 2.0)))
             drones.append({
                 "drone_id": did,
                 "ip": d.ip,
@@ -650,6 +654,11 @@ class WebConsole:
                 "has_stale_frame": did in frames and not fresh_video,
                 "control_age_ms": (int(max(0.0, now - d.last_control_time) * 1000.0)
                                    if getattr(d, "last_control_time", 0.0) else None),
+                "radar_intercept": ({
+                    "node_id": int(getattr(ri, "node_id", 0)),
+                    "target_id": int(getattr(ri, "target_id", 0)),
+                    "range_m": round(float(getattr(ri, "range_m", 0.0)), 2),
+                } if ri_active else None),
             })
 
         self._update_target_points(coord, now)

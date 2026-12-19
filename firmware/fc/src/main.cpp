@@ -119,6 +119,14 @@ struct SharedVisionState {
 static portMUX_TYPE g_shared_vision_mux = portMUX_INITIALIZER_UNLOCKED;
 static SharedVisionState g_shared_vision;
 
+/* Radar intercept order forwarded by the CAM (coordinates relative to the
+ * radar node / launch site).  TTL guards against stale targets. */
+#define RADAR_INTERCEPT_TTL_MS 1000u
+static portMUX_TYPE g_radar_mux = portMUX_INITIALIZER_UNLOCKED;
+static RadarInterceptPacket g_radar_intercept;
+static volatile bool g_have_radar_intercept = false;
+static volatile uint32_t g_radar_intercept_ms = 0;
+
 struct ControlRx {
     ControlPacket pkt;
     uint32_t rx_ms;
@@ -201,6 +209,43 @@ static void onUartFrame(void *user, uint8_t type,
             g_shared_vision.confidence = pkt.confidence;
             g_shared_vision.rx_ms = millis();
             taskEXIT_CRITICAL(&g_shared_vision_mux);
+        }
+        return;
+    }
+    if (type == SWARM_UART_TYPE_RADAR_INTERCEPT &&
+        len == sizeof(RadarInterceptPacket)) {
+        RadarInterceptPacket pkt;
+        memcpy(&pkt, payload, sizeof(pkt));
+        if (!swarm_validate_radar_intercept(&pkt)) {
+            return;
+        }
+        if (pkt.drone_id != SWARM_DRONE_ID_BROADCAST &&
+            pkt.drone_id != g_drone_id) {
+            return;
+        }
+        taskENTER_CRITICAL(&g_radar_mux);
+        g_radar_intercept = pkt;
+        g_have_radar_intercept = true;
+        g_radar_intercept_ms = millis();
+        taskEXIT_CRITICAL(&g_radar_mux);
+        {
+            static uint32_t last_log_ms = 0;
+            static uint32_t last_key = 0xFFFFFFFFu;
+            const uint32_t now_ms = millis();
+            const uint32_t key = ((uint32_t)pkt.node_id << 8) |
+                                 (uint32_t)pkt.target_id;
+            if ((uint32_t)(now_ms - last_log_ms) >= 2000u || key != last_key) {
+                last_log_ms = now_ms;
+                last_key = key;
+                Serial.printf("[FC] radar intercept node=%u target=%u "
+                              "x=%.2fm y=%.2fm z=%.2fm range=%.1fm conf=%u%%\n",
+                              (unsigned)pkt.node_id, (unsigned)pkt.target_id,
+                              (double)pkt.x_cm / 100.0,
+                              (double)pkt.y_cm / 100.0,
+                              (double)pkt.z_cm / 100.0,
+                              (double)pkt.range_cm / 100.0,
+                              (unsigned)pkt.confidence);
+            }
         }
         return;
     }
@@ -469,6 +514,40 @@ static void benchTaskLoop(void *arg) {
 /*  Flight controller task (Core 1, 1000 Hz)                                  */
 /* -------------------------------------------------------------------------- */
 
+static float radarWrapDeg(float a) {
+    a = fmodf(a + 180.0f, 360.0f);
+    if (a < 0.0f) a += 360.0f;
+    return a - 180.0f;
+}
+
+/* Radar intercept steering: yaw toward the target bearing and hold its
+ * altitude.  Horizontal dead-reckoning is not available yet (TD-5), so the
+ * vector is used as a bearing/altitude order; the server owns full 3D
+ * guidance for SITL / future local navigation. */
+static void computeRadarGuidance(const RadarInterceptPacket &ri,
+                                 const uint16_t tof_dist[SWARM_TOF_COUNT],
+                                 float yaw_deg, float &roll_sp,
+                                 float &pitch_sp, float &yaw_sp,
+                                 uint16_t &throttle_cmd, bool &angle_mode) {
+    const float target_yaw =
+        atan2f(-(float)ri.y_cm, (float)ri.x_cm) * 57.29578f;
+    const float diff = radarWrapDeg(target_yaw - yaw_deg);
+    roll_sp = 0.0f;
+    yaw_sp = fmaxf(-80.0f, fminf(80.0f, diff * 1.5f));
+    pitch_sp = (fabsf(diff) <= 20.0f) ? -8.0f : 0.0f;
+    const uint16_t down = tof_dist[SWARM_TOF_DOWN];
+    const float target_alt_mm =
+        fmaxf(150.0f, fminf(1500.0f, (float)ri.z_cm * 10.0f));
+    if (down != SWARM_TOF_NONE) {
+        const float err = target_alt_mm - (float)down;
+        const float cmd = fmaxf(280.0f, fminf(820.0f, 500.0f + 0.5f * err));
+        throttle_cmd = (uint16_t)(cmd + 0.5f);
+    } else {
+        throttle_cmd = 500u;
+    }
+    angle_mode = true;
+}
+
 static void fcTaskLoop(void *arg) {
     (void)arg;
     imu.attachDataReadyTask(xTaskGetCurrentTaskHandle());
@@ -602,6 +681,16 @@ static void fcTaskLoop(void *arg) {
         const bool battery_critical = battery_valid &&
                                       (battery_mv < BATTERY_CRITICAL_MV);
         const uint8_t battery_policy = g_battery_policy;
+
+        RadarInterceptPacket radar_pkt{};
+        bool radar_fresh = false;
+        taskENTER_CRITICAL(&g_radar_mux);
+        radar_pkt = g_radar_intercept;
+        radar_fresh = g_have_radar_intercept &&
+                      (radar_pkt.flags & SWARM_RADAR_INTERCEPT_FLAG_VALID) != 0 &&
+                      (radar_pkt.flags & SWARM_RADAR_INTERCEPT_FLAG_ENGAGE) != 0 &&
+                      (uint32_t)(now - g_radar_intercept_ms) <= RADAR_INTERCEPT_TTL_MS;
+        taskEXIT_CRITICAL(&g_radar_mux);
 
         const bool estop_cmd =
             (server_fresh && (server_ctrl.flags & CTRL_FLAG_ESTOP) != 0) ||
@@ -765,16 +854,22 @@ static void fcTaskLoop(void *arg) {
 
                 uint16_t throttle_cmd = server_ctrl.throttle;
                 if (throttle_cmd > MOTOR_MAX) throttle_cmd = MOTOR_MAX;
-                const bool angle_mode = (server_ctrl.flags & CTRL_FLAG_ANGLE_MODE) != 0;
+                bool angle_mode = (server_ctrl.flags & CTRL_FLAG_ANGLE_MODE) != 0;
                 float roll_sp = 0.0f;
                 float pitch_sp = 0.0f;
-                const float yaw_sp = (float)server_ctrl.yaw_rate / 10.0f;
+                float yaw_sp = (float)server_ctrl.yaw_rate / 10.0f;
                 if (angle_mode) {
                     roll_sp = (float)server_ctrl.roll / 100.0f;
                     pitch_sp = (float)server_ctrl.pitch / 100.0f;
                 } else {
                     roll_sp = (float)server_ctrl.roll / 10.0f;
                     pitch_sp = (float)server_ctrl.pitch / 10.0f;
+                }
+                if (radar_fresh &&
+                    (server_ctrl.flags & CTRL_FLAG_RADAR_INTERCEPT) != 0) {
+                    computeRadarGuidance(radar_pkt, tof_dist, est.yaw_deg,
+                                         roll_sp, pitch_sp, yaw_sp,
+                                         throttle_cmd, angle_mode);
                 }
 
                 if (!bumper.stale) {
@@ -877,6 +972,14 @@ static void fcTaskLoop(void *arg) {
                         pitch_sp = (float)local_ctrl.pitch / 10.0f;
                     }
                     yaw_sp = (float)local_ctrl.yaw_rate / 10.0f;
+                } else if (radar_fresh) {
+                    /* Radar intercept order takes over when the local
+                     * camera has no contact yet. */
+                    target_found_flag = true;
+                    g_target_found = true;
+                    computeRadarGuidance(radar_pkt, tof_dist, est.yaw_deg,
+                                         roll_sp, pitch_sp, yaw_sp,
+                                         throttle_cmd, angle_mode);
                 } else {
                     /* Shared vision: the swarm sees a target through a
                      * neighbour's camera even if our own lens does not. */

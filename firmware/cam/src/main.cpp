@@ -34,6 +34,7 @@ enum CamRunMode : uint8_t {
 static portMUX_TYPE g_state_mux = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE g_cfg_mux = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE g_target_mux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE g_radar_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static volatile uint8_t g_cam_mode_request = RUN_SERVER_GUIDED;
 static volatile uint8_t g_wifi_channel = (uint8_t)CAM_WIFI_CHANNEL;
@@ -55,6 +56,10 @@ static volatile uint32_t g_config_version = 1;
 static MissionTargetPacket g_mission_target;
 static volatile bool g_have_target = false;
 static volatile uint32_t g_target_version = 1;
+
+static RadarInterceptPacket g_radar_intercept;
+static volatile bool g_have_radar_intercept = false;
+static volatile uint32_t g_radar_intercept_ms = 0;
 
 static TelemetryPacket g_telemetry;
 static volatile bool g_have_telemetry = false;
@@ -792,6 +797,53 @@ static void handleServerDatagram(const uint8_t *buf, int len) {
         }
         ++g_target_version;
         uart.sendMissionTarget(target);
+    } else if (len == (int)(sizeof(RadarInterceptPacket) + SWARM_AUTH_TAG_LEN) &&
+               magic == SWARM_MAGIC_RADAR_INTERCEPT) {
+        RadarInterceptPacket radar;
+        memcpy(&radar, buf, sizeof(radar));
+        if (!swarm_auth_verify(buf, sizeof(radar), buf + sizeof(radar))) {
+            return;
+        }
+        if (!swarm_validate_radar_intercept(&radar)) {
+            return;
+        }
+        if (radar.drone_id != SWARM_DRONE_ID_BROADCAST &&
+            radar.drone_id != (uint8_t)g_drone_id) {
+            return;
+        }
+        taskENTER_CRITICAL(&g_radar_mux);
+        g_radar_intercept = radar;
+        g_have_radar_intercept = true;
+        g_radar_intercept_ms = millis();
+        taskEXIT_CRITICAL(&g_radar_mux);
+        if ((radar.flags & SWARM_RADAR_INTERCEPT_FLAG_ENGAGE) != 0) {
+            g_last_target_alert_ms = millis();
+        }
+        /* The FC has its own MCU MAC/ID distinct from the CAM's network ID;
+         * the UART link is point-to-point, so forward as broadcast for FC. */
+        RadarInterceptPacket fwd = radar;
+        fwd.drone_id = SWARM_DRONE_ID_BROADCAST;
+        uart.sendRadarIntercept(fwd);
+        {
+            static uint32_t last_log_ms = 0;
+            static uint32_t last_key = 0xFFFFFFFFu;
+            const uint32_t now_ms = millis();
+            const uint32_t key = ((uint32_t)radar.node_id << 8) |
+                                 (uint32_t)radar.target_id;
+            if ((uint32_t)(now_ms - last_log_ms) >= 2000u || key != last_key) {
+                last_log_ms = now_ms;
+                last_key = key;
+                Serial.printf("[RADAR] intercept node=%u target=%u "
+                              "x=%.2fm y=%.2fm z=%.2fm range=%.1fm conf=%u%%\n",
+                              (unsigned)radar.node_id,
+                              (unsigned)radar.target_id,
+                              (double)radar.x_cm / 100.0,
+                              (double)radar.y_cm / 100.0,
+                              (double)radar.z_cm / 100.0,
+                              (double)radar.range_cm / 100.0,
+                              (unsigned)radar.confidence);
+            }
+        }
     }
 }
 

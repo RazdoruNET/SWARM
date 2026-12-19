@@ -34,6 +34,7 @@ extern "C" {
 #define SWARM_MAGIC_RPM_TELEMETRY     0x53575250UL  /* "SWRP" FC -> onboard detector RPM packet */
 #define SWARM_MAGIC_RADAR_TRACK       0x53575244UL  /* "SWRD" radar target track */
 #define SWARM_MAGIC_RADAR_STATUS      0x53575253UL  /* "SWRS" radar node status / vitals */
+#define SWARM_MAGIC_RADAR_INTERCEPT   0x53575249UL  /* "SWRI" server -> interceptor radar target */
 
 #define SWARM_UDP_PORT_VIDEO          5600u
 #define SWARM_UDP_PORT_TELEM          5601u
@@ -93,6 +94,7 @@ extern "C" {
 /* Higher bits are used by the ESP32-CAM local CV fallback over UART */
 #define CTRL_FLAG_LOCAL_GUIDE         0x10u
 #define CTRL_FLAG_TARGET_FOUND        0x20u
+#define CTRL_FLAG_RADAR_INTERCEPT     0x40u  /* FC: steer toward fresh RadarInterceptPacket */
 
 /* TelemetryPacket flags */
 #define TELEM_FLAG_IMU_OK             0x01u
@@ -199,6 +201,7 @@ extern "C" {
 #define SWARM_UART_TYPE_RPM_TELEMETRY 0x0Au  /* FC -> onboard detector: TelemetryRpmPacket */
 #define SWARM_UART_TYPE_RADAR_TRACK   0x0Bu  /* radar node -> main post: RadarTrackPacket */
 #define SWARM_UART_TYPE_RADAR_STATUS  0x0Cu  /* radar node -> main post: RadarStatusPacket */
+#define SWARM_UART_TYPE_RADAR_INTERCEPT 0x0Du /* CAM -> FC: RadarInterceptPacket */
 #define SWARM_UART_MAX_PAYLOAD        128u
 #define SWARM_UART_FRAME_MAX          (5u + SWARM_UART_MAX_PAYLOAD + 2u)
 
@@ -571,6 +574,36 @@ typedef struct SWARM_PACKED {                    /* 42 bytes */
     uint16_t crc16;            /* over bytes [0..39] */
 } RadarStatusPacket;
 
+/* Server -> interceptor: radar-derived intercept order.  Coordinates are
+ * relative to the radar node (x forward, y left, z up); cm resolution keeps
+ * the packet compact and covers >300 m.  The server sends it to the CAM on
+ * the control UDP port (with HMAC); the CAM forwards it to the FC over UART. */
+#define SWARM_RADAR_INTERCEPT_FLAG_VALID   0x01u
+#define SWARM_RADAR_INTERCEPT_FLAG_ENGAGE  0x02u
+#define SWARM_RADAR_INTERCEPT_FLAG_UAV     0x04u
+#define SWARM_RADAR_INTERCEPT_FLAG_HUMAN   0x08u
+
+typedef struct SWARM_PACKED {                    /* 32 bytes */
+    uint32_t magic;            /* SWARM_MAGIC_RADAR_INTERCEPT */
+    uint8_t  version;
+    uint8_t  drone_id;         /* assigned interceptor, 0xFF = broadcast */
+    uint8_t  node_id;          /* radar node */
+    uint8_t  target_id;        /* low 8 bits of radar target id */
+    uint8_t  flags;            /* SWARM_RADAR_INTERCEPT_FLAG_* */
+    uint8_t  target_class;     /* SWARM_RADAR_CLASS_* */
+    uint16_t seq;
+    uint32_t timestamp_ms;
+    int16_t  x_cm;             /* target position relative to radar node */
+    int16_t  y_cm;             /* + left */
+    int16_t  z_cm;             /* + up */
+    int16_t  vx_cms;           /* target velocity, forward */
+    int16_t  vy_cms;           /* target velocity, left */
+    uint16_t range_cm;         /* slant range */
+    uint8_t  confidence;       /* 0..100 % */
+    uint8_t  reserved;
+    uint16_t crc16;            /* over bytes [0..29] */
+} RadarInterceptPacket;
+
 typedef struct SWARM_PACKED {                    /* 26 bytes */
     uint32_t magic;            /* SWARM_MAGIC_MAG_DETECT */
     uint8_t  version;
@@ -621,6 +654,8 @@ SWARM_STATIC_ASSERT(sizeof(RadarTrackPacket) == 50, "RadarTrackPacket must be 50
 SWARM_STATIC_ASSERT(offsetof(RadarTrackPacket, crc16) == 48, "RadarTrackPacket CRC offset");
 SWARM_STATIC_ASSERT(sizeof(RadarStatusPacket) == 42, "RadarStatusPacket must be 42 bytes");
 SWARM_STATIC_ASSERT(offsetof(RadarStatusPacket, crc16) == 40, "RadarStatusPacket CRC offset");
+SWARM_STATIC_ASSERT(sizeof(RadarInterceptPacket) == 32, "RadarInterceptPacket must be 32 bytes");
+SWARM_STATIC_ASSERT(offsetof(RadarInterceptPacket, crc16) == 30, "RadarInterceptPacket CRC offset");
 
 /* -------------------------------------------------------------------------- */
 /*  CRC16-CCITT (poly 0x1021, init 0xFFFF, no final xor)                      */
@@ -809,6 +844,11 @@ static inline int swarm_validate_radar_track(const RadarTrackPacket *p) {
 static inline int swarm_validate_radar_status(const RadarStatusPacket *p) {
     return p->magic == SWARM_MAGIC_RADAR_STATUS && p->version == SWARM_VERSION &&
            p->crc16 == swarm_crc16_prefix(p, offsetof(RadarStatusPacket, crc16));
+}
+
+static inline int swarm_validate_radar_intercept(const RadarInterceptPacket *p) {
+    return p->magic == SWARM_MAGIC_RADAR_INTERCEPT && p->version == SWARM_VERSION &&
+           p->crc16 == swarm_crc16_prefix(p, offsetof(RadarInterceptPacket, crc16));
 }
 
 #ifdef __cplusplus

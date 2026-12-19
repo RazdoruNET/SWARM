@@ -227,7 +227,8 @@ class SwarmServerApp:
                 f"Радар: БПЛА {len(uavs)} (ближайший {uavs[0].range_m:.1f} м)")
             log.warning("[RADAR] UAV tracks=%d nearest=%.1fm", len(uavs),
                         uavs[0].range_m)
-        self.radar.assign_interceptors(self.coordinator.drone_ids(), now)
+        assign = self.radar.assign_interceptors(self.coordinator.drone_ids(), now)
+        self.coordinator.apply_radar_assignments(assign, now)
 
     def _on_relay(self, info: dict, addr: Tuple[str, int]) -> None:
         # Reassembled telemetry/cam-status relay payloads are already routed by
@@ -312,7 +313,8 @@ class SwarmServerApp:
             self.coordinator.expire_opponents(now)
             self.wifi_sensing.expire(now)
             self.radar.expire(now)
-            self.radar.assign_interceptors(self.coordinator.drone_ids(), now)
+            assign = self.radar.assign_interceptors(self.coordinator.drone_ids(), now)
+            self.coordinator.apply_radar_assignments(assign, now)
             if self.cfg.auto_arm and not self._auto_armed:
                 active = self.coordinator.active_drones(now)
                 if active:

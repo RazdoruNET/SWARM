@@ -24,6 +24,7 @@ from protocol import (
     SWARM_BATTERY_POLICY_RETURN_TO_CHARGE,
     ControlPacket,
     MissionTargetPacket,
+    RadarInterceptPacket,
     TelemetryPacket,
     compute_auth_tag,
     SWARM_TOF_NONE,
@@ -42,8 +43,13 @@ from protocol import (
     CTRL_FLAG_ANGLE_MODE,
     CTRL_FLAG_ALT_HOLD,
     CTRL_FLAG_ESTOP,
+    CTRL_FLAG_RADAR_INTERCEPT,
     CTRL_FLAG_TARGET_FOUND,
     TARGET_CFG_FLAG_TARGET_ALERT,
+    SWARM_RADAR_INTERCEPT_FLAG_ENGAGE,
+    SWARM_RADAR_INTERCEPT_FLAG_HUMAN,
+    SWARM_RADAR_INTERCEPT_FLAG_UAV,
+    SWARM_RADAR_INTERCEPT_FLAG_VALID,
 )
 
 try:
@@ -156,6 +162,9 @@ class DroneState:
     last_cam_config_sig: int = -1
     last_mission_time: float = 0.0
     last_mission_alert: int = -1
+    radar_intercept: Optional[object] = None
+    radar_intercept_seq: int = 0
+    last_radar_intercept_time: float = 0.0
 
     pids: Dict[str, Pid] = field(default_factory=dict)
 
@@ -655,9 +664,69 @@ class SwarmCoordinator:
                  else "RETURN_TO_CHARGE")
         return value
 
+    # ------------------------------------------------------- radar intercept
+    def _radar_contact_active(self, d: DroneState, now: float) -> bool:
+        c = d.radar_intercept
+        if c is None:
+            return False
+        last_seen = float(getattr(c, "last_seen", 0.0))
+        ttl = float(getattr(self.cfg, "radar_track_ttl_s", 2.0))
+        return last_seen > 0.0 and (now - last_seen) <= ttl
+
+    def apply_radar_assignments(self, assignments: Dict[int, object],
+                                now: float) -> None:
+        """Store/clear radar contacts assigned to interceptors."""
+        if not bool(getattr(self.cfg, "radar_intercept_enabled", True)):
+            for d in self.drones.values():
+                d.radar_intercept = None
+            return
+        for did, d in self.drones.items():
+            d.radar_intercept = assignments.get(int(did))
+
+    def clear_radar_intercepts(self) -> None:
+        for d in self.drones.values():
+            d.radar_intercept = None
+
+    def _send_radar_intercept(self, d: DroneState, now: float) -> None:
+        c = d.radar_intercept
+        if c is None:
+            return
+        flags = SWARM_RADAR_INTERCEPT_FLAG_VALID | SWARM_RADAR_INTERCEPT_FLAG_ENGAGE
+        if bool(getattr(c, "is_uav", False)):
+            flags |= SWARM_RADAR_INTERCEPT_FLAG_UAV
+        if bool(getattr(c, "is_human", False)):
+            flags |= SWARM_RADAR_INTERCEPT_FLAG_HUMAN
+        x_cm = int(round(float(getattr(c, "x_m", 0.0)) * 100.0))
+        y_cm = int(round(float(getattr(c, "y_m", 0.0)) * 100.0))
+        z_cm = int(round(float(getattr(c, "z_m", 0.0)) * 100.0))
+        vx_cm = int(round(float(getattr(c, "velocity_mps", 0.0)) * 100.0))
+        pkt = RadarInterceptPacket(
+            drone_id=d.drone_id,
+            node_id=int(getattr(c, "node_id", 0)),
+            target_id=int(getattr(c, "target_id", 0)) & 0xFF,
+            flags=flags,
+            target_class=int(getattr(c, "target_class", 0)),
+            seq=d.radar_intercept_seq,
+            timestamp_ms=int(now * 1000.0) & 0xFFFFFFFF,
+            x_cm=max(-32768, min(32767, x_cm)),
+            y_cm=max(-32768, min(32767, y_cm)),
+            z_cm=max(-32768, min(32767, z_cm)),
+            vx_cms=max(-32768, min(32767, vx_cm)),
+            vy_cms=0,
+            range_cm=max(0, min(65535, int(round(
+                float(getattr(c, "range_m", 0.0)) * 100.0)))),
+            confidence=max(0, min(100, int(round(
+                float(getattr(c, "confidence", 0.0)) * 100.0)))),
+        )
+        d.radar_intercept_seq = (d.radar_intercept_seq + 1) & 0xFFFF
+        d.last_radar_intercept_time = now
+        self._send(d, pkt)
+
     def _send_control(self, d: DroneState, now: float, flags: int,
                       roll: float, pitch: float, yaw_rate: float,
                       throttle: float) -> None:
+        if self._radar_contact_active(d, now):
+            flags |= CTRL_FLAG_RADAR_INTERCEPT
         pkt = ControlPacket(
             drone_id=d.drone_id,
             flags=flags & 0xFF,
@@ -851,6 +920,17 @@ class SwarmCoordinator:
             if d.packets_age(now) > self.cfg.drone_offline_timeout_s:
                 continue
 
+            # Radar intercept orders go out independently of the manual
+            # control phases; stale contacts are dropped after the TTL.
+            if d.radar_intercept is not None:
+                if self._radar_contact_active(d, now):
+                    period = float(getattr(self.cfg, "radar_intercept_period_s", 0.2))
+                    if (d.last_radar_intercept_time == 0.0 or
+                            (now - d.last_radar_intercept_time) >= period):
+                        self._send_radar_intercept(d, now)
+                else:
+                    d.radar_intercept = None
+
             # Sync the autonomous mission target and camera traffic policy.
             alert_sig = int(self.shared_contact_active(now))
             if (d.last_mission_time == 0.0 or
@@ -949,5 +1029,11 @@ class SwarmCoordinator:
                     self.shared_contact_active(now) and
                     self.shared_contact_source == did),
                 "link_lost": did in self.lost_drones,
+                "radar_intercept": (
+                    {
+                        "node_id": int(getattr(d.radar_intercept, "node_id", 0)),
+                        "target_id": int(getattr(d.radar_intercept, "target_id", 0)),
+                        "range_m": round(float(getattr(d.radar_intercept, "range_m", 0.0)), 2),
+                    } if self._radar_contact_active(d, now) else None),
             }
         return out

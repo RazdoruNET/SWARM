@@ -52,10 +52,14 @@ from protocol import (
     CTRL_FLAG_ALT_HOLD,
     CTRL_FLAG_ESTOP,
     CTRL_FLAG_LOCAL_GUIDE,
+    CTRL_FLAG_RADAR_INTERCEPT,
     CamConfigPacket,
     CamStatusPacket,
     ControlPacket,
     MissionTargetPacket,
+    RadarInterceptPacket,
+    SWARM_RADAR_INTERCEPT_FLAG_ENGAGE,
+    SWARM_RADAR_INTERCEPT_FLAG_VALID,
     SWARM_ROLE_AUTONOMOUS_PATROL,
     SWARM_ROLE_AUTONOMOUS_RTB,
     SWARM_ROLE_AUTONOMOUS_SEARCH,
@@ -661,6 +665,9 @@ class VirtualDrone:
         self.detection = TargetDetection()
         self.mission = _default_mission_target()
         self.mission_last_rx = 0.0
+        self.radar_intercept: Optional[RadarInterceptPacket] = None
+        self.radar_intercept_time = 0.0
+        self.radar_guidance_active = False
         self.cam_cfg = CamConfigState()
         self.server_tracking_config_seen = False
         self.server_tracking_time = 0.0
@@ -898,6 +905,11 @@ class VirtualDrone:
                 return
             self.mission = pkt
             self.mission_last_rx = recv_time
+        elif kind == "radar_intercept":
+            if pkt.drone_id not in (self.drone_id, 0xFF):
+                return
+            self.radar_intercept = pkt
+            self.radar_intercept_time = recv_time
 
     def note_swarm_rx(self, now: float) -> None:
         self.last_swarm_rx_time = now
@@ -956,6 +968,7 @@ class VirtualDrone:
             "relay_chain": bool(self.relay_chain_active),
             "ir_fallback": bool(self.ir_fallback_active),
             "dead_hand": bool(self.dead_hand),
+            "radar_guidance": bool(self.radar_guidance_active),
             "charging": bool(self.charging),
             "telemetry_bytes": self.last_telemetry_bytes,
             "cam_status_bytes": self.last_cam_status_bytes,
@@ -1559,6 +1572,7 @@ class VirtualDrone:
                      target_pos: Optional[Tuple[float, float, float]] = None) -> None:
         self._read_pose()
         self._now = now
+        self.radar_guidance_active = False
         if (now - self.last_tof_time) >= TOF_UPDATE_PERIOD_S:
             self.update_tof(now)
         self._read_pose()
@@ -1641,6 +1655,30 @@ class VirtualDrone:
                     pitch_sp = self.server_ctrl.pitch / 10.0
                 yaw_sp = self.server_ctrl.yaw_rate / 10.0
                 throttle_cmd = float(self.server_ctrl.throttle)
+                radar = self.radar_intercept
+                if ((ctrl.flags & CTRL_FLAG_RADAR_INTERCEPT) != 0 and
+                        radar is not None and
+                        (now - self.radar_intercept_time) <= 1.0 and
+                        (radar.flags & SWARM_RADAR_INTERCEPT_FLAG_VALID) != 0 and
+                        (radar.flags & SWARM_RADAR_INTERCEPT_FLAG_ENGAGE) != 0):
+                    # Radar-derived pure pursuit: the radar node is assumed to
+                    # sit at the launch point (home_pos); the packet gives the
+                    # target in its local frame (x forward, y left, z up).
+                    self.radar_guidance_active = True
+                    angle_mode = True
+                    tx = self.home_pos[0] + radar.x_cm / 100.0
+                    ty = self.home_pos[1] + radar.y_cm / 100.0
+                    tz_mm = _clamp(float(radar.z_cm) * 10.0, 150.0, 1500.0)
+                    dx = tx - self.position[0]
+                    dy = ty - self.position[1]
+                    desired_yaw = math.degrees(math.atan2(-dy, dx))
+                    diff = _wrap_deg(desired_yaw - self.yaw_cw_deg)
+                    yaw_sp = _clamp(diff * 1.5, -80.0, 80.0)
+                    pitch_sp = -8.0 if abs(diff) <= 20.0 else 0.0
+                    roll_sp = 0.0
+                    throttle_cmd = self._autonomous_altitude_throttle(dt, tz_mm)
+                else:
+                    self.radar_guidance_active = False
                 roll_sp, pitch_sp = add_bumper(angle_mode, roll_sp, pitch_sp)
                 if floor_guard and throttle_cmd < FLOOR_GUARD_THROTTLE:
                     throttle_cmd = FLOOR_GUARD_THROTTLE
