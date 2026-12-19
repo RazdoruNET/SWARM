@@ -34,6 +34,8 @@ SWARM_MAGIC_CSI_PROBE = 0x53575052
 SWARM_MAGIC_MAG_DETECT = 0x53574D44
 SWARM_MAGIC_MAG_UNIFIED = 0x53574D55
 SWARM_MAGIC_RPM_TELEMETRY = 0x53575250
+SWARM_MAGIC_RADAR_TRACK = 0x53575244
+SWARM_MAGIC_RADAR_STATUS = 0x53575253
 
 SWARM_UDP_PORT_VIDEO = 5600
 SWARM_UDP_PORT_TELEM = 5601
@@ -172,6 +174,8 @@ SWARM_UART_TYPE_MAG_DETECT = 0x08
 SWARM_UART_TYPE_MAG_UNIFIED = 0x09
 SWARM_UART_TYPE_THREAT_ALERT = SWARM_UART_TYPE_MAG_UNIFIED
 SWARM_UART_TYPE_RPM_TELEMETRY = 0x0A
+SWARM_UART_TYPE_RADAR_TRACK = 0x0B
+SWARM_UART_TYPE_RADAR_STATUS = 0x0C
 SWARM_UART_MAX_PAYLOAD = 128
 
 # ---------------------------------------------------------------------------
@@ -194,6 +198,8 @@ WIFI_CSI_PROBE_STRUCT = struct.Struct("<IBBHH")
 MAG_DETECT_STRUCT = struct.Struct("<IBBBBHIHhhhHH")
 MAG_UNIFIED_STRUCT = struct.Struct("<IBBBBBBBBHIHhhhhHHHH")
 RPM_TELEMETRY_STRUCT = struct.Struct("<IBBBBHI4HH")
+RADAR_TRACK_STRUCT = struct.Struct("<I8BHIIiiihhiiHH")
+RADAR_STATUS_STRUCT = struct.Struct("<I8BHIIiiHHBBhhIH")
 
 assert CONTROL_STRUCT.size == 24
 assert TELEMETRY_STRUCT.size == 86
@@ -210,6 +216,8 @@ assert WIFI_CSI_PROBE_STRUCT.size == 10
 assert MAG_DETECT_STRUCT.size == 26
 assert MAG_UNIFIED_STRUCT.size == 36
 assert RPM_TELEMETRY_STRUCT.size == 24
+assert RADAR_TRACK_STRUCT.size == 50
+assert RADAR_STATUS_STRUCT.size == 42
 
 
 def _make_crc_table() -> List[int]:
@@ -951,6 +959,155 @@ class TelemetryRpmPacket:
 
 
 ThreatAlertPacket = MagUnifiedPacket
+
+
+# ---------------------------------------------------------------------------
+# RadarTrackPacket (50 bytes, Variant 1 / Variant 2 radar node -> main post)
+# ---------------------------------------------------------------------------
+
+SWARM_RADAR_SOURCE_LD6002_LENS = 0
+SWARM_RADAR_SOURCE_MR60BHA1 = 1
+SWARM_RADAR_SOURCE_IWR6843 = 2
+
+SWARM_RADAR_TRACK_FLAG_VALID = 0x01
+SWARM_RADAR_TRACK_FLAG_HUMAN = 0x02
+SWARM_RADAR_TRACK_FLAG_UAV = 0x04
+SWARM_RADAR_TRACK_FLAG_VITAL = 0x08
+SWARM_RADAR_TRACK_FLAG_MICRO_DOPPLER = 0x10
+SWARM_RADAR_TRACK_FLAG_SCANNER = 0x20
+SWARM_RADAR_TRACK_FLAG_LOCKED = 0x40
+SWARM_RADAR_TRACK_FLAG_ALERT = 0x80
+
+SWARM_RADAR_CLASS_UNKNOWN = 0
+SWARM_RADAR_CLASS_HUMAN = 1
+SWARM_RADAR_CLASS_UAV = 2
+SWARM_RADAR_CLASS_CLUTTER = 3
+
+SWARM_RADAR_STATE_IDLE = 0
+SWARM_RADAR_STATE_SCAN = 1
+SWARM_RADAR_STATE_TRACK = 2
+SWARM_RADAR_STATE_VITAL = 3
+SWARM_RADAR_STATE_LOCK = 4
+SWARM_RADAR_STATE_ERROR = 5
+
+SWARM_RADAR_STATUS_FLAG_SCANNER_READY = 0x01
+SWARM_RADAR_STATUS_FLAG_RADAR_OK = 0x02
+SWARM_RADAR_STATUS_FLAG_VITAL_VALID = 0x04
+SWARM_RADAR_STATUS_FLAG_UAV_ALERT = 0x08
+SWARM_RADAR_STATUS_FLAG_OVERFLOW = 0x10
+SWARM_RADAR_STATUS_FLAG_WIND_REJECT = 0x20
+
+
+@dataclass
+class RadarTrackPacket:
+    magic: int = SWARM_MAGIC_RADAR_TRACK
+    version: int = SWARM_VERSION
+    source: int = SWARM_RADAR_SOURCE_LD6002_LENS
+    node_id: int = 0
+    flags: int = 0
+    target_class: int = SWARM_RADAR_CLASS_UNKNOWN
+    target_id: int = 0
+    confidence: int = 0
+    reserved0: int = 0
+    seq: int = 0
+    timestamp_ms: int = 0
+    range_mm: int = 0
+    azimuth_mdeg: int = 0
+    elevation_mdeg: int = 0
+    velocity_mm_s: int = 0
+    snr_db_x10: int = 0
+    rcs_dbsm_x10: int = -32768
+    extra_x10: int = 0
+    extra_y_x10: int = 0
+    zone_mask: int = 0
+    crc16: int = 0
+
+    def _values(self) -> tuple:
+        return (
+            self.magic, self.version, self.source, self.node_id,
+            self.flags, self.target_class, self.target_id, self.confidence,
+            self.reserved0, self.seq, self.timestamp_ms, self.range_mm,
+            self.azimuth_mdeg, self.elevation_mdeg, self.velocity_mm_s,
+            self.snr_db_x10, self.rcs_dbsm_x10, self.extra_x10,
+            self.extra_y_x10, self.zone_mask, self.crc16,
+        )
+
+    def pack(self) -> bytes:
+        body = RADAR_TRACK_STRUCT.pack(*self._values())
+        crc = crc16_ccitt(body[:-2])
+        return body[:-2] + struct.pack("<H", crc)
+
+    @classmethod
+    def unpack(cls, data: bytes) -> "RadarTrackPacket":
+        if len(data) != RADAR_TRACK_STRUCT.size:
+            raise ValueError("RadarTrackPacket size != 50")
+        return cls(*RADAR_TRACK_STRUCT.unpack(data))
+
+    def valid(self) -> bool:
+        body = RADAR_TRACK_STRUCT.pack(*self._values())
+        return (
+            self.magic == SWARM_MAGIC_RADAR_TRACK
+            and self.version == SWARM_VERSION
+            and self.crc16 == crc16_ccitt(body[:-2])
+        )
+
+
+# ---------------------------------------------------------------------------
+# RadarStatusPacket (42 bytes, radar node heartbeat / scanner / vitals)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class RadarStatusPacket:
+    magic: int = SWARM_MAGIC_RADAR_STATUS
+    version: int = SWARM_VERSION
+    source: int = SWARM_RADAR_SOURCE_LD6002_LENS
+    node_id: int = 0
+    state: int = SWARM_RADAR_STATE_IDLE
+    flags: int = 0
+    target_count: int = 0
+    reserved0: int = 0
+    reserved1: int = 0
+    seq: int = 0
+    timestamp_ms: int = 0
+    pan_mdeg: int = 0
+    tilt_mdeg: int = 0
+    breath_bpm_x10: int = 0
+    heart_bpm_x10: int = 0
+    vital_confidence: int = 0
+    reserved2: int = 0
+    noise_floor_db_x10: int = 0
+    temperature_c_x10: int = 0
+    uptime_ms: int = 0
+    crc16: int = 0
+
+    def _values(self) -> tuple:
+        return (
+            self.magic, self.version, self.source, self.node_id,
+            self.state, self.flags, self.target_count, self.reserved0,
+            self.reserved1, self.seq, self.timestamp_ms, self.pan_mdeg,
+            self.tilt_mdeg, self.breath_bpm_x10, self.heart_bpm_x10,
+            self.vital_confidence, self.reserved2, self.noise_floor_db_x10,
+            self.temperature_c_x10, self.uptime_ms, self.crc16,
+        )
+
+    def pack(self) -> bytes:
+        body = RADAR_STATUS_STRUCT.pack(*self._values())
+        crc = crc16_ccitt(body[:-2])
+        return body[:-2] + struct.pack("<H", crc)
+
+    @classmethod
+    def unpack(cls, data: bytes) -> "RadarStatusPacket":
+        if len(data) != RADAR_STATUS_STRUCT.size:
+            raise ValueError("RadarStatusPacket size != 42")
+        return cls(*RADAR_STATUS_STRUCT.unpack(data))
+
+    def valid(self) -> bool:
+        body = RADAR_STATUS_STRUCT.pack(*self._values())
+        return (
+            self.magic == SWARM_MAGIC_RADAR_STATUS
+            and self.version == SWARM_VERSION
+            and self.crc16 == crc16_ccitt(body[:-2])
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -4,10 +4,34 @@
 #include <math.h>
 #include <string.h>
 
+#include "cam_config.h"
+
 namespace {
 constexpr uint16_t kStride = 2;      /* each grid cell represents 2x2 pixels */
 constexpr uint16_t kPixelsPerCell = kStride * kStride;
 constexpr float kFocalLengthPx = 250.0f;
+
+/* ---- weapon CNN sliding window ---------------------------------------- */
+constexpr uint16_t kWeaponBaseW = 160;   /* QVGA / 2 grayscale base */
+constexpr uint16_t kWeaponBaseH = 120;
+constexpr uint16_t kWeaponWin = kTinyCnnInput;
+
+struct WeaponLevel {
+    uint16_t w;
+    uint16_t h;
+    uint16_t stride;
+};
+
+/* Window is 16 px, so the scanned weapon size is 16/w .. 16/w * 0.8 of the
+ * frame width.  Three scales cover a weapon held close (32) up to one at
+ * several metres (96), the same spread the server scans with 64/96. */
+constexpr WeaponLevel kWeaponLevels[] = {
+    {32, 24, 4},
+    {64, 48, 8},
+    {96, 72, 12},
+};
+constexpr int kWeaponLevelCount =
+    (int)(sizeof(kWeaponLevels) / sizeof(kWeaponLevels[0]));
 
 inline float clampf(float v, float lo, float hi) {
     if (v < lo) return lo;
@@ -19,6 +43,16 @@ inline uint8_t clampU8(int v) {
     if (v < 0) return 0;
     if (v > 255) return 255;
     return (uint8_t)v;
+}
+
+inline uint8_t rgb565ToGray(uint16_t px) {
+    const int r5 = (px >> 11) & 0x1F;
+    const int g6 = (px >> 5) & 0x3F;
+    const int b5 = px & 0x1F;
+    const int r = (r5 << 3) | (r5 >> 2);
+    const int g = (g6 << 2) | (g6 >> 4);
+    const int b = (b5 << 3) | (b5 >> 2);
+    return (uint8_t)((77 * r + 150 * g + 29 * b) >> 8);
 }
 } // namespace
 
@@ -44,7 +78,27 @@ bool EdgeCv::begin() {
         return false;
     }
     memset(grid_, 0, grid_bytes);
+
+    size_t weapon_bytes = (size_t)kWeaponBaseW * kWeaponBaseH;
+    for (int i = 0; i < kWeaponLevelCount; ++i) {
+        weapon_bytes += (size_t)kWeaponLevels[i].w * kWeaponLevels[i].h;
+    }
+    weapon_gray_ = (uint8_t *)heap_caps_malloc(weapon_bytes,
+                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (weapon_gray_ == nullptr) {
+        weapon_gray_ = (uint8_t *)heap_caps_malloc(weapon_bytes, MALLOC_CAP_8BIT);
+    }
+    if (weapon_gray_ != nullptr) {
+        size_t off = (size_t)kWeaponBaseW * kWeaponBaseH;
+        for (int i = 0; i < kWeaponLevelCount; ++i) {
+            weapon_scaled_[i] = weapon_gray_ + off;
+            off += (size_t)kWeaponLevels[i].w * kWeaponLevels[i].h;
+        }
+    }
+
     cnn_.begin();
+    weapon_cnn_.begin();
+    resetWeaponScan();
     setDefaults();
     begun_ = true;
     return true;
@@ -71,7 +125,20 @@ void EdgeCv::setParams(const MissionTargetPacket &pkt) {
 }
 
 void EdgeCv::reset() {
-    /* No temporal state is kept; retained for API symmetry on mode switch. */
+    resetWeaponScan();
+}
+
+void EdgeCv::resetWeaponScan() {
+    weapon_level_ = 0;
+    weapon_wx_ = 0;
+    weapon_wy_ = 0;
+    weapon_best_prob_ = 0.0f;
+    weapon_best_x_ = 0;
+    weapon_best_y_ = 0;
+    weapon_best_level_ = 0;
+    weapon_result_ = EdgeDetection{};
+    weapon_result_ms_ = 0;
+    weapon_have_result_ = false;
 }
 
 void EdgeCv::rgb565ToHsv(uint16_t px, uint8_t &h, uint8_t &s, uint8_t &v) {
@@ -141,6 +208,10 @@ EdgeDetection EdgeCv::detectRgb565(const uint8_t *buf, uint16_t width, uint16_t 
     }
     if ((params_.flags & TARGET_CFG_FLAG_ENABLED) == 0) {
         return result;
+    }
+    if (params_.target_type == TARGET_TYPE_WEAPON_SHAPE) {
+        /* No colour cue: run the colour-invariant silhouette CNN. */
+        return detectWeaponRgb565(buf, width, height);
     }
     const bool use_cnn = params_.target_type == TARGET_TYPE_CNN_FLAG &&
                          cnn_.available();
@@ -288,4 +359,160 @@ EdgeDetection EdgeCv::detectRgb565(const uint8_t *buf, uint16_t width, uint16_t 
     }
 
     return result;
+}
+
+
+/* -------------------------------------------------------------------------- */
+/*  On-board weapon silhouette scan (colour-invariant CNN)                    */
+/* -------------------------------------------------------------------------- */
+
+void EdgeCv::buildWeaponScales(const uint8_t *buf, uint16_t width,
+                               uint16_t height) {
+    uint8_t *base = weapon_gray_;
+    const uint16_t stepx = width >= kWeaponBaseW
+                               ? (uint16_t)(width / kWeaponBaseW)
+                               : 1;
+    const uint16_t stepy = height >= kWeaponBaseH
+                               ? (uint16_t)(height / kWeaponBaseH)
+                               : 1;
+    for (uint16_t y = 0; y < kWeaponBaseH; ++y) {
+        uint32_t sy = (uint32_t)y * stepy;
+        if (sy >= height) sy = height - 1;
+        const uint8_t *row = buf + (size_t)sy * width * 2u;
+        uint8_t *out = base + (size_t)y * kWeaponBaseW;
+        for (uint16_t x = 0; x < kWeaponBaseW; ++x) {
+            uint32_t sx = (uint32_t)x * stepx;
+            if (sx >= width) sx = width - 1;
+            const uint8_t *p = row + (size_t)sx * 2u;
+            out[x] = rgb565ToGray((uint16_t)(((uint16_t)p[0] << 8) | p[1]));
+        }
+    }
+
+    for (int l = 0; l < kWeaponLevelCount; ++l) {
+        const uint16_t dw = kWeaponLevels[l].w;
+        const uint16_t dh = kWeaponLevels[l].h;
+        uint8_t *dst = weapon_scaled_[l];
+        for (uint16_t y = 0; y < dh; ++y) {
+            uint16_t sy0 = (uint16_t)((uint32_t)y * kWeaponBaseH / dh);
+            uint16_t sy1 = (uint16_t)((uint32_t)(y + 1) * kWeaponBaseH / dh);
+            if (sy1 <= sy0) sy1 = (uint16_t)(sy0 + 1);
+            for (uint16_t x = 0; x < dw; ++x) {
+                uint16_t sx0 = (uint16_t)((uint32_t)x * kWeaponBaseW / dw);
+                uint16_t sx1 = (uint16_t)((uint32_t)(x + 1) * kWeaponBaseW / dw);
+                if (sx1 <= sx0) sx1 = (uint16_t)(sx0 + 1);
+                uint32_t sum = 0;
+                uint32_t cnt = 0;
+                for (uint16_t yy = sy0; yy < sy1; ++yy) {
+                    const uint8_t *row = base + (size_t)yy * kWeaponBaseW;
+                    for (uint16_t xx = sx0; xx < sx1; ++xx) {
+                        sum += row[xx];
+                        ++cnt;
+                    }
+                }
+                dst[(size_t)y * dw + x] = (uint8_t)(sum / cnt);
+            }
+        }
+    }
+}
+
+void EdgeCv::finishWeaponSweep(uint32_t now, uint16_t width,
+                               uint16_t height) {
+    EdgeDetection result{};
+    /* Same threshold rule as the server: the model's own threshold raised by
+     * the mission's minimum confidence. */
+    float thr = WEAPON_CNN_THRESHOLD;
+    const float want = clampf((float)params_.min_confidence / 100.0f, 0.0f, 0.95f);
+    if (want > thr) {
+        thr = want;
+    }
+    if (weapon_best_prob_ >= thr) {
+        const WeaponLevel &lv = kWeaponLevels[weapon_best_level_];
+        const uint16_t fw = width;
+        const uint16_t fh = height;
+        const uint16_t bx = (uint16_t)((uint32_t)weapon_best_x_ * fw / lv.w);
+        const uint16_t by = (uint16_t)((uint32_t)weapon_best_y_ * fh / lv.h);
+        uint16_t bw = (uint16_t)((uint32_t)kWeaponWin * fw / lv.w);
+        uint16_t bh = (uint16_t)((uint32_t)kWeaponWin * fh / lv.h);
+        if (bw < 1) bw = 1;
+        if (bh < 1) bh = 1;
+        result.found = true;
+        result.confidence = (uint8_t)clampf(weapon_best_prob_ * 100.0f + 0.5f,
+                                            0.0f, 100.0f);
+        result.bbox_x = bx;
+        result.bbox_y = by;
+        result.bbox_w = bw;
+        result.bbox_h = bh;
+        result.area_px = (uint32_t)bw * (uint32_t)bh;
+        const float cx = (float)bx + 0.5f * (float)bw;
+        const float cy = (float)by + 0.5f * (float)bh;
+        const float half_w = (float)fw * 0.5f;
+        const float half_h = (float)fh * 0.5f;
+        result.cx = clampf((cx - half_w) / half_w, -1.0f, 1.0f);
+        result.cy = clampf((cy - half_h) / half_h, -1.0f, 1.0f);
+        if (params_.target_width_mm > 0) {
+            float dist = ((float)params_.target_width_mm * kFocalLengthPx) /
+                         (float)bw;
+            dist = clampf(dist, 100.0f, 10000.0f);
+            result.dist_mm = (uint16_t)(dist + 0.5f);
+        }
+    }
+    weapon_result_ = result;
+    weapon_result_ms_ = now;
+    weapon_have_result_ = true;
+    weapon_level_ = 0;
+    weapon_wx_ = 0;
+    weapon_wy_ = 0;
+    weapon_best_prob_ = 0.0f;
+}
+
+EdgeDetection EdgeCv::detectWeaponRgb565(const uint8_t *buf, uint16_t width,
+                                        uint16_t height) {
+    EdgeDetection empty{};
+    if (weapon_gray_ == nullptr || !weapon_cnn_.available() ||
+        width < 8 || height < 8) {
+        return empty;
+    }
+    buildWeaponScales(buf, width, height);
+
+    const uint32_t start = millis();
+    while (weapon_level_ < kWeaponLevelCount) {
+        const WeaponLevel &lv = kWeaponLevels[weapon_level_];
+        const uint8_t *src = weapon_scaled_[weapon_level_];
+        uint8_t win[kWeaponWin * kWeaponWin];
+        for (uint16_t y = 0; y < kWeaponWin; ++y) {
+            memcpy(win + (size_t)y * kWeaponWin,
+                   src + (size_t)(weapon_wy_ + y) * lv.w + weapon_wx_,
+                   kWeaponWin);
+        }
+        const float prob = weapon_cnn_.scoreGray(win);
+        if (prob > weapon_best_prob_) {
+            weapon_best_prob_ = prob;
+            weapon_best_x_ = weapon_wx_;
+            weapon_best_y_ = weapon_wy_;
+            weapon_best_level_ = weapon_level_;
+        }
+
+        weapon_wx_ = (uint16_t)(weapon_wx_ + lv.stride);
+        if (weapon_wx_ + kWeaponWin > lv.w) {
+            weapon_wx_ = 0;
+            weapon_wy_ = (uint16_t)(weapon_wy_ + lv.stride);
+            if (weapon_wy_ + kWeaponWin > lv.h) {
+                weapon_wy_ = 0;
+                ++weapon_level_;
+            }
+        }
+        if ((uint32_t)(millis() - start) >= CAM_WEAPON_SCAN_BUDGET_MS) {
+            break;
+        }
+    }
+
+    const uint32_t now = millis();
+    if (weapon_level_ >= kWeaponLevelCount) {
+        finishWeaponSweep(now, width, height);
+    }
+    if (weapon_have_result_ &&
+        (uint32_t)(now - weapon_result_ms_) <= CAM_WEAPON_RESULT_TTL_MS) {
+        return weapon_result_;
+    }
+    return empty;
 }

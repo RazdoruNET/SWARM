@@ -32,6 +32,8 @@ extern "C" {
 #define SWARM_MAGIC_MAG_DETECT        0x53574D44UL  /* "SWMD" legacy single-channel detector */
 #define SWARM_MAGIC_MAG_UNIFIED       0x53574D55UL  /* "SWMU" unified perimeter/onboard detector */
 #define SWARM_MAGIC_RPM_TELEMETRY     0x53575250UL  /* "SWRP" FC -> onboard detector RPM packet */
+#define SWARM_MAGIC_RADAR_TRACK       0x53575244UL  /* "SWRD" radar target track */
+#define SWARM_MAGIC_RADAR_STATUS      0x53575253UL  /* "SWRS" radar node status / vitals */
 
 #define SWARM_UDP_PORT_VIDEO          5600u
 #define SWARM_UDP_PORT_TELEM          5601u
@@ -186,6 +188,8 @@ extern "C" {
 #define SWARM_UART_TYPE_MAG_UNIFIED   0x09u  /* perimeter/onboard detector -> main controller */
 #define SWARM_UART_TYPE_THREAT_ALERT  SWARM_UART_TYPE_MAG_UNIFIED
 #define SWARM_UART_TYPE_RPM_TELEMETRY 0x0Au  /* FC -> onboard detector: TelemetryRpmPacket */
+#define SWARM_UART_TYPE_RADAR_TRACK   0x0Bu  /* radar node -> main post: RadarTrackPacket */
+#define SWARM_UART_TYPE_RADAR_STATUS  0x0Cu  /* radar node -> main post: RadarStatusPacket */
 #define SWARM_UART_MAX_PAYLOAD        128u
 #define SWARM_UART_FRAME_MAX          (5u + SWARM_UART_MAX_PAYLOAD + 2u)
 
@@ -466,6 +470,96 @@ typedef struct SWARM_PACKED {                    /* 24 bytes */
 /* The onboard detector -> FC alert is the same unified packet as Project A. */
 typedef MagUnifiedPacket ThreatAlertPacket;
 
+/* -------------------------------------------------------------------------- */
+/*  Radar channel (60 GHz FMCW: lensed LD6002 / IWR6843ISK)                   */
+/* -------------------------------------------------------------------------- */
+
+#define SWARM_RADAR_SOURCE_LD6002_LENS 0u  /* Variant 1: HLK-LD6002 + lens + pan/tilt */
+#define SWARM_RADAR_SOURCE_MR60BHA1    1u  /* Variant 1: Seeed MR60BHA1 + lens */
+#define SWARM_RADAR_SOURCE_IWR6843     2u  /* Variant 2: TI IWR6843ISK / AWR1843 */
+
+#define SWARM_RADAR_TRACK_FLAG_VALID        0x01u
+#define SWARM_RADAR_TRACK_FLAG_HUMAN        0x02u
+#define SWARM_RADAR_TRACK_FLAG_UAV          0x04u
+#define SWARM_RADAR_TRACK_FLAG_VITAL        0x08u
+#define SWARM_RADAR_TRACK_FLAG_MICRO_DOPPLER 0x10u
+#define SWARM_RADAR_TRACK_FLAG_SCANNER      0x20u  /* bearing from pan/tilt scanner */
+#define SWARM_RADAR_TRACK_FLAG_LOCKED       0x40u
+#define SWARM_RADAR_TRACK_FLAG_ALERT        0x80u
+
+#define SWARM_RADAR_CLASS_UNKNOWN       0u
+#define SWARM_RADAR_CLASS_HUMAN         1u
+#define SWARM_RADAR_CLASS_UAV           2u
+#define SWARM_RADAR_CLASS_CLUTTER       3u
+
+#define SWARM_RADAR_STATE_IDLE          0u
+#define SWARM_RADAR_STATE_SCAN          1u
+#define SWARM_RADAR_STATE_TRACK         2u
+#define SWARM_RADAR_STATE_VITAL         3u
+#define SWARM_RADAR_STATE_LOCK          4u
+#define SWARM_RADAR_STATE_ERROR         5u
+
+#define SWARM_RADAR_STATUS_FLAG_SCANNER_READY 0x01u
+#define SWARM_RADAR_STATUS_FLAG_RADAR_OK      0x02u
+#define SWARM_RADAR_STATUS_FLAG_VITAL_VALID   0x04u
+#define SWARM_RADAR_STATUS_FLAG_UAV_ALERT     0x08u
+#define SWARM_RADAR_STATUS_FLAG_OVERFLOW      0x10u
+#define SWARM_RADAR_STATUS_FLAG_WIND_REJECT   0x20u
+
+/* One detected/tracked target. Coordinates are relative to the radar node.
+ * azimuth/elevation in millidegrees, range in mm, radial velocity in mm/s
+ * (+ receding). extra_x10 / extra_y_x10 carry source-specific features:
+ * Variant 1 human: breathing / heart rate (bpm x10);
+ * Variant 2 UAV: Doppler spread / propeller spectral peak (Hz x10). */
+typedef struct SWARM_PACKED {                    /* 50 bytes */
+    uint32_t magic;            /* SWARM_MAGIC_RADAR_TRACK */
+    uint8_t  version;
+    uint8_t  source;           /* SWARM_RADAR_SOURCE_* */
+    uint8_t  node_id;
+    uint8_t  flags;            /* SWARM_RADAR_TRACK_FLAG_* */
+    uint8_t  target_class;     /* SWARM_RADAR_CLASS_* */
+    uint8_t  target_id;
+    uint8_t  confidence;       /* 0..100 % */
+    uint8_t  reserved0;
+    uint16_t seq;
+    uint32_t timestamp_ms;
+    uint32_t range_mm;         /* slant range */
+    int32_t  azimuth_mdeg;     /* -180000..180000 */
+    int32_t  elevation_mdeg;   /* -90000..90000 */
+    int32_t  velocity_mm_s;    /* radial, + = receding */
+    int16_t  snr_db_x10;
+    int16_t  rcs_dbsm_x10;     /* INT16_MIN = unknown */
+    int32_t  extra_x10;
+    int32_t  extra_y_x10;
+    uint16_t zone_mask;
+    uint16_t crc16;            /* over bytes [0..47] */
+} RadarTrackPacket;
+
+/* Node heartbeat, scanner position and vital-sign summary. */
+typedef struct SWARM_PACKED {                    /* 42 bytes */
+    uint32_t magic;            /* SWARM_MAGIC_RADAR_STATUS */
+    uint8_t  version;
+    uint8_t  source;           /* SWARM_RADAR_SOURCE_* */
+    uint8_t  node_id;
+    uint8_t  state;            /* SWARM_RADAR_STATE_* */
+    uint8_t  flags;            /* SWARM_RADAR_STATUS_FLAG_* */
+    uint8_t  target_count;
+    uint8_t  reserved0;
+    uint8_t  reserved1;
+    uint16_t seq;
+    uint32_t timestamp_ms;
+    int32_t  pan_mdeg;         /* scanner pan, -180000..180000 */
+    int32_t  tilt_mdeg;        /* scanner tilt, -90000..90000 */
+    uint16_t breath_bpm_x10;
+    uint16_t heart_bpm_x10;
+    uint8_t  vital_confidence; /* 0..100 % */
+    uint8_t  reserved2;
+    int16_t  noise_floor_db_x10;
+    int16_t  temperature_c_x10;
+    uint32_t uptime_ms;
+    uint16_t crc16;            /* over bytes [0..39] */
+} RadarStatusPacket;
+
 typedef struct SWARM_PACKED {                    /* 26 bytes */
     uint32_t magic;            /* SWARM_MAGIC_MAG_DETECT */
     uint8_t  version;
@@ -512,6 +606,10 @@ SWARM_STATIC_ASSERT(sizeof(MagUnifiedPacket) == 36, "MagUnifiedPacket must be 36
 SWARM_STATIC_ASSERT(offsetof(MagUnifiedPacket, crc16) == 34, "MagUnifiedPacket CRC offset");
 SWARM_STATIC_ASSERT(sizeof(TelemetryRpmPacket) == 24, "TelemetryRpmPacket must be 24 bytes");
 SWARM_STATIC_ASSERT(offsetof(TelemetryRpmPacket, crc16) == 22, "TelemetryRpmPacket CRC offset");
+SWARM_STATIC_ASSERT(sizeof(RadarTrackPacket) == 50, "RadarTrackPacket must be 50 bytes");
+SWARM_STATIC_ASSERT(offsetof(RadarTrackPacket, crc16) == 48, "RadarTrackPacket CRC offset");
+SWARM_STATIC_ASSERT(sizeof(RadarStatusPacket) == 42, "RadarStatusPacket must be 42 bytes");
+SWARM_STATIC_ASSERT(offsetof(RadarStatusPacket, crc16) == 40, "RadarStatusPacket CRC offset");
 
 /* -------------------------------------------------------------------------- */
 /*  CRC16-CCITT (poly 0x1021, init 0xFFFF, no final xor)                      */
@@ -681,6 +779,16 @@ static inline int swarm_validate_mag_unified(const MagUnifiedPacket *p) {
 static inline int swarm_validate_rpm_telemetry(const TelemetryRpmPacket *p) {
     return p->magic == SWARM_MAGIC_RPM_TELEMETRY && p->version == SWARM_VERSION &&
            p->crc16 == swarm_crc16_prefix(p, offsetof(TelemetryRpmPacket, crc16));
+}
+
+static inline int swarm_validate_radar_track(const RadarTrackPacket *p) {
+    return p->magic == SWARM_MAGIC_RADAR_TRACK && p->version == SWARM_VERSION &&
+           p->crc16 == swarm_crc16_prefix(p, offsetof(RadarTrackPacket, crc16));
+}
+
+static inline int swarm_validate_radar_status(const RadarStatusPacket *p) {
+    return p->magic == SWARM_MAGIC_RADAR_STATUS && p->version == SWARM_VERSION &&
+           p->crc16 == swarm_crc16_prefix(p, offsetof(RadarStatusPacket, crc16));
 }
 
 #ifdef __cplusplus

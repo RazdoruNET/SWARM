@@ -503,6 +503,21 @@ static void cameraTaskLoop(void *arg) {
 
             publishDetection(det, millis());
 
+            {
+                static uint32_t last_cv_log_ms = 0;
+                const uint32_t now_cv = millis();
+                if ((uint32_t)(now_cv - last_cv_log_ms) >= 2000u) {
+                    last_cv_log_ms = now_cv;
+                    Serial.printf("[CV] type=%u found=%d conf=%u cx=%.2f cy=%.2f "
+                                  "dist=%u heap=%lu\n",
+                                  (unsigned)edge_cv.params().target_type,
+                                  (int)det.found, (unsigned)det.confidence,
+                                  (double)det.cx, (double)det.cy,
+                                  (unsigned)det.dist_mm,
+                                  (unsigned long)ESP.getFreeHeap());
+                }
+            }
+
             if (det.found) {
                 was_found = true;
                 if ((uint32_t)(millis() - last_guide_ms) >= 50u) {

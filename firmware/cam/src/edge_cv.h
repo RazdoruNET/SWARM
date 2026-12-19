@@ -70,7 +70,7 @@ private:
     EdgeDetection detectWeaponRgb565(const uint8_t *buf, uint16_t width,
                                      uint16_t height);
     void buildWeaponScales(const uint8_t *buf, uint16_t width, uint16_t height);
-    void finishWeaponSweep(uint32_t now);
+    void finishWeaponSweep(uint32_t now, uint16_t width, uint16_t height);
     void resetWeaponScan();
 
     EdgeCvParams params_{};
@@ -80,7 +80,7 @@ private:
 
     /* Weapon sliding-window scan state. */
     uint8_t *weapon_gray_ = nullptr;  /* 160x120 base + scaled copies */
-    uint8_t *weapon_level_[3] = {nullptr, nullptr, nullptr};
+    uint8_t *weapon_scaled_[3] = {nullptr, nullptr, nullptr};
     uint8_t weapon_level_ = 0;
     uint16_t weapon_wx_ = 0;
     uint16_t weapon_wy_ = 0;
