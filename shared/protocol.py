@@ -32,6 +32,7 @@ SWARM_SIM_OPPONENTS_MAX = 32
 SWARM_MAGIC_CSI = 0x53574349
 SWARM_MAGIC_CSI_PROBE = 0x53575052
 SWARM_MAGIC_MAG_DETECT = 0x53574D44
+SWARM_MAGIC_MAG_UNIFIED = 0x53574D55
 
 SWARM_UDP_PORT_VIDEO = 5600
 SWARM_UDP_PORT_TELEM = 5601
@@ -166,6 +167,7 @@ SWARM_UART_TYPE_MISSION_TARGET = 0x05
 SWARM_UART_TYPE_SWARM_BEACON = 0x06
 SWARM_UART_TYPE_SWARM_MISSION = 0x07
 SWARM_UART_TYPE_MAG_DETECT = 0x08
+SWARM_UART_TYPE_MAG_UNIFIED = 0x09
 SWARM_UART_MAX_PAYLOAD = 128
 
 # ---------------------------------------------------------------------------
@@ -186,6 +188,7 @@ RELAY_STRUCT = struct.Struct("<IBBBBHBBHI86sH")
 WIFI_CSI_STRUCT = struct.Struct("<IBBBB6sHIbbBB128sH")
 WIFI_CSI_PROBE_STRUCT = struct.Struct("<IBBHH")
 MAG_DETECT_STRUCT = struct.Struct("<IBBBBHIHhhhHH")
+MAG_UNIFIED_STRUCT = struct.Struct("<IBBBBBBBBHIHhhhhHHHH")
 
 assert CONTROL_STRUCT.size == 24
 assert TELEMETRY_STRUCT.size == 86
@@ -200,6 +203,7 @@ assert RELAY_STRUCT.size == 106
 assert WIFI_CSI_STRUCT.size == 154
 assert WIFI_CSI_PROBE_STRUCT.size == 10
 assert MAG_DETECT_STRUCT.size == 26
+assert MAG_UNIFIED_STRUCT.size == 36
 
 
 def _make_crc_table() -> List[int]:
@@ -813,6 +817,76 @@ class MagDetectPacket:
         body = MAG_DETECT_STRUCT.pack(*self._values())
         return (
             self.magic == SWARM_MAGIC_MAG_DETECT
+            and self.version == SWARM_VERSION
+            and self.crc16 == crc16_ccitt(body[:-2])
+        )
+
+
+# ---------------------------------------------------------------------------
+# MagUnifiedPacket (36 bytes, Project A perimeter + Project B onboard)
+# ---------------------------------------------------------------------------
+
+SWARM_MAG_SOURCE_PERIMETER = 0
+SWARM_MAG_SOURCE_ONBOARD = 1
+
+SWARM_MAG_FLAG_ALERT = 0x01
+SWARM_MAG_FLAG_TRACK_VALID = 0x02
+SWARM_MAG_FLAG_HARMONIC = 0x04
+SWARM_MAG_FLAG_SATURATED = 0x08
+SWARM_MAG_FLAG_RPM_CANCELLED = 0x10
+SWARM_MAG_FLAG_DIFF_MODE = 0x20
+SWARM_MAG_FLAG_PPS_SYNC = 0x40
+SWARM_MAG_FLAG_TARGET_LOCK = 0x80
+
+
+@dataclass
+class MagUnifiedPacket:
+    magic: int = SWARM_MAGIC_MAG_UNIFIED
+    version: int = SWARM_VERSION
+    source: int = SWARM_MAG_SOURCE_PERIMETER
+    node_id: int = 0
+    flags: int = 0
+    trend: int = SWARM_MAG_DETECT_TREND_UNKNOWN
+    confidence: int = 0
+    axis_mask: int = 1
+    reserved0: int = 0
+    seq: int = 0
+    timestamp_ms: int = 0
+    peak_freq_hz: int = 0
+    snr_db_x10: int = 0
+    amplitude_db_x10: int = 0
+    noise_floor_db_x10: int = 0
+    bearing_deg_x10: int = -1
+    peak_raw: int = 0
+    rpm_hz_x10: int = 0
+    clock_pps: int = 0
+    crc16: int = 0
+
+    def _values(self) -> tuple:
+        return (
+            self.magic, self.version, self.source, self.node_id,
+            self.flags, self.trend, self.confidence, self.axis_mask,
+            self.reserved0, self.seq, self.timestamp_ms, self.peak_freq_hz,
+            self.snr_db_x10, self.amplitude_db_x10, self.noise_floor_db_x10,
+            self.bearing_deg_x10, self.peak_raw, self.rpm_hz_x10,
+            self.clock_pps, self.crc16,
+        )
+
+    def pack(self) -> bytes:
+        body = MAG_UNIFIED_STRUCT.pack(*self._values())
+        crc = crc16_ccitt(body[:-2])
+        return body[:-2] + struct.pack("<H", crc)
+
+    @classmethod
+    def unpack(cls, data: bytes) -> "MagUnifiedPacket":
+        if len(data) != MAG_UNIFIED_STRUCT.size:
+            raise ValueError("MagUnifiedPacket size != 36")
+        return cls(*MAG_UNIFIED_STRUCT.unpack(data))
+
+    def valid(self) -> bool:
+        body = MAG_UNIFIED_STRUCT.pack(*self._values())
+        return (
+            self.magic == SWARM_MAGIC_MAG_UNIFIED
             and self.version == SWARM_VERSION
             and self.crc16 == crc16_ccitt(body[:-2])
         )

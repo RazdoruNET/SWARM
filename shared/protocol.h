@@ -29,7 +29,8 @@ extern "C" {
 #define SWARM_SIM_OPPONENTS_MAX       32u
 #define SWARM_MAGIC_CSI               0x53574349UL  /* "SWCI" CSI sensing frame */
 #define SWARM_MAGIC_CSI_PROBE         0x53575052UL  /* "SWPR" ESP-NOW CSI probe */
-#define SWARM_MAGIC_MAG_DETECT        0x53574D44UL  /* "SWMD" inductive magnetic detector */
+#define SWARM_MAGIC_MAG_DETECT        0x53574D44UL  /* "SWMD" legacy single-channel detector */
+#define SWARM_MAGIC_MAG_UNIFIED       0x53574D55UL  /* "SWMU" unified perimeter/onboard detector */
 
 #define SWARM_UDP_PORT_VIDEO          5600u
 #define SWARM_UDP_PORT_TELEM          5601u
@@ -178,7 +179,8 @@ extern "C" {
 #define SWARM_UART_TYPE_MISSION_TARGET 0x05u
 #define SWARM_UART_TYPE_SWARM_BEACON  0x06u  /* CAM -> FC: neighbour beacon */
 #define SWARM_UART_TYPE_SWARM_MISSION 0x07u  /* CAM -> FC: shared target vector */
-#define SWARM_UART_TYPE_MAG_DETECT    0x08u  /* inductive detector -> main controller */
+#define SWARM_UART_TYPE_MAG_DETECT    0x08u  /* legacy inductive detector -> main controller */
+#define SWARM_UART_TYPE_MAG_UNIFIED   0x09u  /* perimeter/onboard detector -> main controller */
 #define SWARM_UART_MAX_PAYLOAD        128u
 #define SWARM_UART_FRAME_MAX          (5u + SWARM_UART_MAX_PAYLOAD + 2u)
 
@@ -403,6 +405,43 @@ typedef struct SWARM_PACKED {                    /* 10 bytes, ESP-NOW probe */
 #define SWARM_MAG_DETECT_TREND_APPROACHING 2u
 #define SWARM_MAG_DETECT_TREND_RECEDING    3u
 
+/* Unified packet for Project A (stationary perimeter) and Project B
+ * (onboard interceptor/scout). 36 bytes, little-endian packed. */
+#define SWARM_MAG_SOURCE_PERIMETER    0u
+#define SWARM_MAG_SOURCE_ONBOARD      1u
+
+#define SWARM_MAG_FLAG_ALERT          0x01u
+#define SWARM_MAG_FLAG_TRACK_VALID    0x02u
+#define SWARM_MAG_FLAG_HARMONIC       0x04u
+#define SWARM_MAG_FLAG_SATURATED      0x08u
+#define SWARM_MAG_FLAG_RPM_CANCELLED  0x10u
+#define SWARM_MAG_FLAG_DIFF_MODE      0x20u
+#define SWARM_MAG_FLAG_PPS_SYNC       0x40u
+#define SWARM_MAG_FLAG_TARGET_LOCK    0x80u
+
+typedef struct SWARM_PACKED {                    /* 36 bytes */
+    uint32_t magic;            /* SWARM_MAGIC_MAG_UNIFIED */
+    uint8_t  version;
+    uint8_t  source;           /* SWARM_MAG_SOURCE_* */
+    uint8_t  node_id;          /* perimeter node / onboard axis group */
+    uint8_t  flags;            /* SWARM_MAG_FLAG_* */
+    uint8_t  trend;            /* SWARM_MAG_DETECT_TREND_* */
+    uint8_t  confidence;       /* 0..100 % */
+    uint8_t  axis_mask;        /* bit0 loop/X, bit1 Y, bit2 Z */
+    uint8_t  reserved0;
+    uint16_t seq;
+    uint32_t timestamp_ms;
+    uint16_t peak_freq_hz;
+    int16_t  snr_db_x10;
+    int16_t  amplitude_db_x10;
+    int16_t  noise_floor_db_x10;
+    int16_t  bearing_deg_x10;  /* -1 = unknown */
+    uint16_t peak_raw;
+    uint16_t rpm_hz_x10;       /* own motor electrical freq x10, 0 if n/a */
+    uint16_t clock_pps;        /* 1PPS counter / sync marker */
+    uint16_t crc16;            /* over bytes [0..33] */
+} MagUnifiedPacket;
+
 typedef struct SWARM_PACKED {                    /* 26 bytes */
     uint32_t magic;            /* SWARM_MAGIC_MAG_DETECT */
     uint8_t  version;
@@ -445,6 +484,8 @@ SWARM_STATIC_ASSERT(offsetof(WifiCsiPacket, crc16) == 152, "WifiCsiPacket CRC of
 SWARM_STATIC_ASSERT(sizeof(WifiCsiProbePacket) == 10, "WifiCsiProbePacket must be 10 bytes");
 SWARM_STATIC_ASSERT(sizeof(MagDetectPacket) == 26, "MagDetectPacket must be 26 bytes");
 SWARM_STATIC_ASSERT(offsetof(MagDetectPacket, crc16) == 24, "MagDetectPacket CRC offset");
+SWARM_STATIC_ASSERT(sizeof(MagUnifiedPacket) == 36, "MagUnifiedPacket must be 36 bytes");
+SWARM_STATIC_ASSERT(offsetof(MagUnifiedPacket, crc16) == 34, "MagUnifiedPacket CRC offset");
 
 /* -------------------------------------------------------------------------- */
 /*  CRC16-CCITT (poly 0x1021, init 0xFFFF, no final xor)                      */
@@ -604,6 +645,11 @@ static inline int swarm_validate_csi_probe(const WifiCsiProbePacket *p) {
 static inline int swarm_validate_mag_detect(const MagDetectPacket *p) {
     return p->magic == SWARM_MAGIC_MAG_DETECT && p->version == SWARM_VERSION &&
            p->crc16 == swarm_crc16_prefix(p, offsetof(MagDetectPacket, crc16));
+}
+
+static inline int swarm_validate_mag_unified(const MagUnifiedPacket *p) {
+    return p->magic == SWARM_MAGIC_MAG_UNIFIED && p->version == SWARM_VERSION &&
+           p->crc16 == swarm_crc16_prefix(p, offsetof(MagUnifiedPacket, crc16));
 }
 
 #ifdef __cplusplus
