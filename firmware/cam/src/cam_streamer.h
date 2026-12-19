@@ -48,7 +48,7 @@ public:
 
 private:
     bool initCamera(CamMode mode);
-    static camera_config_t buildConfig(CamMode mode);
+    camera_config_t buildConfig(CamMode mode);
 
     CamMode mode_ = CAM_MODE_SERVER_GUIDED;
     QueueHandle_t video_queue_ = nullptr;
@@ -63,6 +63,8 @@ private:
     volatile uint8_t active_quality_ = CAM_SERVER_DEFAULT_QUALITY;
     volatile uint8_t active_frame_size_ = CAM_FRAME_SIZE_VGA;
     volatile uint8_t active_drop_ratio_ = 0;
+    volatile uint8_t configured_frame_size_ = CAM_FRAME_SIZE_QVGA;
+    volatile uint8_t configured_quality_ = CAM_SERVER_DEFAULT_QUALITY;
     volatile uint32_t dropped_frames_ = 0;
     volatile uint32_t captured_frames_ = 0;
     bool begun_ = false;

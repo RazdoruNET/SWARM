@@ -38,6 +38,12 @@ static portMUX_TYPE g_target_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile uint8_t g_cam_mode_request = RUN_SERVER_GUIDED;
 static volatile uint32_t g_last_server_control_ms = 0;
 static volatile uint32_t g_dbg_rx_total = 0;
+static volatile uint32_t g_dbg_tx_telem_ok = 0;
+static volatile uint32_t g_dbg_tx_telem_fail = 0;
+static volatile uint32_t g_dbg_tx_video_ok = 0;
+static volatile uint32_t g_dbg_tx_video_fail = 0;
+static volatile uint32_t g_dbg_tx_csi_ok = 0;
+static volatile uint32_t g_dbg_tx_csi_fail = 0;
 
 static CamConfigPacket g_cam_cfg;
 static volatile uint32_t g_config_version = 1;
@@ -222,7 +228,15 @@ static bool udpSendPort(uint16_t port, const void *data, size_t len) {
     dst.sin_port = htons(port);
     const int n = sendto(g_udp_sock, data, len, 0,
                          (struct sockaddr *)&dst, sizeof(dst));
-    return n == (int)len;
+    const bool ok = n == (int)len;
+    if (port == SWARM_UDP_PORT_VIDEO) {
+        if (ok) ++g_dbg_tx_video_ok; else ++g_dbg_tx_video_fail;
+    } else if (port == SWARM_UDP_PORT_CSI) {
+        if (ok) ++g_dbg_tx_csi_ok; else ++g_dbg_tx_csi_fail;
+    } else if (port == SWARM_UDP_PORT_TELEM) {
+        if (ok) ++g_dbg_tx_telem_ok; else ++g_dbg_tx_telem_fail;
+    }
+    return ok;
 }
 
 static int udpRecvAny(uint8_t *buf, size_t max_len) {
@@ -540,16 +554,22 @@ static void videoTxTaskLoop(void *arg) {
             memcpy(pkt_buf, &hdr, sizeof(hdr));
             memcpy(pkt_buf + sizeof(hdr), frame + off, plen);
             if (!udpSendPort(SWARM_UDP_PORT_VIDEO, pkt_buf, sizeof(hdr) + plen)) {
+                /* TX queue is full: stop this frame and give the Wi-Fi driver
+                 * time to drain so telemetry, CamStatus and CSI still fit. */
                 send_ok = false;
                 break;
             }
             ++chunk_idx;
             if ((chunk_idx & 0x03u) == 0) {
-                taskYIELD();
+                vTaskDelay(1);
             }
         }
-        (void)send_ok;
         cam.releaseSlot(meta.slot);
+        if (!send_ok) {
+            vTaskDelay(pdMS_TO_TICKS(120));
+        } else {
+            taskYIELD();
+        }
     }
 }
 
@@ -1088,13 +1108,23 @@ static void netTaskLoop(void *arg) {
         {
             static uint32_t last_dbg_ms = 0;
             static uint32_t last_rx_count = 0;
-            if ((uint32_t)(now - last_dbg_ms) >= 1000u) {
+            if ((uint32_t)(now - last_dbg_ms) >= 5000u) {
                 last_dbg_ms = now;
-                Serial.printf("[LINK] ctrl_age=%lu rx=%lu/%lu mode=%s\n",
+                Serial.printf("[LINK] ctrl_age=%lu rx=%lu/%lu mode=%s "
+                              "telem=%lu/%lu video=%lu/%lu csi=%lu/%lu "
+                              "cap=%lu drop=%lu\n",
                               (unsigned long)(now - g_last_server_control_ms),
                               (unsigned long)g_dbg_rx_total,
                               (unsigned long)(g_dbg_rx_total - last_rx_count),
-                              server_ok ? "SERVER_GUIDED" : "AUTONOMOUS");
+                              server_ok ? "SERVER_GUIDED" : "AUTONOMOUS",
+                              (unsigned long)g_dbg_tx_telem_ok,
+                              (unsigned long)g_dbg_tx_telem_fail,
+                              (unsigned long)g_dbg_tx_video_ok,
+                              (unsigned long)g_dbg_tx_video_fail,
+                              (unsigned long)g_dbg_tx_csi_ok,
+                              (unsigned long)g_dbg_tx_csi_fail,
+                              (unsigned long)cam.capturedFrames(),
+                              (unsigned long)cam.droppedFrames());
                 last_rx_count = g_dbg_rx_total;
             }
         }

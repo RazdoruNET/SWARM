@@ -107,8 +107,8 @@
 /* Camera streaming */
 #define CAM_JPEG_COPY_MAX           (160u * 1024u)
 #define CAM_VIDEO_QUEUE_DEPTH       2
-#define CAM_SERVER_DEFAULT_FPS      20
-#define CAM_SERVER_DEFAULT_QUALITY  12
+#define CAM_SERVER_DEFAULT_FPS      8
+#define CAM_SERVER_DEFAULT_QUALITY  40
 #define CAM_AUTONOMOUS_FPS          15
 #define CAM_AUTONOMOUS_QUALITY      12
 
