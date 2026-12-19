@@ -8,6 +8,35 @@
 
 ---
 
+<a id="nav"></a>
+## Навигация
+
+**Разделы README:** [Обзор](#overview) · [Аппаратная часть](#hardware) · [Протоколы и связь](#protocols) · [Безопасность и failsafe](#safety) · [Репозиторий и дорожная карта](#repo) · [Приложение A: структуры](#appendix) · [Открытые параметры](#tbd)
+
+**Документация:**
+
+- [HARDWARE_AND_SCHEMATICS.md](./docs/HARDWARE_AND_SCHEMATICS.md) — аппаратная часть, питание, распиновка, CNC/3D-печать
+- [RADAR_UPGRADE.md](./docs/RADAR_UPGRADE.md) — радарный канал «Периметра»: 3D-печатная зонная линза Френеля (LD6002/MR60BHA1) и TI IWR6843ISK 3D MIMO
+- [SIMULATION_AND_TRAINING.md](./docs/SIMULATION_AND_TRAINING.md) — симулятор, обучение, стенд, sim-to-real
+- [MAG_PERIMETER.md](./docs/MAG_PERIMETER.md) · [MAG_DETECTOR.md](./docs/MAG_DETECTOR.md) · [MAG_ONBOARD.md](./docs/MAG_ONBOARD.md) — магнитно-индуктивные посты «Периметр» и борт
+- [sim/README.md](./sim/README.md) · [tools/README.md](./tools/README.md) — симулятор и утилиты
+
+**Ключевые каталоги:** [firmware/fc](./firmware/fc) · [firmware/cam](./firmware/cam) · [firmware/radar_v1_lens](./firmware/radar_v1_lens) · [firmware/radar_v2_ti](./firmware/radar_v2_ti) · [server](./server) · [sim](./sim) · [tools/fresnel_lens](./tools/fresnel_lens)
+
+**Веб-консоль:** [раздел 3.4.5](#web-console) · [скриншоты](#screenshots)
+
+<a id="screenshots"></a>
+### Скриншоты веб-консоли
+
+| Обнаружение угрозы (100%, 625 мм) | Карта, телеметрия и журнал |
+|---|---|
+| ![Веб-консоль: обнаружение угрозы](./docs/images/web_console_threat.png) | ![Веб-консоль: операторский обзор](./docs/images/web_console_overview.png) |
+
+*Слева — детекция оружия/угрозы и наведение на выбранный борт; справа — общий вид: плитки бортов, карта помещения, телеметрия и журнал событий.*
+
+---
+
+<a id="overview"></a>
 ## 1. Обзор и концепция проекта (Overview)
 
 **Назначение.** Рой автономных/полуавтономных микро-квадрокоптеров для скоростного маневрирования в сложных замкнутых помещениях (лабиринты, коридоры) без GPS:
@@ -48,6 +77,7 @@
 
 ---
 
+<a id="hardware"></a>
 ## 2. Аппаратная архитектура и спецификация одного борта (Hardware BOM & Pinout)
 
 ### 2.1 Структурная схема
@@ -154,6 +184,7 @@ M4 (RL, CW)  = T + roll + pitch - yaw
 
 ---
 
+<a id="protocols"></a>
 ## 3. Роевая архитектура и протоколы связи (Swarm Networking & Protocols)
 
 ### 3.1 Идентификация
@@ -233,6 +264,7 @@ M4 (RL, CW)  = T + roll + pitch - yaw
 - **Сервер (`server/wifi_sensing.py`):** по каждому линку считает нормированный RMS флуктуаций амплитуд в скользящем окне `SWARM_CSI_WINDOW_S` (1.5 с) и доминирующую доплеровскую частоту; `score >= SWARM_CSI_MOTION_THRESHOLD` (0.03) → `motion`, удержание `SWARM_CSI_PRESENCE_TIMEOUT_S` (3 с) → `presence`, линк истекает через `SWARM_CSI_LINK_TIMEOUT_S` (2 с). События `motion_start/end`, `presence_start/end` пишутся в лог, статус `RF IDLE/PRESENCE/MOTION` выводится в HUD на плитке карты. Отключается `SWARM_CSI=0`, порт — `SWARM_CSI_PORT`.
 - **Ограничения:** уверенно — движение за гипсокартоном/деревом на 1–5 м; кирпич — только движение вблизи; бетон/статика/дыхание — нет; «скелет» (WiFi DensePose) ESP32 SISO не воспроизводит. В полёте пропеллеры дают сильный шум — сенсить в статике/на парковке, калибровать порог по пустой комнате.
 
+<a id="web-console"></a>
 #### 3.4.5 Веб-консоль оператора (локальная сеть)
 
 - **Доступ:** сервер поднимает встроенный HTTP-сервер на `SWARM_WEB_HOST:SWARM_WEB_PORT` (по умолчанию `0.0.0.0:8080`), консоль открывается с любого устройства в локальной сети: `http://<ip-матки>:8080/`. Отключается `SWARM_WEB=0`, `--no-web`, порт/адрес — `--web-port` / `--web-host` или `SWARM_WEB_PORT` / `SWARM_WEB_HOST`.
@@ -240,6 +272,7 @@ M4 (RL, CW)  = T + roll + pitch - yaw
 - **Управление:** кнопки и пери-бортовые действия — `ARM ALL`, `DISARM ALL`, `E-STOP`, `LAND ALL`, `AUTONOMOUS`, `Toggle selected`, выбор/цикл борта, `ARM/DISARM/LAND` для выбранного борта. Используются те же методы `SwarmCoordinator`, что и в OpenCV HUD; каждое действие логируется.
 - **API (JSON):** `GET /api/state` — полный снимок состояния, `GET /api/health`, `GET /api/frame/<id>.jpg`, `POST /api/control` с `{"action": "...", "drone_id": ...}` (действия: `arm_all`, `disarm_all`, `estop_all`, `land_all`, `force_autonomous_all`, `toggle_selected`, `cycle_selected`, `select`, `select_index`, `arm_drone`, `disarm_drone`, `land_drone`).
 - **Безопасность:** веб-консоль не имеет аутентификации и предназначена только для доверенной локальной сети (не пробрасывать порт наружу). Для управления бортами по-прежнему используется подписанный HMAC канал UDP 5602; веб-интерфейс лишь вызывает `SwarmCoordinator` на матке.
+- **Скриншоты:** [примеры работы веб-консоли](#screenshots).
 
 ### 3.5 Бюджет задержек (целевые значения)
 
@@ -258,6 +291,7 @@ M4 (RL, CW)  = T + roll + pitch - yaw
 
 ---
 
+<a id="safety"></a>
 ## 4. Алгоритмы безопасности и роевые рефлексы (Safety, Swarm Avoidance & Failsafe)
 
 ### 4.1 Распределение задач по ядрам и приоритетам
@@ -343,6 +377,7 @@ Failsafe — **latching**: автоматического возврата в `A
 
 ---
 
+<a id="repo"></a>
 ## 5. Структура репозитория и дорожная карта разработки (Repo Structure & Roadmap)
 
 ### 5.1 Структура репозитория
@@ -354,7 +389,8 @@ Failsafe — **latching**: автоматического возврата в `A
 ├── /docs                          # проектная документация
 │   ├── HARDWARE_AND_SCHEMATICS.md # аппаратная часть, питание, распиновка, CNC
 │   ├── RADAR_UPGRADE.md           # радарный канал «Периметра»: зонная линза Френеля / IWR6843ISK
-│   └── SIMULATION_AND_TRAINING.md # симулятор, обучение, стенд, sim-to-real
+│   ├── SIMULATION_AND_TRAINING.md # симулятор, обучение, стенд, sim-to-real
+│   └── /images                    # скриншоты веб-консоли для README
 ├── /shared                        # единый бинарный протокол (C header + Python)
 │   ├── protocol.h                 # структуры, CRC16, валидаторы, порты, флаги
 │   └── protocol.py                # struct-форматы, сборка/разбор, auth-тег
@@ -442,6 +478,7 @@ Failsafe — **latching**: автоматического возврата в `A
 
 ---
 
+<a id="appendix"></a>
 ## 6. Приложение A. Бинарные структуры (C, little-endian, packed)
 
 ```c
@@ -560,6 +597,7 @@ typedef struct __attribute__((packed)) {          /* 60 bytes, IR fallback */
 
 ---
 
+<a id="tbd"></a>
 ## 7. Открытые параметры (TBD — уточнить до «боевых» модулей)
 
 - АКБ: число банок (2S/3S), ёмкость, C-rate, ток потребления; номиналы делителя на `GPIO 34`.
