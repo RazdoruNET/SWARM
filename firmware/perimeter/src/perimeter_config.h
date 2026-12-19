@@ -18,7 +18,7 @@
 /* Long-window spectral processing. */
 #define PERIMETER_FFT_SIZE          4096
 #define PERIMETER_FFT_HOP           1024
-#define PERIMETER_RING_SIZE         8192    /* power of two, 32-bit samples */
+#define PERIMETER_RING_SIZE         4096    /* power of two, 32-bit samples */
 #define PERIMETER_AVG_ALPHA         0.25f   /* non-coherent spectrum integration */
 #define PERIMETER_FREQ_MIN_HZ       400.0f
 #define PERIMETER_FREQ_MAX_HZ       4000.0f
@@ -32,6 +32,7 @@
 #define PERIMETER_TREND_REF_ALPHA   0.05f
 #define PERIMETER_TREND_THRESHOLD_DB 1.0f
 #define PERIMETER_HARMONIC_MIN_SNR_DB 6.0f
+#define PERIMETER_MAX_BAND_BINS     1024
 
 /* RS-485 transceiver on UART2. DE is active high; /RE tied to GND. */
 #define PERIMETER_RS485_UART        UART_NUM_2

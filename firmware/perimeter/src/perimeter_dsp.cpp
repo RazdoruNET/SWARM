@@ -9,20 +9,20 @@
 namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
-constexpr int kN = PERIMETER_FFT_SIZE;
-constexpr int kHalf = kN / 2;
+constexpr int kN = PERIMETER_FFT_SIZE;       /* real samples, 4096 */
+constexpr int kM = kN / 2;                   /* complex FFT size, 2048 */
+constexpr int kMaxBins = PERIMETER_MAX_BAND_BINS;
 
 float g_fs = PERIMETER_SAMPLE_RATE_HZ;
 float g_full_scale = 8388608.0f;
-float g_window[kN];
-float g_tw_re[kHalf];
-float g_tw_im[kHalf];
-uint16_t g_bitrev[kN];
-float g_re[kN];
-float g_im[kN];
-float g_power[kHalf];
-float g_noise[kHalf];
-float g_avg_power[kHalf];
+int16_t g_window_q16[kN];                    /* window * 32767 */
+float g_tw_re[kM / 2];
+float g_tw_im[kM / 2];
+float g_re[kM];
+float g_im[kM];
+float g_power[kMaxBins];
+float g_noise[kMaxBins];
+float g_avg_power[kMaxBins];
 bool g_avg_init = false;
 float g_window_sum = 1.0f;
 int g_bin_min = 0;
@@ -35,29 +35,31 @@ int cmpFloat(const void *a, const void *b) {
     return (fa > fb) - (fa < fb);
 }
 
-void fftRun() {
-    for (int i = 0; i < kN; ++i) {
-        const int j = g_bitrev[i];
-        if (j > i) {
-            const float tr = g_re[i]; g_re[i] = g_re[j]; g_re[j] = tr;
-            const float ti = g_im[i]; g_im[i] = g_im[j]; g_im[j] = ti;
+void fftComplex(float *re, float *im, int n) {
+    for (int i = 1, j = 0; i < n; ++i) {
+        int bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+            const float tr = re[i]; re[i] = re[j]; re[j] = tr;
+            const float ti = im[i]; im[i] = im[j]; im[j] = ti;
         }
     }
-    for (int len = 2; len <= kN; len <<= 1) {
+    for (int len = 2; len <= n; len <<= 1) {
         const int half = len >> 1;
-        const int step = kN / len;
-        for (int base = 0; base < kN; base += len) {
+        const int step = (kM / len);
+        for (int base = 0; base < n; base += len) {
             for (int j = 0; j < half; ++j) {
                 const float wr = g_tw_re[j * step];
                 const float wi = g_tw_im[j * step];
                 const int u = base + j;
                 const int v = u + half;
-                const float tr = g_re[v] * wr - g_im[v] * wi;
-                const float ti = g_re[v] * wi + g_im[v] * wr;
-                g_re[v] = g_re[u] - tr;
-                g_im[v] = g_im[u] - ti;
-                g_re[u] += tr;
-                g_im[u] += ti;
+                const float tr = re[v] * wr - im[v] * wi;
+                const float ti = re[v] * wi + im[v] * wr;
+                re[v] = re[u] - tr;
+                im[v] = im[u] - ti;
+                re[u] += tr;
+                im[u] += ti;
             }
         }
     }
@@ -81,17 +83,8 @@ void perimeterDspInit(float sample_rate_hz, float full_scale_amplitude) {
     g_fs = sample_rate_hz;
     g_full_scale = full_scale_amplitude;
 
-    int bits = 0;
-    while ((1 << bits) < kN) ++bits;
-    for (int i = 0; i < kN; ++i) {
-        uint32_t rev = 0;
-        for (int b = 0; b < bits; ++b) {
-            if (i & (1 << b)) rev |= 1u << (bits - 1 - b);
-        }
-        g_bitrev[i] = (uint16_t)rev;
-    }
-    for (int k = 0; k < kHalf; ++k) {
-        const float angle = -2.0f * kPi * (float)k / (float)kN;
+    for (int k = 0; k < kM / 2; ++k) {
+        const float angle = -2.0f * kPi * (float)k / (float)kM;
         g_tw_re[k] = cosf(angle);
         g_tw_im[k] = sinf(angle);
     }
@@ -101,15 +94,17 @@ void perimeterDspInit(float sample_rate_hz, float full_scale_amplitude) {
     for (int i = 0; i < kN; ++i) {
         const float p = 2.0f * kPi * (float)i / (float)(kN - 1);
         const float w = a0 - a1 * cosf(p) + a2 * cosf(2.0f * p) - a3 * cosf(3.0f * p);
-        g_window[i] = w;
+        const float clamped = (w < 0.0f) ? 0.0f : (w > 1.0f) ? 1.0f : w;
+        g_window_q16[i] = (int16_t)lroundf(clamped * 32767.0f);
         g_window_sum += w;
     }
 
     g_bin_min = (int)ceilf(PERIMETER_FREQ_MIN_HZ * (float)kN / g_fs);
     g_bin_max = (int)floorf(PERIMETER_FREQ_MAX_HZ * (float)kN / g_fs);
     if (g_bin_min < 1) g_bin_min = 1;
-    if (g_bin_max >= kHalf) g_bin_max = kHalf - 1;
+    if (g_bin_max >= kM) g_bin_max = kM - 1;
     g_band_bins = g_bin_max - g_bin_min + 1;
+    if (g_band_bins > kMaxBins) g_band_bins = kMaxBins;
     perimeterDspResetAverage();
 }
 
@@ -132,23 +127,45 @@ PerimeterDetection perimeterAnalyze(const int32_t *samples, int count) {
     }
     dc /= (double)scan;
 
-    for (int i = 0; i < kN; ++i) {
-        g_re[i] = ((float)samples[i] - (float)dc) * g_window[i];
-        g_im[i] = 0.0f;
+    /* Pack real samples into kM complex values and run a half-size complex FFT. */
+    for (int n = 0; n < kM; ++n) {
+        const float w0 = (float)g_window_q16[2 * n] * (1.0f / 32767.0f);
+        const float w1 = (float)g_window_q16[2 * n + 1] * (1.0f / 32767.0f);
+        g_re[n] = ((float)samples[2 * n] - (float)dc) * w0;
+        g_im[n] = ((float)samples[2 * n + 1] - (float)dc) * w1;
     }
-    fftRun();
+    fftComplex(g_re, g_im, kM);
+
+    /* Unpack the real FFT bins of interest (k in [bin_min..bin_max], < kM). */
+    for (int i = 0; i < g_band_bins; ++i) {
+        const int k = g_bin_min + i;
+        const int mk = (kM - k) & (kM - 1);
+        const float ar = g_re[k];
+        const float ai = g_im[k];
+        const float br = g_re[mk];
+        const float bi = -g_im[mk];
+
+        const float er = 0.5f * (ar + br);
+        const float ei = 0.5f * (ai + bi);
+        const float dr = ar - br;
+        const float di = ai - bi;
+        const float orr = 0.5f * di;
+        const float oi = -0.5f * dr;
+
+        const float ang = -2.0f * kPi * (float)k / (float)kN;
+        const float wr = cosf(ang);
+        const float wi = sinf(ang);
+        const float xr = er + wr * orr - wi * oi;
+        const float xi = ei + wr * oi + wi * orr;
+        g_power[i] = xr * xr + xi * xi;
+    }
 
     if (!g_avg_init) {
-        for (int i = 0; i < g_band_bins; ++i) {
-            const int bin = g_bin_min + i;
-            g_avg_power[i] = g_re[bin] * g_re[bin] + g_im[bin] * g_im[bin];
-        }
+        for (int i = 0; i < g_band_bins; ++i) g_avg_power[i] = g_power[i];
         g_avg_init = true;
     } else {
         for (int i = 0; i < g_band_bins; ++i) {
-            const int bin = g_bin_min + i;
-            const float p = g_re[bin] * g_re[bin] + g_im[bin] * g_im[bin];
-            g_avg_power[i] = PERIMETER_AVG_ALPHA * p +
+            g_avg_power[i] = PERIMETER_AVG_ALPHA * g_power[i] +
                              (1.0f - PERIMETER_AVG_ALPHA) * g_avg_power[i];
         }
     }
@@ -157,7 +174,6 @@ PerimeterDetection perimeterAnalyze(const int32_t *samples, int count) {
     float peak_power = -1.0f;
     for (int i = 0; i < g_band_bins; ++i) {
         const float p = g_avg_power[i];
-        g_power[i] = p;
         g_noise[i] = p;
         if (p > peak_power) {
             peak_power = p;
@@ -176,9 +192,9 @@ PerimeterDetection perimeterAnalyze(const int32_t *samples, int count) {
     const int peak_bin = g_bin_min + peak_idx;
     float delta = 0.0f;
     if (peak_idx > 0 && peak_idx < g_band_bins - 1) {
-        const float a = logf(g_power[peak_idx - 1] + 1e-30f);
-        const float b = logf(g_power[peak_idx] + 1e-30f);
-        const float c = logf(g_power[peak_idx + 1] + 1e-30f);
+        const float a = logf(g_avg_power[peak_idx - 1] + 1e-30f);
+        const float b = logf(g_avg_power[peak_idx] + 1e-30f);
+        const float c = logf(g_avg_power[peak_idx + 1] + 1e-30f);
         const float denom = a - 2.0f * b + c;
         if (fabsf(denom) > 1e-9f) delta = 0.5f * (a - c) / denom;
         if (delta > 0.5f) delta = 0.5f;

@@ -280,8 +280,9 @@ static void dspTask(void *arg) {
         for (int i = 0; i < PERIMETER_FFT_SIZE; ++i) {
             window[i] = ringPeek(tail + (uint32_t)i);
         }
-        const PerimeterDetection det = perimeterAnalyze(window, PERIMETER_FFT_SIZE);
+        /* Free the hop immediately: ring holds exactly FFT_SIZE samples. */
         ringConsume(PERIMETER_FFT_HOP);
+        const PerimeterDetection det = perimeterAnalyze(window, PERIMETER_FFT_SIZE);
 
         const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
         const uint32_t pps_count = g_pps_isr_count;

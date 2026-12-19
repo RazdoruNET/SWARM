@@ -33,6 +33,7 @@ SWARM_MAGIC_CSI = 0x53574349
 SWARM_MAGIC_CSI_PROBE = 0x53575052
 SWARM_MAGIC_MAG_DETECT = 0x53574D44
 SWARM_MAGIC_MAG_UNIFIED = 0x53574D55
+SWARM_MAGIC_RPM_TELEMETRY = 0x53575250
 
 SWARM_UDP_PORT_VIDEO = 5600
 SWARM_UDP_PORT_TELEM = 5601
@@ -168,6 +169,8 @@ SWARM_UART_TYPE_SWARM_BEACON = 0x06
 SWARM_UART_TYPE_SWARM_MISSION = 0x07
 SWARM_UART_TYPE_MAG_DETECT = 0x08
 SWARM_UART_TYPE_MAG_UNIFIED = 0x09
+SWARM_UART_TYPE_THREAT_ALERT = SWARM_UART_TYPE_MAG_UNIFIED
+SWARM_UART_TYPE_RPM_TELEMETRY = 0x0A
 SWARM_UART_MAX_PAYLOAD = 128
 
 # ---------------------------------------------------------------------------
@@ -189,6 +192,7 @@ WIFI_CSI_STRUCT = struct.Struct("<IBBBB6sHIbbBB128sH")
 WIFI_CSI_PROBE_STRUCT = struct.Struct("<IBBHH")
 MAG_DETECT_STRUCT = struct.Struct("<IBBBBHIHhhhHH")
 MAG_UNIFIED_STRUCT = struct.Struct("<IBBBBBBBBHIHhhhhHHHH")
+RPM_TELEMETRY_STRUCT = struct.Struct("<IBBBBHI4HH")
 
 assert CONTROL_STRUCT.size == 24
 assert TELEMETRY_STRUCT.size == 86
@@ -204,6 +208,7 @@ assert WIFI_CSI_STRUCT.size == 154
 assert WIFI_CSI_PROBE_STRUCT.size == 10
 assert MAG_DETECT_STRUCT.size == 26
 assert MAG_UNIFIED_STRUCT.size == 36
+assert RPM_TELEMETRY_STRUCT.size == 24
 
 
 def _make_crc_table() -> List[int]:
@@ -890,6 +895,61 @@ class MagUnifiedPacket:
             and self.version == SWARM_VERSION
             and self.crc16 == crc16_ccitt(body[:-2])
         )
+
+
+# ---------------------------------------------------------------------------
+# TelemetryRpmPacket (24 bytes, FC -> onboard detector)
+# ---------------------------------------------------------------------------
+
+SWARM_RPM_FLAG_VALID = 0x01
+SWARM_RPM_FLAG_VALUE_IS_THROTTLE = 0x02
+
+
+@dataclass
+class TelemetryRpmPacket:
+    magic: int = SWARM_MAGIC_RPM_TELEMETRY
+    version: int = SWARM_VERSION
+    flags: int = SWARM_RPM_FLAG_VALID
+    pole_pairs: int = 0
+    motor_count: int = 4
+    seq: int = 0
+    timestamp_ms: int = 0
+    motor: Tuple[int, int, int, int] = (0, 0, 0, 0)
+    crc16: int = 0
+
+    def _values(self) -> tuple:
+        m = tuple(int(x) & 0xFFFF for x in self.motor)[:4]
+        if len(m) < 4:
+            m = m + (0,) * (4 - len(m))
+        return (
+            self.magic, self.version, self.flags, self.pole_pairs,
+            self.motor_count, self.seq, self.timestamp_ms,
+            m[0], m[1], m[2], m[3], self.crc16,
+        )
+
+    def pack(self) -> bytes:
+        body = RPM_TELEMETRY_STRUCT.pack(*self._values())
+        crc = crc16_ccitt(body[:-2])
+        return body[:-2] + struct.pack("<H", crc)
+
+    @classmethod
+    def unpack(cls, data: bytes) -> "TelemetryRpmPacket":
+        if len(data) != RPM_TELEMETRY_STRUCT.size:
+            raise ValueError("TelemetryRpmPacket size != 24")
+        vals = RPM_TELEMETRY_STRUCT.unpack(data)
+        return cls(vals[0], vals[1], vals[2], vals[3], vals[4], vals[5],
+                   vals[6], (vals[7], vals[8], vals[9], vals[10]), vals[11])
+
+    def valid(self) -> bool:
+        body = RPM_TELEMETRY_STRUCT.pack(*self._values())
+        return (
+            self.magic == SWARM_MAGIC_RPM_TELEMETRY
+            and self.version == SWARM_VERSION
+            and self.crc16 == crc16_ccitt(body[:-2])
+        )
+
+
+ThreatAlertPacket = MagUnifiedPacket
 
 
 # ---------------------------------------------------------------------------

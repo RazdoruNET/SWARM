@@ -31,6 +31,7 @@ extern "C" {
 #define SWARM_MAGIC_CSI_PROBE         0x53575052UL  /* "SWPR" ESP-NOW CSI probe */
 #define SWARM_MAGIC_MAG_DETECT        0x53574D44UL  /* "SWMD" legacy single-channel detector */
 #define SWARM_MAGIC_MAG_UNIFIED       0x53574D55UL  /* "SWMU" unified perimeter/onboard detector */
+#define SWARM_MAGIC_RPM_TELEMETRY     0x53575250UL  /* "SWRP" FC -> onboard detector RPM packet */
 
 #define SWARM_UDP_PORT_VIDEO          5600u
 #define SWARM_UDP_PORT_TELEM          5601u
@@ -181,6 +182,8 @@ extern "C" {
 #define SWARM_UART_TYPE_SWARM_MISSION 0x07u  /* CAM -> FC: shared target vector */
 #define SWARM_UART_TYPE_MAG_DETECT    0x08u  /* legacy inductive detector -> main controller */
 #define SWARM_UART_TYPE_MAG_UNIFIED   0x09u  /* perimeter/onboard detector -> main controller */
+#define SWARM_UART_TYPE_THREAT_ALERT  SWARM_UART_TYPE_MAG_UNIFIED
+#define SWARM_UART_TYPE_RPM_TELEMETRY 0x0Au  /* FC -> onboard detector: TelemetryRpmPacket */
 #define SWARM_UART_MAX_PAYLOAD        128u
 #define SWARM_UART_FRAME_MAX          (5u + SWARM_UART_MAX_PAYLOAD + 2u)
 
@@ -442,6 +445,25 @@ typedef struct SWARM_PACKED {                    /* 36 bytes */
     uint16_t crc16;            /* over bytes [0..33] */
 } MagUnifiedPacket;
 
+/* FC -> onboard detector: motor RPM (or normalized throttle fallback). */
+#define SWARM_RPM_FLAG_VALID             0x01u
+#define SWARM_RPM_FLAG_VALUE_IS_THROTTLE 0x02u
+
+typedef struct SWARM_PACKED {                    /* 24 bytes */
+    uint32_t magic;            /* SWARM_MAGIC_RPM_TELEMETRY */
+    uint8_t  version;
+    uint8_t  flags;            /* SWARM_RPM_FLAG_* */
+    uint8_t  pole_pairs;       /* 0 = use detector default */
+    uint8_t  motor_count;      /* 1..4 */
+    uint16_t seq;
+    uint32_t timestamp_ms;
+    uint16_t motor[4];         /* RPM (or throttle 0..2000 if flag set) */
+    uint16_t crc16;            /* over bytes [0..21] */
+} TelemetryRpmPacket;
+
+/* The onboard detector -> FC alert is the same unified packet as Project A. */
+typedef MagUnifiedPacket ThreatAlertPacket;
+
 typedef struct SWARM_PACKED {                    /* 26 bytes */
     uint32_t magic;            /* SWARM_MAGIC_MAG_DETECT */
     uint8_t  version;
@@ -486,6 +508,8 @@ SWARM_STATIC_ASSERT(sizeof(MagDetectPacket) == 26, "MagDetectPacket must be 26 b
 SWARM_STATIC_ASSERT(offsetof(MagDetectPacket, crc16) == 24, "MagDetectPacket CRC offset");
 SWARM_STATIC_ASSERT(sizeof(MagUnifiedPacket) == 36, "MagUnifiedPacket must be 36 bytes");
 SWARM_STATIC_ASSERT(offsetof(MagUnifiedPacket, crc16) == 34, "MagUnifiedPacket CRC offset");
+SWARM_STATIC_ASSERT(sizeof(TelemetryRpmPacket) == 24, "TelemetryRpmPacket must be 24 bytes");
+SWARM_STATIC_ASSERT(offsetof(TelemetryRpmPacket, crc16) == 22, "TelemetryRpmPacket CRC offset");
 
 /* -------------------------------------------------------------------------- */
 /*  CRC16-CCITT (poly 0x1021, init 0xFFFF, no final xor)                      */
@@ -650,6 +674,11 @@ static inline int swarm_validate_mag_detect(const MagDetectPacket *p) {
 static inline int swarm_validate_mag_unified(const MagUnifiedPacket *p) {
     return p->magic == SWARM_MAGIC_MAG_UNIFIED && p->version == SWARM_VERSION &&
            p->crc16 == swarm_crc16_prefix(p, offsetof(MagUnifiedPacket, crc16));
+}
+
+static inline int swarm_validate_rpm_telemetry(const TelemetryRpmPacket *p) {
+    return p->magic == SWARM_MAGIC_RPM_TELEMETRY && p->version == SWARM_VERSION &&
+           p->crc16 == swarm_crc16_prefix(p, offsetof(TelemetryRpmPacket, crc16));
 }
 
 #ifdef __cplusplus
