@@ -66,10 +66,10 @@ plate_r = D / 2;
 active_limit = plate_r - rim;
 
 function rn(k) = sqrt(k * lambda * F + (k * k * lambda * lambda) / 4);
-function zone_count(k = 1) =
+function zone_count(k) =
     (rn(k) <= active_limit) ? zone_count(k + 1) : k - 1;
 
-N = zone_count();
+N = zone_count(1);
 R_active = rn(N);
 ear_inner = R_active + 0.3;  // ears attach to the rim only, never over zones
 r_top_in = holder_id / 2;
@@ -140,13 +140,14 @@ module baffle_holder() {
         cylinder(h = module_h, r = r_top_out);
 
     ledges = union() {
-        for (sx = [-1, 1], sy = [-1, 1])
-            translate([
-                sx * (module_w / 2 - ledge / 2) - ledge / 2,
-                sy * (module_l / 2 - ledge / 2) - ledge / 2,
-                F - ledge_h
-            ])
-            cube([ledge, ledge, ledge_h]);
+        for (sx = [-1, 1])
+            for (sy = [-1, 1])
+                translate([
+                    sx * (module_w / 2 - ledge / 2) - ledge / 2,
+                    sy * (module_l / 2 - ledge / 2) - ledge / 2,
+                    F - ledge_h
+                ])
+                cube([ledge, ledge, ledge_h]);
     };
 
     difference() {
@@ -155,9 +156,10 @@ module baffle_holder() {
             sleeve;
             ledges;
         }
-        /* Rectangular pocket for the radar PCB, open at the top. */
-        translate([-module_w / 2, -module_l / 2, F])
-            cube([module_w, module_l, module_h + 0.1]);
+        /* Rectangular pocket for the radar PCB, open at the top and into the
+         * cone throat at the bottom (z = F). */
+        translate([-module_w / 2, -module_l / 2, F - 0.01])
+            cube([module_w, module_l, module_h + 0.11]);
 
         /* Cable/connector slot through the +X wall. */
         translate([module_w / 2 - 1.0, -7.0, F + 3.0])

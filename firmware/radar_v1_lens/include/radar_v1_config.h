@@ -69,9 +69,10 @@
 #define RADAR_V1_SCAN_PAN_MAX_DEG   (45.0f)
 #define RADAR_V1_SCAN_TILT_MIN_DEG  (-8.0f)
 #define RADAR_V1_SCAN_TILT_MAX_DEG  (16.0f)
-/* Beam width of the lensed antenna, ~6-10 deg. Step <= half-power beamwidth. */
-#define RADAR_V1_SCAN_PAN_STEP_DEG  6.0f
-#define RADAR_V1_SCAN_TILT_STEP_DEG 6.0f
+/* Full-aperture Fresnel zone plate HPBW ~2.3 deg: step <= HPBW/2.
+ * With a 50 mm aperture mask (HPBW ~6.8 deg) raise the step to 6 deg. */
+#define RADAR_V1_SCAN_PAN_STEP_DEG  3.0f
+#define RADAR_V1_SCAN_TILT_STEP_DEG 3.0f
 #define RADAR_V1_SCAN_DWELL_MS      400u
 #define RADAR_V1_VITAL_ACQUIRE_MS   30000u  /* LD6002 needs 30-60 s, MR60BHA1 ~20 s */
 #define RADAR_V1_LOCK_LOSS_MS       2500u

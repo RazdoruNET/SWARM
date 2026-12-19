@@ -98,8 +98,8 @@ private:
     float pan_max_ = 45.0f;
     float tilt_min_ = -8.0f;
     float tilt_max_ = 16.0f;
-    float pan_step_ = 6.0f;
-    float tilt_step_ = 6.0f;
+    float pan_step_ = 3.0f;
+    float tilt_step_ = 3.0f;
 
     float cur_pan_ = 0.0f;
     float cur_tilt_ = -8.0f;

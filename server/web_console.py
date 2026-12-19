@@ -624,6 +624,9 @@ class WebConsole:
                 "tof_mm": [int(v) for v in d.dist_mm],
                 "target_found": bool(d.target_found),
                 "threat": bool(d.target_found),
+                # True while the coordinator tells the CAM to blink its weapon
+                # alarm LED (ControlPacket / MissionTargetPacket flag).
+                "target_alert": bool(coord.shared_contact_active(now)),
                 "detection_label": (str(getattr(det, "label", "") or "")
                                     if bool(getattr(det, "found", False)) else ""),
                 "detection_bbox": ([int(v) for v in getattr(det, "bbox", (0, 0, 0, 0))]

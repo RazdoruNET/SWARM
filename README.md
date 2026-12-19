@@ -353,6 +353,7 @@ Failsafe — **latching**: автоматического возврата в `A
 ├── LICENSE
 ├── /docs                          # проектная документация
 │   ├── HARDWARE_AND_SCHEMATICS.md # аппаратная часть, питание, распиновка, CNC
+│   ├── RADAR_UPGRADE.md           # радарный канал «Периметра»: зонная линза Френеля / IWR6843ISK
 │   └── SIMULATION_AND_TRAINING.md # симулятор, обучение, стенд, sim-to-real
 ├── /shared                        # единый бинарный протокол (C header + Python)
 │   ├── protocol.h                 # структуры, CRC16, валидаторы, порты, флаги
@@ -361,10 +362,12 @@ Failsafe — **latching**: автоматического возврата в `A
 │   ├── /fc                        # ESP32-WROOM-DA (PlatformIO, Arduino/FreeRTOS)
 │   │   ├── platformio.ini
 │   │   └── /src                   # задачи Core 0/1, PID, микшер, failsafe, nav, policy
-│   └── /cam                       # ESP32-CAM (PlatformIO, Arduino)
-│       ├── platformio.ini
-│       ├── /include               # секреты (git-ignored), тюнинг, конфиг камеры
-│       └── /src                   # OV2640/JPEG, UDP↔UART мост, ESP-NOW, ИК, edge CV
+│   ├── /cam                       # ESP32-CAM (PlatformIO, Arduino)
+│   │   ├── platformio.ini
+│   │   ├── /include               # секреты (git-ignored), тюнинг, конфиг камеры
+│   │   └── /src                   # OV2640/JPEG, UDP↔UART мост, ESP-NOW, ИК, edge CV
+│   ├── /radar_v1_lens             # ESP32: LD6002/MR60BHA1 + зонная линза Френеля + Pan-Tilt + RS-485
+│   └── /radar_v2_ti               # ESP32-S3: TI IWR6843ISK, заливка .cfg, TLV-парсер, кластеризация
 ├── /server                        # «компьютер-матка» (Python 3)
 │   ├── requirements.txt
 │   ├── main.py                    # asyncio-ядро: UDP, vision, control, HUD
@@ -404,7 +407,8 @@ Failsafe — **latching**: автоматического возврата в `A
 │   ├── README.md
 │   ├── install_macos.sh           # сборка PyBullet/OpenCV на macOS
 │   ├── export_to_firmware.py      # экспорт обученных политик в прошивку + verify
-│   └── capture_screenshots.py     # генерация галереи скриншотов
+│   ├── capture_screenshots.py     # генерация галереи скриншотов
+│   └── /fresnel_lens              # генератор STL зонной линзы Френеля (OpenSCAD + Python)
 └── /3d_models                     # STL/описания рамы Demeter Cinewhoop
 ```
 
@@ -549,7 +553,8 @@ typedef struct __attribute__((packed)) {          /* 60 bytes, IR fallback */
 
 /* UART frame: 0xAA 0x55 | type(1) | len(2 LE) | payload[len] | crc16(2 LE)
  * CRC16-CCITT (poly 0x1021, init 0xFFFF) over type+len+payload.
- * type: 0x01 CONTROL, 0x02 TELEMETRY, 0x03 CAM_CONFIG, 0x04 CAM_STATUS
+ * type: 0x01 CONTROL, 0x02 TELEMETRY, 0x03 CAM_CONFIG, 0x04 CAM_STATUS,
+ *       0x0B RADAR_TRACK, 0x0C RADAR_STATUS (см. docs/RADAR_UPGRADE.md)
  */
 ```
 

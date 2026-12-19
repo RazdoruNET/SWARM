@@ -115,6 +115,19 @@ class WebConsoleStateTests(unittest.TestCase):
         self.assertEqual(drone["detection_label"], "weapon")
         self.assertEqual(drone["detection_bbox"], [10, 20, 30, 40])
 
+    def test_target_alert_follows_shared_contact(self):
+        now = time.monotonic()
+        state = self.console.build_state(now)
+        self.assertFalse(state["drones"][0]["target_alert"])
+
+        self.coord.update_detection(
+            1, TargetDetection(found=True, confidence=0.9), now)
+        state = self.console.build_state(now)
+        self.assertTrue(state["drones"][0]["target_alert"])
+
+        state = self.console.build_state(now + 5.0)
+        self.assertFalse(state["drones"][0]["target_alert"])
+
     def test_danger_markers_drawn_on_frame_copy(self):
         import numpy as np
         frame = np.zeros((120, 160, 3), dtype=np.uint8)
