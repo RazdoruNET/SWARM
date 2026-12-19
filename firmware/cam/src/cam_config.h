@@ -80,7 +80,7 @@
 /* CSI uplink budget: each packet is 154 B and shares the weak 2.4 GHz uplink
  * with video/telemetry. 20 Hz is enough for the 1.5 s Doppler window. */
 #ifndef CAM_CSI_UPLOAD_HZ
-#define CAM_CSI_UPLOAD_HZ           10
+#define CAM_CSI_UPLOAD_HZ           6
 #endif
 #define CAM_CSI_UPLOAD_PERIOD_MS    (1000u / (uint32_t)CAM_CSI_UPLOAD_HZ)
 

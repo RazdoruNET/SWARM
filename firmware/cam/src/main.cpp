@@ -514,7 +514,7 @@ static void videoTxTaskLoop(void *arg) {
     /* Pace video chunks so the weak uplink keeps headroom for telemetry,
      * CamStatus and CSI. Without pacing the TX queue saturates, sendto()
      * starts failing for every packet and the server drops the drone link. */
-    uint32_t chunk_gap_ms = 200u;
+    uint32_t chunk_gap_ms = 400u;
     uint32_t ok_streak = 0u;
     for (;;) {
         CamFrameMeta meta;
@@ -582,7 +582,7 @@ static void videoTxTaskLoop(void *arg) {
             vTaskDelay(pdMS_TO_TICKS(200));
         } else if (++ok_streak >= 2u) {
             ok_streak = 0u;
-            if (chunk_gap_ms > 80u) {
+            if (chunk_gap_ms > 200u) {
                 chunk_gap_ms = (chunk_gap_ms * 85u) / 100u;
             }
         }
@@ -902,7 +902,7 @@ static void netTaskLoop(void *arg) {
                     if (g_cam_mode_request == RUN_SERVER_GUIDED) {
                         /* FC sends telemetry at 50 Hz; over the weak uplink
                          * forward it at 10 Hz so video/CSI keep headroom. */
-                        if ((uint32_t)(now - last_auto_telem_ms) >= 200u) {
+                        if ((uint32_t)(now - last_auto_telem_ms) >= 500u) {
                             last_auto_telem_ms = now;
                             udpSendPort(SWARM_UDP_PORT_TELEM, &telem, sizeof(telem));
                         }
