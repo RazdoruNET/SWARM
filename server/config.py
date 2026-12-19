@@ -32,6 +32,9 @@ from protocol import (
     TARGET_TYPE_ARUCO,
     TARGET_TYPE_CNN_FLAG,
     TARGET_TYPE_WEAPON_SHAPE,
+    SWARM_BATTERY_POLICY_LAST_PASS,
+    SWARM_BATTERY_POLICY_MASK,
+    SWARM_BATTERY_POLICY_RETURN_TO_CHARGE,
     TARGET_CFG_FLAG_ENABLED,
     TARGET_CFG_FLAG_MAPPING,
 )
@@ -129,6 +132,9 @@ class Config:
     target_width_mm: int = _env_int("SWARM_TARGET_WIDTH_MM", 100)
     target_height_mm: int = _env_int("SWARM_TARGET_HEIGHT_MM", 100)
     target_min_confidence: int = _env_int("SWARM_TARGET_MIN_CONF", 35)
+    # Low-battery policy: default return-to-charge, operator may select last pass.
+    battery_policy: int = _env_int("SWARM_BATTERY_POLICY",
+                                   SWARM_BATTERY_POLICY_RETURN_TO_CHARGE)
     # Colour-invariant weapon-silhouette CNN (SWARM_TARGET_TYPE=weapon).
     weapon_model_path: str = os.environ.get(
         "SWARM_WEAPON_MODEL",
@@ -272,6 +278,9 @@ class Config:
             target_width_mm=self.target_width_mm,
             target_height_mm=self.target_height_mm,
             min_confidence=self.target_min_confidence,
+            reserved=(int(getattr(self, "battery_policy",
+                                  SWARM_BATTERY_POLICY_RETURN_TO_CHARGE)) &
+                      SWARM_BATTERY_POLICY_MASK),
         )
 
     def build_cam_config(self, drone_id: int, tracking: bool) -> CamConfigPacket:

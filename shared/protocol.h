@@ -73,8 +73,16 @@ extern "C" {
 #define SWARM_STATE_CALIBRATING       5u
 #define SWARM_STATE_AUTONOMOUS_SWARM  6u
 #define SWARM_STATE_EMERGENCY_LAND    7u
+#define SWARM_STATE_RETURN_TO_CHARGE  8u  /* default low-battery policy: return to charge pad */
 /* Server guided flight is the armed state under server ControlPacket control */
 #define SWARM_STATE_SERVER_GUIDED     SWARM_STATE_ARMED
+
+/* Low-battery policy carried in the low bits of ControlPacket.reserved and
+ * MissionTargetPacket.reserved. 0 = default return to charge, 1 = operator
+ * override: last pass / keep attacking. */
+#define SWARM_BATTERY_POLICY_RETURN_TO_CHARGE 0u
+#define SWARM_BATTERY_POLICY_LAST_PASS        1u
+#define SWARM_BATTERY_POLICY_MASK             0x03u
 
 /* ControlPacket flags */
 #define CTRL_FLAG_ARM                 0x01u
@@ -137,7 +145,7 @@ extern "C" {
 #define SWARM_RELAY_KIND_TELEMETRY    1u
 #define SWARM_RELAY_KIND_CONTROL      2u
 #define SWARM_RELAY_KIND_CAM_STATUS   3u
-#define SWARM_RELAY_DEFAULT_TTL       2u
+#define SWARM_RELAY_DEFAULT_TTL       3u
 #define SWARM_RELAY_PAYLOAD_MAX       86u
 
 /* IR fallback link (IrDA transceiver on ESP32-CAM, UART-framed) */
@@ -210,7 +218,7 @@ typedef struct SWARM_PACKED {                    /* 24 bytes */
     uint8_t  version;
     uint8_t  drone_id;       /* 0xFF = broadcast */
     uint8_t  flags;
-    uint8_t  reserved;
+    uint8_t  reserved;       /* low 2 bits: SWARM_BATTERY_POLICY_* */
     uint16_t seq;
     uint32_t timestamp_ms;
     int16_t  roll;           /* centideg (ANGLE) / 0.1 deg/s (RATE) */
@@ -345,7 +353,7 @@ typedef struct SWARM_PACKED {                    /* 32 bytes, server -> CAM/FC *
     uint16_t target_width_mm;
     uint16_t target_height_mm;
     uint8_t  min_confidence; /* 0..100 */
-    uint8_t  reserved;
+    uint8_t  reserved;       /* low 2 bits: SWARM_BATTERY_POLICY_* */
     uint16_t crc16;          /* over bytes [0..29] */
 } MissionTargetPacket;
 
@@ -701,6 +709,15 @@ static inline uint16_t swarm_uart_frame_crc16(uint8_t type, const uint8_t *paylo
 /* -------------------------------------------------------------------------- */
 /*  Packet validation helpers                                                 */
 /* -------------------------------------------------------------------------- */
+
+
+static inline uint8_t swarm_battery_policy_from_control(const ControlPacket *p) {
+    return (uint8_t)(p->reserved & SWARM_BATTERY_POLICY_MASK);
+}
+
+static inline uint8_t swarm_battery_policy_from_mission(const MissionTargetPacket *p) {
+    return (uint8_t)(p->reserved & SWARM_BATTERY_POLICY_MASK);
+}
 
 static inline int swarm_validate_control(const ControlPacket *p) {
     return p->magic == SWARM_MAGIC_CTRL && p->version == SWARM_VERSION &&

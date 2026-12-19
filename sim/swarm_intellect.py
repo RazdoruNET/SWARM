@@ -50,6 +50,8 @@ from typing import Dict, List, Optional, Set, Tuple
 import numpy as np
 
 from protocol import (
+    SWARM_BATTERY_POLICY_LAST_PASS,
+    SWARM_BATTERY_POLICY_RETURN_TO_CHARGE,
     SWARM_ROLE_AUTONOMOUS_MAPPING,
     SWARM_ROLE_AUTONOMOUS_PATROL,
     SWARM_ROLE_AUTONOMOUS_RECON,
@@ -96,7 +98,10 @@ class SwarmConfig:
     cost_w: float = 1.0
     urgency_w: float = 0.55
     hysteresis: float = 1.4
-    rtb_battery_mv: float = 7250.0  # combat last-pass / critical level threshold
+    rtb_battery_mv: float = 7250.0  # low-battery return / critical level threshold
+    # Low-battery policy: default return-to-charge, operator override last-pass.
+    battery_policy: int = SWARM_BATTERY_POLICY_RETURN_TO_CHARGE
+    rtb_arrive_m: float = 0.8
     # Optional one-time pre-deployment map setup (separate from combat).
     map_setup_target_coverage: float = 0.85
     map_setup_timeout_s: float = 60.0
@@ -211,6 +216,7 @@ class SwarmMind:
         }
         self._last_assignment: Dict[int, Optional[int]] = {}
         self._takeover: Dict[int, List[int]] = {}
+        self._rtb_counted: Dict[int, int] = {}
         self.resilience = ResilientTasking(
             self.drone_ids,
             degrade_hold_s=self.cfg.degrade_hold_s,
@@ -218,6 +224,7 @@ class SwarmMind:
             search_timeout_s=self.cfg.search_timeout_s,
             evade_hold_s=self.cfg.evade_hold_s,
             critical_battery_mv=self.cfg.rtb_battery_mv,
+            battery_policy=self.cfg.battery_policy,
         )
         self._issue_default_leases()
 
@@ -252,6 +259,7 @@ class SwarmMind:
         self._next_recon_id = 1
         self._current_assignment = {d: None for d in self.drone_ids}
         self._takeover = {}
+        self._rtb_counted = {}
         if hasattr(self, "cqb"):
             self.cqb.reset()
         self._sweep_state = {}
@@ -262,6 +270,7 @@ class SwarmMind:
             search_timeout_s=self.cfg.search_timeout_s,
             evade_hold_s=self.cfg.evade_hold_s,
             critical_battery_mv=self.cfg.rtb_battery_mv,
+            battery_policy=self.cfg.battery_policy,
         )
         self._issue_default_leases()
 
@@ -283,12 +292,27 @@ class SwarmMind:
                 attack_only=True,
                 lease_ttl_s=self.cfg.lease_ttl_s,
                 issued_at=self._last_now,
+                battery_policy=self.cfg.battery_policy,
             )
             self.resilience.issue_lease(lease, self._last_now)
 
     def accept_lease(self, lease: MissionLease, now: float) -> bool:
         """Apply a newer MissionLease (epoch monotonic; stale leases ignored)."""
-        return self.resilience.issue_lease(lease, now)
+        if int(lease.battery_policy) not in (
+                SWARM_BATTERY_POLICY_RETURN_TO_CHARGE,
+                SWARM_BATTERY_POLICY_LAST_PASS):
+            return False
+        ok = self.resilience.issue_lease(lease, now)
+        if ok:
+            self.resilience.set_battery_policy(lease.drone_id,
+                                               lease.battery_policy)
+        return ok
+
+    def battery_policy_for(self, drone_id: int) -> int:
+        lease = self.resilience.lease_for(drone_id)
+        if lease is not None:
+            return int(lease.battery_policy)
+        return int(self.cfg.battery_policy)
 
     def degradation_level(self, drone_id: int) -> DegradationLevel:
         return self.resilience.level(drone_id)
@@ -895,6 +919,7 @@ class SwarmMind:
                 physical_ok=physical_ok,
                 active_swarm=len(physical_ids),
                 total_swarm=len(self.drone_ids),
+                battery_policy=self.battery_policy_for(did),
             )
         active_ids = [d for d in self.drone_ids
                       if d in physical_ids and d not in self._lost]
@@ -933,6 +958,34 @@ class SwarmMind:
             self.maze.point_to_cell(self.launch_xy[0], self.launch_xy[1]))
 
         for did, drone in drones.items():
+            battery = int(getattr(drone, "battery_mv", 0) or 0)
+            policy = self.battery_policy_for(did)
+            state = getattr(drone, "state", None)
+            physically_ok = state not in (
+                SWARM_STATE_EMERGENCY_LAND, SWARM_STATE_FS_DESCEND,
+                SWARM_STATE_FS_DISARM, SWARM_STATE_ERROR)
+            low_battery = battery > 0 and battery <= self.cfg.rtb_battery_mv
+            if (physically_ok and low_battery and
+                    policy == SWARM_BATTERY_POLICY_RETURN_TO_CHARGE):
+                drone.training_assess = False
+                drone.training_chase = False
+                drone.training_sprint = False
+                drone.payload_run = False
+                self.scenario.update_payload_attack(drone, None, now)
+                drone.autonomous_role = SWARM_ROLE_AUTONOMOUS_RTB
+                self._navigate(did, drone, launch_cell, None, now,
+                               allow_chase=False)
+                dist_home = math.hypot(
+                    drone.position[0] - self.launch_xy[0],
+                    drone.position[1] - self.launch_xy[1])
+                if dist_home <= self.cfg.rtb_arrive_m:
+                    self.mode[did] = "CHARGE"
+                else:
+                    self.mode[did] = "RTB"
+                    if self.stats.get("rtb", 0) >= 0 and self._rtb_counted.get(did) != policy:
+                        self.stats["rtb"] += 1
+                        self._rtb_counted[did] = policy
+                continue
             recon_task = self._recon_task_for(did)
             if recon_task is not None:
                 if recon_task["done"]:
@@ -1022,8 +1075,8 @@ class SwarmMind:
                                    allow_chase=False)
                     continue
 
-            # Attack-first: low battery is a "last pass", never a combat RTB;
-            # keep pressing the sector until the mission is complete.
+            # LAST_PASS override: low battery keeps pressing the sector.
+            # (The default RETURN_TO_CHARGE path is handled above.)
             drone.training_assess = False
             drone.autonomous_role = SWARM_ROLE_AUTONOMOUS_PATROL
             self.mode[did] = "EVADE" if evading else "PATROL"

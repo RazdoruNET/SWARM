@@ -429,6 +429,11 @@ class WebConsole:
             coord.land_all()
         elif action == "force_autonomous_all":
             coord.force_autonomous_all()
+        elif action in ("battery_policy_return", "battery_policy_last_pass"):
+            coord.set_battery_policy(
+                1 if action == "battery_policy_last_pass" else 0)
+        elif action == "set_battery_policy":
+            coord.set_battery_policy(int(payload.get("policy", 0)))
         elif action == "cycle_selected":
             drone_id = coord.cycle_selected()
         elif action == "select":
@@ -716,6 +721,9 @@ class WebConsole:
                 "vision_mode": getattr(self.cfg, "vision_mode", "classic"),
                 "classic_mode": getattr(self.cfg, "classic_mode", "hsv"),
                 "target_type": int(getattr(self.cfg, "target_type", 0)),
+                "battery_policy": int(getattr(coord, "battery_policy", lambda: 0)())
+                                  if callable(getattr(coord, "battery_policy", None))
+                                  else int(getattr(self.cfg, "battery_policy", 0)),
                 "map_enabled": bool(getattr(self.cfg, "map_enabled", False)),
                 "csi_enabled": bool(getattr(self.cfg, "csi_enabled", False)),
                 "web_port": int(getattr(self.cfg, "web_port", 8080)),

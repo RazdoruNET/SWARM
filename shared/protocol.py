@@ -74,7 +74,13 @@ SWARM_STATE_ERROR = 4
 SWARM_STATE_CALIBRATING = 5
 SWARM_STATE_AUTONOMOUS_SWARM = 6
 SWARM_STATE_EMERGENCY_LAND = 7
+SWARM_STATE_RETURN_TO_CHARGE = 8  # default low-battery policy
 SWARM_STATE_SERVER_GUIDED = SWARM_STATE_ARMED
+
+# Low-battery policy in the low bits of ControlPacket/MissionTargetPacket.reserved.
+SWARM_BATTERY_POLICY_RETURN_TO_CHARGE = 0
+SWARM_BATTERY_POLICY_LAST_PASS = 1
+SWARM_BATTERY_POLICY_MASK = 0x03
 
 CTRL_FLAG_ARM = 0x01
 CTRL_FLAG_ANGLE_MODE = 0x02
@@ -130,7 +136,7 @@ SWARM_MISSION_MODE_RECON = 4
 SWARM_RELAY_KIND_TELEMETRY = 1
 SWARM_RELAY_KIND_CONTROL = 2
 SWARM_RELAY_KIND_CAM_STATUS = 3
-SWARM_RELAY_DEFAULT_TTL = 2
+SWARM_RELAY_DEFAULT_TTL = 3
 SWARM_RELAY_PAYLOAD_MAX = 86
 
 # IR fallback link (IrDA transceiver on ESP32-CAM, UART-framed)
@@ -297,6 +303,15 @@ class ControlPacket:
             and self.version == SWARM_VERSION
             and self.crc16 == crc16_ccitt(CONTROL_STRUCT.pack(*self.__dict__.values())[:-2])
         )
+
+    @property
+    def battery_policy(self) -> int:
+        return int(self.reserved) & SWARM_BATTERY_POLICY_MASK
+
+    @battery_policy.setter
+    def battery_policy(self, value: int) -> None:
+        self.reserved = ((int(self.reserved) & ~SWARM_BATTERY_POLICY_MASK) |
+                         (int(value) & SWARM_BATTERY_POLICY_MASK))
 
 
 # ---------------------------------------------------------------------------
@@ -531,7 +546,7 @@ class SwarmBeaconPacket:
     altitude_mm: int = 0
     battery_mv: int = 0
     dist_to_target_mm: int = SWARM_TARGET_NONE
-    ttl: int = 2
+    ttl: int = SWARM_RELAY_DEFAULT_TTL
     relay_id: int = 0
     crc16: int = 0
 
@@ -626,6 +641,15 @@ class MissionTargetPacket:
             and self.crc16 == crc16_ccitt(body[:-2])
         )
 
+    @property
+    def battery_policy(self) -> int:
+        return int(self.reserved) & SWARM_BATTERY_POLICY_MASK
+
+    @battery_policy.setter
+    def battery_policy(self, value: int) -> None:
+        self.reserved = ((int(self.reserved) & ~SWARM_BATTERY_POLICY_MASK) |
+                         (int(value) & SWARM_BATTERY_POLICY_MASK))
+
 
 @dataclass
 class SwarmMissionPacket:
@@ -633,7 +657,7 @@ class SwarmMissionPacket:
     version: int = SWARM_VERSION
     drone_id: int = 0
     mode_flags: int = SWARM_MISSION_MODE_AUTONOMOUS
-    ttl: int = 2
+    ttl: int = SWARM_RELAY_DEFAULT_TTL
     seq: int = 0
     timestamp_ms: int = 0
     target_rel_cm: Tuple[int, int, int] = (0, 0, 0)

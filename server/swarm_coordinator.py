@@ -19,6 +19,9 @@ except ImportError:
 from protocol import (
     CamConfigPacket,
     CamStatusPacket,
+    SWARM_BATTERY_POLICY_LAST_PASS,
+    SWARM_BATTERY_POLICY_MASK,
+    SWARM_BATTERY_POLICY_RETURN_TO_CHARGE,
     ControlPacket,
     MissionTargetPacket,
     TelemetryPacket,
@@ -629,12 +632,36 @@ class SwarmCoordinator:
             log.debug("send to %s failed: %s", d.ip, exc)
             return False
 
+    def battery_policy(self) -> int:
+        policy = int(getattr(self.cfg, "battery_policy",
+                             SWARM_BATTERY_POLICY_RETURN_TO_CHARGE))
+        if policy not in (SWARM_BATTERY_POLICY_RETURN_TO_CHARGE,
+                          SWARM_BATTERY_POLICY_LAST_PASS):
+            return SWARM_BATTERY_POLICY_RETURN_TO_CHARGE
+        return policy
+
+    def set_battery_policy(self, policy: int) -> int:
+        """Select low-battery policy: return-to-charge (default) or last pass."""
+        try:
+            value = int(policy)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("battery policy must be 0 or 1") from exc
+        if value not in (SWARM_BATTERY_POLICY_RETURN_TO_CHARGE,
+                         SWARM_BATTERY_POLICY_LAST_PASS):
+            raise ValueError("battery policy must be 0 or 1")
+        self.cfg.battery_policy = value
+        log.info("Battery policy -> %s",
+                 "LAST_PASS" if value == SWARM_BATTERY_POLICY_LAST_PASS
+                 else "RETURN_TO_CHARGE")
+        return value
+
     def _send_control(self, d: DroneState, now: float, flags: int,
                       roll: float, pitch: float, yaw_rate: float,
                       throttle: float) -> None:
         pkt = ControlPacket(
             drone_id=d.drone_id,
             flags=flags & 0xFF,
+            reserved=(self.battery_policy() & SWARM_BATTERY_POLICY_MASK),
             seq=d.control_seq,
             timestamp_ms=int(now * 1000.0) & 0xFFFFFFFF,
             roll=int(_clamp(round(roll), -32768, 32767)),
@@ -910,6 +937,7 @@ class SwarmCoordinator:
                 "status": d.status_label(),
                 "phase": d.phase,
                 "battery_mv": d.battery_mv,
+                "battery_policy": self.battery_policy(),
                 "fps": round(d.fresh_video_fps(now), 1),
                 "link_age_ms": int(max(0.0, (now - d.last_packet_time) * 1000.0))
                 if d.last_packet_time else 999999,

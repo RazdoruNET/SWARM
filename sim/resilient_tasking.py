@@ -2,12 +2,14 @@
 
 Implements the degraded-mode layer described in the project design:
 
-* ``MissionLease`` — a signed/versioned per-drone contract (mission, sector,
-  backup sector, altitude layer, time slot, TTL).  Higher ``epoch`` always
-  wins, so replayed/stale packets cannot hijack an active drone.
+* ``MissionLease`` — a versioned per-drone contract (mission, sector,
+  backup sector, altitude layer, time slot, TTL, low-battery policy).  Higher
+  ``epoch`` always wins, so replayed/stale packets cannot hijack an active
+  drone.
 * ``DegradationLevel`` D0..D4 with hysteresis.  Degradation changes only the
-  tactics, never the mission goal: the swarm keeps attacking while the
-  airframe can still fly (low battery is a "last pass" state, not RTB).
+  tactics, never the mission goal.  The low-battery policy is explicit:
+  default ``RETURN_TO_CHARGE``, operator override ``LAST_PASS`` keeps
+  attacking while the airframe can still fly.
 * A compact attack-first FSM per drone: EXECUTE_TASK -> ENGAGE ->
   SEARCH_LOST_TARGET, with EVADE as a temporary overlay and LAND only when
   the drone is physically incapable of flight (FAILSAFE).
@@ -20,6 +22,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Dict, List, Optional, Tuple
+
+try:
+    from protocol import (
+        SWARM_BATTERY_POLICY_LAST_PASS,
+        SWARM_BATTERY_POLICY_RETURN_TO_CHARGE,
+    )
+except ImportError:  # pragma: no cover
+    SWARM_BATTERY_POLICY_RETURN_TO_CHARGE = 0
+    SWARM_BATTERY_POLICY_LAST_PASS = 1
 
 
 class DegradationLevel(IntEnum):
@@ -53,6 +64,7 @@ class MissionLease:
     lease_ttl_s: float = 0.0      # 0 = valid for the whole sortie
     issued_at: float = 0.0
     signature: str = ""
+    battery_policy: int = SWARM_BATTERY_POLICY_RETURN_TO_CHARGE
 
     def is_active(self, now: float) -> bool:
         if self.lease_ttl_s <= 0.0:
@@ -74,6 +86,7 @@ class MissionLease:
             "lease_ttl_s": float(self.lease_ttl_s),
             "issued_at": float(self.issued_at),
             "signature": str(self.signature),
+            "battery_policy": int(self.battery_policy),
         }
 
 
@@ -85,6 +98,8 @@ class DroneResilience:
     last_target_time: float = -1e9
     lost_since: float = -1e9
     evade_until: float = -1e9
+    battery_low: bool = False
+    battery_policy: int = SWARM_BATTERY_POLICY_RETURN_TO_CHARGE
     events: List[str] = field(default_factory=list)
 
 
@@ -95,16 +110,19 @@ class ResilientTasking:
                  recover_hold_s: float = 3.0,
                  search_timeout_s: float = 5.0,
                  evade_hold_s: float = 1.5,
-                 critical_battery_mv: float = 7250.0) -> None:
+                 critical_battery_mv: float = 7250.0,
+                 battery_policy: int = SWARM_BATTERY_POLICY_RETURN_TO_CHARGE) -> None:
         self.drone_ids = [int(d) for d in drone_ids]
         self.degrade_hold_s = float(degrade_hold_s)
         self.recover_hold_s = float(recover_hold_s)
         self.search_timeout_s = float(search_timeout_s)
         self.evade_hold_s = float(evade_hold_s)
         self.critical_battery_mv = float(critical_battery_mv)
+        self.battery_policy = int(battery_policy)
         self.leases: Dict[int, MissionLease] = {}
         self.drones: Dict[int, DroneResilience] = {
-            int(d): DroneResilience() for d in self.drone_ids}
+            int(d): DroneResilience(battery_policy=self.battery_policy)
+            for d in self.drone_ids}
         self._pending_level: Dict[int, Tuple[DegradationLevel, float]] = {}
 
     # ----------------------------------------------------------- leases
@@ -125,6 +143,14 @@ class ResilientTasking:
         lease = self.leases.get(int(drone_id))
         return int(lease.epoch) if lease is not None else -1
 
+    def set_battery_policy(self, drone_id: int, policy: int) -> None:
+        st = self.drones.setdefault(int(drone_id), DroneResilience())
+        st.battery_policy = int(policy)
+
+    def battery_policy_for(self, drone_id: int) -> int:
+        st = self.drones.get(int(drone_id))
+        return st.battery_policy if st is not None else self.battery_policy
+
     # ------------------------------------------------------ degradation
     def evaluate(self, drone_id: int, now: float, *,
                  mothership_online: bool,
@@ -134,18 +160,22 @@ class ResilientTasking:
                  sensors_ok: Optional[Dict[str, bool]] = None,
                  physical_ok: bool = True,
                  active_swarm: int,
-                 total_swarm: int) -> DegradationLevel:
+                 total_swarm: int,
+                 battery_policy: Optional[int] = None) -> DegradationLevel:
         """Update and return the hysteresis-filtered degradation level."""
         did = int(drone_id)
         st = self.drones.setdefault(did, DroneResilience())
         missing_sensors = 0
         if sensors_ok:
             missing_sensors = sum(1 for ok in sensors_ok.values() if not ok)
+        if battery_policy is not None:
+            st.battery_policy = int(battery_policy)
+        battery_low = battery_mv > 0 and battery_mv <= self.critical_battery_mv
+        st.battery_low = bool(battery_low)
 
         if not physical_ok:
             want = DegradationLevel.FAILSAFE
-        elif (missing_sensors >= 2 or
-              (battery_mv > 0 and battery_mv <= self.critical_battery_mv) or
+        elif (missing_sensors >= 2 or battery_low or
               (total_swarm > 1 and active_swarm * 2 <= total_swarm)):
             want = DegradationLevel.CRITICAL
         elif not mothership_online and not (rf_link or ir_link):
@@ -229,8 +259,19 @@ class ResilientTasking:
         return st.fsm if st is not None else FSM_EXECUTE
 
     def attack_continues(self, drone_id: int) -> bool:
-        """Attack-first: only physical failure ends the attack."""
-        return self.level(drone_id) != DegradationLevel.FAILSAFE
+        """True while the mission remains attack-first.
+
+        ``FAILSAFE`` always ends the attack.  A low battery ends it only under
+        the default ``RETURN_TO_CHARGE`` policy; the operator may override the
+        lease to ``LAST_PASS`` and keep attacking.
+        """
+        if self.level(drone_id) == DegradationLevel.FAILSAFE:
+            return False
+        st = self.drones.get(int(drone_id))
+        if (st is not None and st.battery_low and
+                st.battery_policy == SWARM_BATTERY_POLICY_RETURN_TO_CHARGE):
+            return False
+        return True
 
     # --------------------------------------------------- sector takeover
     def sector_takeover(self, active_ids) -> Dict[int, List[int]]:
