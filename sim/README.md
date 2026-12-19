@@ -622,5 +622,11 @@ python export_to_firmware.py               # writes headers + manifest, verifies
   with the active detection bbox into `models/weapon_feedback/`; then fine-tune
   on real captures with
   `python train_weapon_cnn.py --feedback-dir models/weapon_feedback --init-model models/weapon_cnn.npz`.
+  Synthetic negatives include specular glare/flare, wires across the lens and
+  head/shoulder silhouettes so highlights are not mistaken for weapons.
+  Additional photo datasets can be added with `--dataset-dir <dir>` containing
+  two subfolders `weapon/` and `negative/` (use only legally licensed images):
+  windows are auto-labelled against the current model, with false-positive
+  spots reinforced as hard negatives.
 - Manifest: `sim/models/export/deploy_manifest.json` (git-ignored).
 - Details, feature table and transfer caveats: see [`docs/SIMULATION_AND_TRAINING.md`](../docs/SIMULATION_AND_TRAINING.md) §4.5.
