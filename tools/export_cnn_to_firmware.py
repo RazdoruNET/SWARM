@@ -112,22 +112,157 @@ def _format_array(vals, per_line: int = 8) -> str:
     return "\n".join(lines)
 
 
-def render_header(data: dict, kind: str = "flag") -> str:
-    model = KINDS[kind]
-    pfx = model["prefix"]
-    sym = model["symbol"]
-    guard = model["guard"]
+def _round_half_away(x):
+    x = np.asarray(x, dtype=np.float64)
+    return np.where(x >= 0.0, np.floor(x + 0.5), np.ceil(x - 0.5))
+
+
+def _int32(v) -> int:
+    return int(max(-(1 << 31), min((1 << 31) - 1, int(v))))
+
+
+def _quantize_tensor(values):
+    arr = np.asarray(values, dtype=np.float64)
+    max_abs = float(np.max(np.abs(arr))) if arr.size else 0.0
+    scale = max(max_abs / 127.0, 1.0e-7)
+    q = _round_half_away(arr / scale)
+    q = np.clip(q, -127, 127).astype(np.int64)
+    return q, scale
+
+
+def _requant_params(ratio: float):
+    ratio = max(float(ratio), 0.0)
+    if ratio <= 0.0:
+        return 0, 1
+    shift = 30
+    mult = int(round(ratio * (1 << shift)))
+    while mult > (1 << 31) - 1 and shift > 1:
+        shift -= 1
+        mult = int(round(ratio * (1 << shift)))
+    mult = max(1, min((1 << 31) - 1, mult))
+    return mult, shift
+
+
+def _calibration_inputs(kind: str, model: dict, n: int = 192):
+    rng = np.random.RandomState(17)
+    grays = []
+    for i in range(n):
+        if i % 5 == 0:
+            g = rng.randint(0, 256, (CNN_INPUT, CNN_INPUT)).astype(np.float64)
+        elif i % 5 == 1:
+            yy, xx = np.mgrid[0:CNN_INPUT, 0:CNN_INPUT]
+            g = (xx * rng.uniform(4, 16) + yy * rng.uniform(4, 16) +
+                 rng.uniform(0, 255)) % 256
+        elif i % 5 == 2:
+            g = np.full((CNN_INPUT, CNN_INPUT), rng.uniform(0, 255))
+            g += rng.normal(0, rng.uniform(2, 40), g.shape)
+        elif i % 5 == 3:
+            g = np.where(rng.rand(CNN_INPUT, CNN_INPUT) > 0.5, 235.0, 20.0)
+        else:
+            g = rng.uniform(0, 255, (CNN_INPUT, CNN_INPUT))
+        grays.append(np.clip(g, 0, 255) / 255.0)
+    x = np.stack(grays)[:, None, :, :]
+    if model["normalize"] == "pixel":
+        mean = np.asarray(model["mean"], dtype=np.float64).reshape(1, 1, CNN_INPUT, CNN_INPUT)
+        std = np.asarray(model["std"], dtype=np.float64).reshape(1, 1, CNN_INPUT, CNN_INPUT)
+        std = np.where(std > 1e-9, std, 1.0)
+        x = (x - mean) / std
+    else:
+        mean = x.mean(axis=(2, 3), keepdims=True)
+        std = x.std(axis=(2, 3), keepdims=True) + 1e-6
+        x = (x - mean) / std
+    return x
+
+
+def _float_layers(data: dict, x: np.ndarray):
     w1 = np.asarray(data["w1"], dtype=np.float64)
     b1 = np.asarray(data["b1"], dtype=np.float64)
     w2 = np.asarray(data["w2"], dtype=np.float64)
     b2 = np.asarray(data["b2"], dtype=np.float64)
     w3 = np.asarray(data["w3"], dtype=np.float64).reshape(-1)
-    b3 = float(np.asarray(data["b3"], dtype=np.float64).reshape(-1)[0])
+    b3 = float(np.asarray(data["b3"]).reshape(-1)[0])
+
+    def conv(inp, w, b):
+        xp = np.pad(inp, ((0, 0), (0, 0), (1, 1), (1, 1)))
+        win = np.lib.stride_tricks.sliding_window_view(xp, (3, 3), axis=(2, 3))
+        out = np.tensordot(win, w, axes=([1, 4, 5], [1, 2, 3]))
+        return np.maximum(out.transpose(0, 3, 1, 2) + b[None, :, None, None], 0.0)
+
+    def pool(inp):
+        n, c, h, w = inp.shape
+        return inp.reshape(n, c, h // 2, 2, w // 2, 2).max(axis=(3, 5))
+
+    h1 = conv(x, w1, b1)
+    h2 = conv(pool(h1), w2, b2)
+    return h1, h2, (w1, b1, w2, b2, w3, b3)
+
+
+def quantize_for_firmware(data: dict, kind: str) -> dict:
+    model = KINDS[kind]
+    calib = _calibration_inputs(kind, data)
+    h1, h2, ws = _float_layers(data, calib)
+    w1, b1, w2, b2, w3, b3 = ws
+    # Input range: exact theoretical range for pixel normalization, calibrated
+    # headroom for per-window normalization.
+    if model["normalize"] == "pixel":
+        mean = np.asarray(data["mean"], dtype=np.float64).reshape(CNN_INPUT, CNN_INPUT)
+        std = np.asarray(data["std"], dtype=np.float64).reshape(CNN_INPUT, CNN_INPUT)
+        std = np.where(std > 1e-9, std, 1.0)
+        lo = (0.0 - mean) / std
+        hi = (1.0 - mean) / std
+        input_max = max(float(np.abs(lo).max()), float(np.abs(hi).max()))
+    else:
+        input_max = float(np.abs(calib).max()) * 1.25
+    input_scale = max(input_max / 127.0, 1.0e-7)
+    a1_scale = max(float(np.abs(h1).max()) * 1.15 / 127.0, 1.0e-7)
+    a2_scale = max(float(np.abs(h2).max()) * 1.15 / 127.0, 1.0e-7)
+
+    qw1, ws1 = _quantize_tensor(w1)
+    qw2, ws2 = _quantize_tensor(w2)
+    qw3, ws3 = _quantize_tensor(w3)
+    qb1 = np.clip(_round_half_away(b1 / (input_scale * ws1)),
+                  -(1 << 31), (1 << 31) - 1).astype(np.int64)
+    qb2 = np.clip(_round_half_away(b2 / (a1_scale * ws2)),
+                  -(1 << 31), (1 << 31) - 1).astype(np.int64)
+    qb3 = _int32(_round_half_away(float(b3) / (a2_scale * ws3)))
+
+    c1_mult, c1_shift = _requant_params((input_scale * ws1) / a1_scale)
+    c2_mult, c2_shift = _requant_params((a1_scale * ws2) / a2_scale)
+    return {
+        "q1": qw1.reshape(CONV1_OUT, 1, 3, 3),
+        "b1": qb1.reshape(CONV1_OUT),
+        "q2": qw2.reshape(CONV2_OUT, CONV1_OUT, 3, 3),
+        "b2": qb2.reshape(CONV2_OUT),
+        "q3": qw3.reshape(FEATURE_COUNT),
+        "b3": qb3,
+        "input_scale": input_scale,
+        "output_scale": a2_scale * ws3,
+        "c1_mult": c1_mult,
+        "c1_shift": c1_shift,
+        "c2_mult": c2_mult,
+        "c2_shift": c2_shift,
+    }
+
+
+def _format_int_array(vals, per_line: int = 16) -> str:
+    items = [str(int(v)) for v in np.asarray(vals).reshape(-1)]
+    lines = []
+    for i in range(0, len(items), per_line):
+        lines.append("    " + ", ".join(items[i:i + per_line]) + ",")
+    return "\n".join(lines)
+
+
+def render_header(data: dict, kind: str = "flag") -> str:
+    model = KINDS[kind]
+    pfx = model["prefix"]
+    sym = model["symbol"]
+    guard = model["guard"]
     threshold = float(np.asarray(data["threshold"]).reshape(-1)[0])
     acc = float(np.asarray(data["val_acc"]).reshape(-1)[0]) if "val_acc" in data else float("nan")
     f1 = float(np.asarray(data["val_f1"]).reshape(-1)[0]) if "val_f1" in data else float("nan")
     checksum = fnv1a_weights(data)
     model_rel = model["model"].relative_to(_ROOT)
+    q = quantize_for_firmware(data, kind)
 
     lines = [
         "/* AUTO-GENERATED by tools/export_cnn_to_firmware.py.",
@@ -135,6 +270,7 @@ def render_header(data: dict, kind: str = "flag") -> str:
         " * Do not edit by hand — re-run the exporter after training.",
         " *",
         f" * validation: acc={acc:.3f} f1={f1:.3f} threshold={threshold:.3f}",
+        " * int8 weights/activations; int32 accumulation; fixed-point requantization",
     ]
     if model["normalize"] == "window":
         lines.append(" * normalization: per-16x16-window zero-mean / unit-variance")
@@ -149,6 +285,12 @@ def render_header(data: dict, kind: str = "flag") -> str:
         f"#define {pfx}_FEATURE_COUNT {FEATURE_COUNT}",
         f"#define {pfx}_THRESHOLD     {_f(threshold)}",
         f"#define {pfx}_CHECKSUM      0x{checksum:08X}u",
+        f"#define {pfx}_INPUT_SCALE   {_f(q['input_scale'])}",
+        f"#define {pfx}_OUTPUT_SCALE  {_f(q['output_scale'])}",
+        f"#define {pfx}_CONV1_MULT    {q['c1_mult']}",
+        f"#define {pfx}_CONV1_SHIFT   {q['c1_shift']}",
+        f"#define {pfx}_CONV2_MULT    {q['c2_mult']}",
+        f"#define {pfx}_CONV2_SHIFT   {q['c2_shift']}",
         "",
     ]
     if model["normalize"] == "pixel":
@@ -163,22 +305,22 @@ def render_header(data: dict, kind: str = "flag") -> str:
             "};",
         ]
     lines += [
-        f"static const float {sym}Conv1W[{pfx}_CONV1_OUT][1][3][3] = {{",
-        _format_array(w1),
+        f"static const int8_t {sym}Conv1W[{pfx}_CONV1_OUT][1][3][3] = {{",
+        _format_int_array(q["q1"]),
         "};",
-        f"static const float {sym}Conv1B[{pfx}_CONV1_OUT] = {{",
-        _format_array(b1),
+        f"static const int32_t {sym}Conv1B[{pfx}_CONV1_OUT] = {{",
+        _format_int_array(q["b1"]),
         "};",
-        f"static const float {sym}Conv2W[{pfx}_CONV2_OUT][{pfx}_CONV1_OUT][3][3] = {{",
-        _format_array(w2),
+        f"static const int8_t {sym}Conv2W[{pfx}_CONV2_OUT][{pfx}_CONV1_OUT][3][3] = {{",
+        _format_int_array(q["q2"]),
         "};",
-        f"static const float {sym}Conv2B[{pfx}_CONV2_OUT] = {{",
-        _format_array(b2),
+        f"static const int32_t {sym}Conv2B[{pfx}_CONV2_OUT] = {{",
+        _format_int_array(q["b2"]),
         "};",
-        f"static const float {sym}DenseW[{pfx}_FEATURE_COUNT] = {{",
-        _format_array(w3),
+        f"static const int8_t {sym}DenseW[{pfx}_FEATURE_COUNT] = {{",
+        _format_int_array(q["q3"]),
         "};",
-        f"#define {pfx}_DENSE_B       {_f(b3)}",
+        f"static const int32_t {sym}DenseB = {int(q['b3'])};",
         "",
         f"#endif /* {guard} */",
         "",
@@ -375,16 +517,18 @@ int main() {
                   file=sys.stderr)
             return False
         ok = True
+        max_err = 0.0
         for i, (want, line) in enumerate(zip(expected, lines)):
             got = float(line)
             err = abs(got - want)
-            if err > 1e-4:
+            max_err = max(max_err, err)
+            if err > 0.08:
                 ok = False
                 print(f"[cnn-export] case {i}: c={got:.6f} ref={want:.6f} "
                       f"err={err:.2e}", file=sys.stderr)
         if ok:
             print(f"[cnn-export:{kind}] verified {len(expected)} cases "
-                  f"against numpy reference (max err <= 1e-4)")
+                  f"against float reference (int8 max err {max_err:.3f} <= 0.08)")
         return ok
 
 
