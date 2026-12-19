@@ -336,9 +336,12 @@ class SwarmServerApp:
             self.assembler.expire(now)
             self.coordinator.expire_detections(now)
             self.coordinator.expire_links(now)
+            self.coordinator.update_recon(now)
+            self.coordinator.update_mapping(now)
             self.coordinator.expire_opponents(now)
             self.wifi_sensing.expire(now)
             self.radar.expire(now)
+            self._drain_coordinator_events()
             assign = self.radar.assign_interceptors(self.coordinator.drone_ids(), now)
             self.coordinator.apply_radar_assignments(assign, now)
             if self.cfg.auto_arm and not self._auto_armed:
@@ -356,14 +359,16 @@ class SwarmServerApp:
                 next_log = now + 5.0
                 self.coordinator.maybe_save_map()
                 st = self.assembler.stats()
-                mp = self.coordinator.map_summary()
+                mp = self.coordinator.map_summary(now)
                 csi = self.wifi_sensing.summary(now)
                 radar = self.radar.summary(now)
+                recon_stats = self.coordinator.recon_stats()
                 log.info(
                     "drones=%d active=%s frames=%d drop_to=%d drop_ovl=%d chunks_bad=%d "
-                    "pending=%d fps=%.1f map_cells=%d map_m2=%.1f lost=%d recon=%d "
+                    "pending=%d fps=%.1f map_cells=%d map_m2=%.1f map_vis=%d%% "
+                    "lost=%d recon=%d recon_ok=%d recon_exp=%d "
                     "csi_links=%d csi_motion=%d csi_presence=%d csi_score=%.3f "
-                    "radar_nodes=%d radar_tracks=%d radar_uav=%d",
+                    "radar_nodes=%d radar_tracks=%d radar_uav=%d radar_global=%d",
                     len(self.coordinator.drones),
                     self.coordinator.active_tracker_id,
                     st["frames_completed"],
@@ -375,8 +380,11 @@ class SwarmServerApp:
                     if self.coordinator.active_tracker_id in self.coordinator.drones else 0.0,
                     mp.get("known_cells", 0),
                     mp.get("known_area_m2", 0.0),
+                    mp.get("visible_percent", 0.0),
                     len(self.coordinator.lost_drones),
                     len(self.coordinator.recon_requests),
+                    recon_stats.get("completed", 0),
+                    recon_stats.get("expired", 0),
                     csi["links"],
                     int(csi["motion"]),
                     int(csi["presence"]),
@@ -384,6 +392,7 @@ class SwarmServerApp:
                     radar["nodes"],
                     radar["tracks"],
                     radar["uav_tracks"],
+                    radar.get("global_tracks", 0),
                 )
             await self._sleep_or_stop(0.1)
 
@@ -406,6 +415,15 @@ class SwarmServerApp:
             self.stop_event.set()
         if self.frame_processor is not None:
             self.frame_processor.stop()
+
+    def _drain_coordinator_events(self) -> None:
+        try:
+            events = self.coordinator.pop_events()
+        except Exception:
+            return
+        for kind, text in events:
+            self.web.add_event(kind, text)
+            log.info("[%s] %s", str(kind).upper(), text)
 
     async def _sleep_or_stop(self, seconds: float) -> None:
         if self.stop_event is None:

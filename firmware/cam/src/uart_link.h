@@ -29,6 +29,7 @@ public:
     bool sendMissionTarget(const MissionTargetPacket &pkt);
     bool sendRadarIntercept(const RadarInterceptPacket &pkt);
     bool sendMissionLease(const MissionLeasePacket &pkt);
+    bool sendDockNav(const DockNavPacket &pkt);
 
     uint32_t crcErrors() const { return crc_errors_; }
     uint32_t framingErrors() const { return framing_errors_; }

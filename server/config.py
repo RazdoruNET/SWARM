@@ -141,6 +141,20 @@ class Config:
     # Low-battery policy: default return-to-charge, operator may select last pass.
     battery_policy: int = _env_int("SWARM_BATTERY_POLICY",
                                    SWARM_BATTERY_POLICY_RETURN_TO_CHARGE)
+    # Dock/charging pad guidance broadcast to CAM -> FC (DockNavPacket).
+    dock_nav_enabled: bool = os.environ.get("SWARM_DOCK_NAV", "1") != "0"
+    dock_id: int = _env_int("SWARM_DOCK_ID", 1)
+    dock_x_cm: int = _env_int("SWARM_DOCK_X_CM", 0)
+    dock_y_cm: int = _env_int("SWARM_DOCK_Y_CM", 0)
+    dock_z_cm: int = _env_int("SWARM_DOCK_Z_CM", 0)
+    dock_pad_radius_cm: int = _env_int("SWARM_DOCK_RADIUS_CM", 35)
+    dock_nav_period_s: float = _env_float("SWARM_DOCK_NAV_PERIOD_S", 0.5)
+    dock_beacon_enabled: bool = os.environ.get("SWARM_DOCK_BEACON", "0") == "1"
+    dock_beacon_bearing_cdeg: int = _env_int("SWARM_DOCK_BEARING_CDEG", 0)
+    dock_beacon_range_cm: int = _env_int("SWARM_DOCK_RANGE_CM", 0xFFFF)
+    dock_charge_voltage_mv: int = _env_int("SWARM_DOCK_VOLTAGE_MV", 0)
+    dock_charge_current_ma: int = _env_int("SWARM_DOCK_CURRENT_MA", 0)
+    dock_full: bool = os.environ.get("SWARM_DOCK_FULL", "0") == "1"
     # Colour-invariant weapon-silhouette CNN (SWARM_TARGET_TYPE=weapon).
     weapon_model_path: str = os.environ.get(
         "SWARM_WEAPON_MODEL",
@@ -242,6 +256,21 @@ class Config:
     # Optional setup mode: drones are told to run the mapping sweep
     # (TARGET_CFG_FLAG_MAPPING in MissionTargetPacket). Separate from response.
     mapping_mode: bool = os.environ.get("SWARM_MAPPING", "0") == "1"
+    # Shared visibility TTL for cells observed by any drone.
+    map_visibility_ttl_s: float = _env_float("SWARM_MAP_VISIBILITY_TTL_S", 2.0)
+    # Frontier/sweep waypoints generated for a MAPPING-assigned drone.
+    map_mapping_waypoints: int = _env_int("SWARM_MAP_WAYPOINTS", 6)
+    map_mapping_arrive_m: float = _env_float("SWARM_MAP_ARRIVE_M", 0.3)
+
+    # --------------------------------------------------- lost-drone recon
+    # When a link is lost a recon request is raised for witness/contact-loss
+    # (or any loss with SWARM_RECON_REQUEST=1).  A free drone is dispatched to
+    # the last known position; tasks expire after recon_timeout_s and complete
+    # on source reconnection or arrival.
+    recon_dispatch_enabled: bool = os.environ.get("SWARM_RECON_DISPATCH", "1") != "0"
+    recon_request: bool = os.environ.get("SWARM_RECON_REQUEST", "0") == "1"
+    recon_timeout_s: float = _env_float("SWARM_RECON_TIMEOUT_S", 15.0)
+    recon_arrive_m: float = _env_float("SWARM_RECON_ARRIVE_M", 0.6)
 
     # ------------------------------------------------------- Wi-Fi CSI sensing
     # Distributed 2.4 GHz CSI capture from the CAM nodes: detects motion and
@@ -280,6 +309,12 @@ class Config:
     radar_track_ttl_s: float = _env_float("SWARM_RADAR_TRACK_TTL_S", 2.0)
     radar_node_timeout_s: float = _env_float("SWARM_RADAR_NODE_TIMEOUT_S", 5.0)
     radar_allowed_ips: tuple = _env_list("SWARM_RADAR_ALLOWED_IPS")
+    # Multi-post "Периметр" triangulation: stationary radar post positions as
+    # "node_id:x_m,y_m[,z_m[,yaw_deg]];..." (yaw CCW from global +X) or JSON.
+    # Fusion activates when at least two posts are configured.
+    radar_posts: str = os.environ.get("SWARM_RADAR_POSTS", "")
+    radar_fusion_enabled: bool = os.environ.get("SWARM_RADAR_FUSION", "1") != "0"
+    radar_fusion_gate_m: float = _env_float("SWARM_RADAR_FUSION_GATE_M", 4.0)
     # Turn assigned UAV radar tracks into RadarInterceptPacket orders sent to
     # the interceptor CAM/FC over the control port.
     radar_intercept_enabled: bool = os.environ.get("SWARM_RADAR_INTERCEPT", "1") != "0"

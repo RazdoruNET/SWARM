@@ -628,6 +628,8 @@ class WebConsole:
                 "drone_id": did,
                 "ip": d.ip,
                 "status": d.status_label(),
+                "state": int(getattr(d, "state", 0)),
+                "charging": bool(getattr(d, "state", 0) == 9),
                 "phase": d.phase,
                 "role": d.role,
                 "battery_mv": int(d.battery_mv),
@@ -653,6 +655,22 @@ class WebConsole:
                 "selected": did == coord.selected_drone_id,
                 "tracking": did == coord.active_tracker_id,
                 "lost": did in getattr(coord, "lost_drones", {}),
+                "recon": ({
+                    "task_id": int(d.recon_task_id),
+                    "target": ([round(float(d.recon_target[0]), 2),
+                                round(float(d.recon_target[1]), 2)]
+                               if d.recon_target else None),
+                    "assigned_at": float(d.recon_assigned_at),
+                } if getattr(d, "recon_task_id", None) is not None else None),
+                "mapping": ({
+                    "active": True,
+                    "goal": ([round(float(d.mapping_goal[0]), 2),
+                              round(float(d.mapping_goal[1]), 2)]
+                             if d.mapping_goal else None),
+                    "waypoints": [[round(float(x), 2), round(float(y), 2)]
+                                  for x, y in d.mapping_waypoints],
+                    "wp_index": int(d.mapping_wp_index),
+                } if getattr(d, "mapping_active", False) else None),
                 "estop": bool(getattr(d, "estop_hold", False) or
                               getattr(d, "estop_pulse_left", 0) > 0),
                 "force_autonomous": bool(getattr(d, "force_autonomous", False)),
@@ -716,7 +734,8 @@ class WebConsole:
 
         map_data = {"enabled": False, "cell_m": None, "cells": [],
                     "poses": {}, "summary": {}, "points": points,
-                    "csi_overlay": None}
+                    "csi_overlay": None, "visibility": {},
+                    "visible_cells": [], "mapping": {}}
         omap = getattr(coord, "map", None)
         if omap is not None:
             overlay = None
@@ -726,6 +745,31 @@ class WebConsole:
                     overlay = overlay_fn(csi.get("localization") or {})
                 except Exception:
                     overlay = None
+            try:
+                map_summary = omap.summary(now)
+            except TypeError:
+                map_summary = omap.summary()
+            visibility = {}
+            vis_fn = getattr(omap, "visibility_summary", None)
+            if callable(vis_fn):
+                try:
+                    visibility = vis_fn(now)
+                except Exception:
+                    visibility = {}
+            visible_cells = []
+            vis_cells_fn = getattr(omap, "visibility_snapshot", None)
+            if callable(vis_cells_fn):
+                try:
+                    visible_cells = vis_cells_fn(now)
+                except Exception:
+                    visible_cells = []
+            mapping_summary = {}
+            map_fn = getattr(coord, "mapping_summary", None)
+            if callable(map_fn):
+                try:
+                    mapping_summary = map_fn(now)
+                except Exception:
+                    mapping_summary = {}
             map_data = {
                 "enabled": True,
                 "cell_m": float(omap.cell_m),
@@ -733,7 +777,10 @@ class WebConsole:
                 "poses": {str(int(k)): [round(float(v[0]), 3),
                                         round(float(v[1]), 3)]
                           for k, v in omap.poses().items()},
-                "summary": omap.summary(),
+                "summary": map_summary,
+                "visibility": visibility,
+                "visible_cells": visible_cells,
+                "mapping": mapping_summary,
                 "points": points,
                 "csi_overlay": overlay,
             }
@@ -775,16 +822,29 @@ class WebConsole:
             },
             "estop_all_latch": bool(getattr(coord, "estop_all_latch", False)),
             "map": map_data,
+            "mapping": (coord.mapping_summary(now)
+                        if callable(getattr(coord, "mapping_summary", None))
+                        else {}),
             "opponents": [dict(o) for o in
                           getattr(coord, "opponents", {}).values()],
-            "recon": coord.recon_summary() if hasattr(coord, "recon_summary") else [],
+            "recon": (coord.recon_summary(now)
+                      if callable(getattr(coord, "recon_summary", None))
+                      else []),
+            "recon_stats": (coord.recon_stats()
+                            if callable(getattr(coord, "recon_stats", None))
+                            else {}),
             "csi": csi,
             "radar": ({
                 "summary": self.radar.summary(now),
                 "tracks": self.radar.tracks_summary(now),
+                "global_tracks": (self.radar.global_tracks_summary(now)
+                                  if callable(getattr(self.radar,
+                                                      "global_tracks_summary",
+                                                      None)) else []),
             } if self.radar is not None else {
                 "summary": {"enabled": False},
                 "tracks": [],
+                "global_tracks": [],
             }),
             "config": {
                 "control_hz": float(getattr(self.cfg, "control_hz", 30.0)),
@@ -795,6 +855,9 @@ class WebConsole:
                                    if callable(getattr(coord, "battery_policy", None))
                                    else int(getattr(self.cfg, "battery_policy", 0))),
                 "map_enabled": bool(getattr(self.cfg, "map_enabled", False)),
+                "mapping_mode": bool(getattr(self.cfg, "mapping_mode", False)),
+                "recon_dispatch_enabled": bool(getattr(
+                    self.cfg, "recon_dispatch_enabled", True)),
                 "csi_enabled": bool(getattr(self.cfg, "csi_enabled", False)),
                 "radar_enabled": bool(getattr(self.cfg, "radar_enabled", False)),
                 "web_port": int(getattr(self.cfg, "web_port", 8080)),

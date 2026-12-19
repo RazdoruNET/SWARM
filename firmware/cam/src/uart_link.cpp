@@ -276,3 +276,11 @@ bool UartLink::sendMissionLease(const MissionLeasePacket &pkt) {
     copy.crc16 = swarm_crc16_prefix(&copy, offsetof(MissionLeasePacket, crc16));
     return sendFrame(SWARM_UART_TYPE_MISSION_LEASE, &copy, (uint16_t)sizeof(copy));
 }
+
+bool UartLink::sendDockNav(const DockNavPacket &pkt) {
+    DockNavPacket copy = pkt;
+    copy.magic = SWARM_MAGIC_DOCK_NAV;
+    copy.version = SWARM_VERSION;
+    copy.crc16 = swarm_crc16_prefix(&copy, offsetof(DockNavPacket, crc16));
+    return sendFrame(SWARM_UART_TYPE_DOCK_NAV, &copy, (uint16_t)sizeof(copy));
+}

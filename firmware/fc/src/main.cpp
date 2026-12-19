@@ -18,6 +18,8 @@
 #include "pid_mixer.h"
 #include "uart_bridge.h"
 #include "autonomous_nav.h"
+#include "dock_nav.h"
+#include "cqb_nav.h"
 
 /* -------------------------------------------------------------------------- */
 /*  Timing / safety constants                                                 */
@@ -48,6 +50,20 @@
 #define FC_TRAINED_POLICY_SCENARIO      TRAINED_POLICY_DEFAULT_NAME
 #endif
 #define FULL_LOSS_EMERGENCY_MS          2000u
+
+/* CQB waypoint/role navigation (firmware/fc/src/cqb_nav.*).  Compiled in by
+ * default but only engaged when a fresh MissionLeasePacket requests it via
+ * lease flag bit 2 (0x04, local convention documented in docs/CQB_NAV.md) or
+ * FC_CQB_NAV_FORCE is enabled.  Otherwise the legacy autonomous navigation
+ * path (trained policy / wall-follower / radar guidance) is unchanged. */
+#ifndef FC_USE_CQB_NAV
+#define FC_USE_CQB_NAV                  1
+#endif
+#ifndef FC_CQB_NAV_FORCE
+#define FC_CQB_NAV_FORCE                0
+#endif
+#define FC_LEASE_FLAG_CQB               0x04u
+#define FC_CQB_LEASE_TTL_MS             3000u
 #define TOF_LOSS_MS                     TOF_MAX_AGE_MS
 #define EMERGENCY_LAND_TIMEOUT_MS       3500u
 #define EMERGENCY_DESCEND_RATE          180.0f   /* motor units / s */
@@ -127,6 +143,15 @@ static RadarInterceptPacket g_radar_intercept;
 static volatile bool g_have_radar_intercept = false;
 static volatile uint32_t g_radar_intercept_ms = 0;
 
+/* Dock navigation / beacon / charge status forwarded by the CAM or dock link
+ * (UART) -- or injected by a HIL/test harness.  TTL guards against stale
+ * positions; DockNav falls back to controlled descent when data is absent. */
+#define DOCK_NAV_PACKET_TTL_MS 1500u
+static portMUX_TYPE g_dock_mux = portMUX_INITIALIZER_UNLOCKED;
+static DockNavPacket g_dock_nav;
+static volatile bool g_have_dock_nav = false;
+static volatile uint32_t g_dock_nav_ms = 0;
+
 /* Onboard magnetic detector ThreatAlert/ThreatAlertPacket (Project B) via
  * dedicated UART1 link.  The detector also drives TARGET_LOCK physically;
  * the packet flag carries the same alert to the FC logic. */
@@ -175,6 +200,7 @@ static PidMixer mixer;
 static UartBridge uart;
 static UartBridge onboard_uart;
 static AutonomousNav nav;
+static CqbNav cqb_nav;
 
 /* -------------------------------------------------------------------------- */
 /*  Future ESP-NOW/swarm integration hooks                                    */
@@ -190,6 +216,30 @@ extern "C" void fcSetAltitudeLayer(uint16_t altitude_mm) {
 
 extern "C" void fcNotifyTargetFound(bool found) {
     g_target_found = found;
+}
+
+extern "C" void fcInjectDockNav(const DockNavPacket *pkt) {
+    if (pkt == nullptr) {
+        return;
+    }
+    DockNavPacket copy = *pkt;
+    if (copy.version == 0) {
+        copy.version = SWARM_VERSION;
+    }
+    if (copy.magic != SWARM_MAGIC_DOCK_NAV || copy.crc16 == 0 ||
+        !swarm_validate_dock_nav(&copy)) {
+        copy.magic = SWARM_MAGIC_DOCK_NAV;
+        copy.version = SWARM_VERSION;
+        copy.crc16 = swarm_crc16_prefix(&copy, offsetof(DockNavPacket, crc16));
+    }
+    if (!swarm_validate_dock_nav(&copy)) {
+        return;
+    }
+    taskENTER_CRITICAL(&g_dock_mux);
+    g_dock_nav = copy;
+    g_have_dock_nav = true;
+    g_dock_nav_ms = millis();
+    taskEXIT_CRITICAL(&g_dock_mux);
 }
 
 extern "C" void fcInjectServerControl(const ControlPacket *pkt) {
@@ -372,6 +422,40 @@ static void onUartFrame(void *user, uint8_t type,
                               (double)pkt.z_cm / 100.0,
                               (double)pkt.range_cm / 100.0,
                               (unsigned)pkt.confidence);
+            }
+        }
+        return;
+    }
+    if (type == SWARM_UART_TYPE_DOCK_NAV && len == sizeof(DockNavPacket)) {
+        DockNavPacket pkt;
+        memcpy(&pkt, payload, sizeof(pkt));
+        if (!swarm_validate_dock_nav(&pkt)) {
+            return;
+        }
+        if (pkt.drone_id != SWARM_DRONE_ID_BROADCAST &&
+            pkt.drone_id != g_drone_id) {
+            return;
+        }
+        taskENTER_CRITICAL(&g_dock_mux);
+        g_dock_nav = pkt;
+        g_have_dock_nav = true;
+        g_dock_nav_ms = millis();
+        taskEXIT_CRITICAL(&g_dock_mux);
+        {
+            static uint32_t last_log_ms = 0;
+            const uint32_t now_ms = millis();
+            if ((uint32_t)(now_ms - last_log_ms) >= 2000u) {
+                last_log_ms = now_ms;
+                Serial.printf("[FC] dock nav id=%u flags=0x%02X pos=(%.2f,%.2f)m "
+                              "brg=%.1f rng=%.2fm pad=%ucm chg=%dmV/%dmA\n",
+                              (unsigned)pkt.dock_id, (unsigned)pkt.flags,
+                              (double)pkt.x_cm / 100.0,
+                              (double)pkt.y_cm / 100.0,
+                              (double)pkt.beacon_bearing_cdeg / 100.0,
+                              (double)pkt.beacon_range_cm / 100.0,
+                              (unsigned)pkt.pad_radius_cm,
+                              (unsigned)pkt.charge_voltage_mv,
+                              (int)pkt.charge_current_ma);
             }
         }
         return;
@@ -720,6 +804,14 @@ static void fcTaskLoop(void *arg) {
     uint32_t bench_rms_ms = 0;
 
     nav.reset();
+    DockNav dock_nav;
+    dock_nav.reset();
+    cqb_nav.reset();
+    cqb_nav.setRole(((g_drone_id % 2u) == 0u) ? CQB_ROLE_WING : CQB_ROLE_LEAD, 2);
+    bool cqb_prev_engaged = false;
+    uint32_t cqb_log_ms = 0;
+    uint8_t cqb_log_state = 0xFFu;
+    uint8_t cqb_log_phase = 0xFFu;
 
 #if FC_USE_TRAINED_POLICY
     if (nav.setTrainedPolicy(FC_TRAINED_POLICY_SCENARIO) &&
@@ -836,6 +928,22 @@ static void fcTaskLoop(void *arg) {
                       (uint32_t)(now - g_radar_intercept_ms) <= RADAR_INTERCEPT_TTL_MS;
         taskEXIT_CRITICAL(&g_radar_mux);
 
+        MissionLeasePacket lease_pkt{};
+        bool lease_fresh = false;
+        taskENTER_CRITICAL(&g_lease_mux);
+        lease_pkt = g_mission_lease;
+        lease_fresh = g_have_mission_lease &&
+                      (uint32_t)(now - g_mission_lease_rx_ms) <= FC_CQB_LEASE_TTL_MS;
+        taskEXIT_CRITICAL(&g_lease_mux);
+
+        DockNavPacket dock_pkt{};
+        bool dock_fresh = false;
+        taskENTER_CRITICAL(&g_dock_mux);
+        dock_pkt = g_dock_nav;
+        dock_fresh = g_have_dock_nav &&
+                      (uint32_t)(now - g_dock_nav_ms) <= DOCK_NAV_PACKET_TTL_MS;
+        taskEXIT_CRITICAL(&g_dock_mux);
+
         MagAlertState mag_snap;
         taskENTER_CRITICAL(&g_mag_mux);
         mag_snap = g_mag_alert;
@@ -860,6 +968,7 @@ static void fcTaskLoop(void *arg) {
         bool target_found_flag = false;
         bool used_mixer_update = false;
 
+        const uint8_t state_before_switch = state;
         if (bench.enabled) {
             state = SWARM_STATE_DISARMED;
             arm_count = 0;
@@ -977,9 +1086,9 @@ static void fcTaskLoop(void *arg) {
                 if (battery_return &&
                     battery_policy == SWARM_BATTERY_POLICY_RETURN_TO_CHARGE) {
                     state = SWARM_STATE_RETURN_TO_CHARGE;
-                    emerg_start_ms = now;
-                    emerg_throttle = active_throttle > (float)MOTOR_IDLE
-                                         ? active_throttle : (float)MOTOR_IDLE;
+                    const float entry = active_throttle > (float)MOTOR_IDLE
+                                            ? active_throttle : (float)MOTOR_IDLE;
+                    dock_nav.begin(now, entry);
                     Serial.println("[FC] low battery -> RETURN_TO_CHARGE");
                     break;
                 }
@@ -994,6 +1103,9 @@ static void fcTaskLoop(void *arg) {
                 if (server_age > SERVER_LOSS_AUTONOMY_MS) {
                     state = SWARM_STATE_AUTONOMOUS_SWARM;
                     nav.reset();
+                    cqb_nav.reset();
+                    cqb_nav.setRole(((g_drone_id % 2u) == 0u)
+                                        ? CQB_ROLE_WING : CQB_ROLE_LEAD, 2);
                     Serial.println("[FC] server lost -> AUTONOMOUS_SWARM");
                     break;
                 }
@@ -1061,9 +1173,9 @@ static void fcTaskLoop(void *arg) {
                 if (battery_return &&
                     battery_policy == SWARM_BATTERY_POLICY_RETURN_TO_CHARGE) {
                     state = SWARM_STATE_RETURN_TO_CHARGE;
-                    emerg_start_ms = now;
-                    emerg_throttle = active_throttle > (float)MOTOR_IDLE
-                                         ? active_throttle : (float)MOTOR_IDLE;
+                    const float entry = active_throttle > (float)MOTOR_IDLE
+                                            ? active_throttle : (float)MOTOR_IDLE;
+                    dock_nav.begin(now, entry);
                     Serial.println("[FC] low battery -> RETURN_TO_CHARGE");
                     break;
                 }
@@ -1092,54 +1204,155 @@ static void fcTaskLoop(void *arg) {
                     break;
                 }
 
-                NavOutput nav_out = nav.update(FC_LOOP_DT, now, tof_dist,
-                                               tof_ok_task, est.yaw_deg,
-                                               g_altitude_layer_mm);
                 const bool local_target = local_fresh &&
                     (local_ctrl.flags & CTRL_FLAG_TARGET_FOUND) != 0;
-                bool shared_target = false;
+                SharedVisionState sv;
                 {
-                    SharedVisionState sv;
                     taskENTER_CRITICAL(&g_shared_vision_mux);
                     sv = g_shared_vision;
                     taskEXIT_CRITICAL(&g_shared_vision_mux);
-                    shared_target = sv.valid &&
-                        (uint32_t)(now - sv.rx_ms) <= SHARED_VISION_TTL_MS;
                 }
+                const bool shared_target = sv.valid &&
+                    (uint32_t)(now - sv.rx_ms) <= SHARED_VISION_TTL_MS;
 
-                uint16_t throttle_cmd = nav_out.throttle;
-                float roll_sp = nav_out.roll_deg;
-                float pitch_sp = nav_out.pitch_deg;
-                float yaw_sp = nav_out.yaw_rate_dps;
+                bool cqb_engaged = false;
+#if FC_USE_CQB_NAV
+                cqb_engaged = (lease_fresh &&
+                               (lease_pkt.flags & FC_LEASE_FLAG_CQB) != 0) ||
+                              (FC_CQB_NAV_FORCE != 0);
+#endif
+
+                uint16_t throttle_cmd = 500u;
+                float roll_sp = 0.0f;
+                float pitch_sp = 0.0f;
+                float yaw_sp = 0.0f;
                 bool angle_mode = true;
 
-                if (local_target) {
-                    /* ESP32-CAM local CV fallback guidance */
-                    target_found_flag = true;
-                    g_target_found = true;
-                    angle_mode = (local_ctrl.flags & CTRL_FLAG_ANGLE_MODE) != 0;
-                    if (angle_mode) {
-                        roll_sp = (float)local_ctrl.roll / 100.0f;
-                        pitch_sp = (float)local_ctrl.pitch / 100.0f;
-                    } else {
-                        roll_sp = (float)local_ctrl.roll / 10.0f;
-                        pitch_sp = (float)local_ctrl.pitch / 10.0f;
+                if (cqb_engaged) {
+                    /* CQB role/waypoint state machine.  Radar intercept
+                     * coordinates are in the radar/launch frame; shared-vision
+                     * vectors are body-frame and rotated by yaw. */
+                    const uint8_t cqb_role = ((g_drone_id % 2u) == 0u)
+                                                 ? CQB_ROLE_WING : CQB_ROLE_LEAD;
+                    cqb_nav.setRole(cqb_role, 2);
+                    if (lease_fresh) {
+                        cqb_nav.setSector(lease_pkt.sector_id);
                     }
-                    yaw_sp = (float)local_ctrl.yaw_rate / 10.0f;
-                } else if (radar_fresh) {
-                    /* Radar intercept order takes over when the local
-                     * camera has no contact yet. */
-                    target_found_flag = true;
-                    g_target_found = true;
-                    computeRadarGuidance(radar_pkt, tof_dist, est.yaw_deg,
-                                         roll_sp, pitch_sp, yaw_sp,
-                                         throttle_cmd, angle_mode);
+                    CqbTarget cqb_target{};
+                    bool cqb_have_target = false;
+                    if (radar_fresh) {
+                        cqb_target.valid = true;
+                        cqb_target.rx_ms = now;
+                        cqb_target.x_m = (float)radar_pkt.x_cm / 100.0f;
+                        cqb_target.y_m = (float)radar_pkt.y_cm / 100.0f;
+                        cqb_target.z_m = (float)radar_pkt.z_cm / 100.0f;
+                        cqb_target.range_m = (float)radar_pkt.range_cm / 100.0f;
+                        cqb_target.sector_id = lease_pkt.sector_id;
+                        cqb_target.task_type = lease_pkt.task_type;
+                        cqb_target.contacts_in_room = mag_alert_active ? 1u : 0u;
+                        cqb_have_target = true;
+                    } else if (shared_target) {
+                        const float yaw_rad = est.yaw_deg * 0.017453292f;
+                        const float cy = cosf(yaw_rad);
+                        const float sy = sinf(yaw_rad);
+                        const float rx = (float)sv.rel_cm[0] / 100.0f;
+                        const float ry = (float)sv.rel_cm[1] / 100.0f;
+                        cqb_target.valid = true;
+                        cqb_target.rx_ms = now;
+                        cqb_target.x_m = rx * cy + ry * sy;
+                        cqb_target.y_m = -rx * sy + ry * cy;
+                        cqb_target.z_m = (float)sv.rel_cm[2] / 100.0f;
+                        cqb_target.range_m = (sv.dist_mm != SWARM_TARGET_NONE)
+                                                 ? (float)sv.dist_mm / 1000.0f
+                                                 : sqrtf(rx * rx + ry * ry);
+                        cqb_target.sector_id = lease_pkt.sector_id;
+                        cqb_target.task_type = lease_pkt.task_type;
+                        cqb_have_target = true;
+                    }
+
+                    CqbNavInput cin{};
+                    cin.now_ms = now;
+                    cin.dt = FC_LOOP_DT;
+                    cin.yaw_deg = est.yaw_deg;
+                    cin.tof_front_mm = tof_dist[SWARM_TOF_FRONT];
+                    cin.tof_left_mm = tof_dist[SWARM_TOF_LEFT];
+                    cin.tof_right_mm = tof_dist[SWARM_TOF_RIGHT];
+                    cin.tof_down_mm = tof_dist[SWARM_TOF_DOWN];
+                    cin.tof_fresh = tof_ok_task;
+                    cin.pos_valid = false;  /* no local metric odometry yet */
+                    cin.altitude_layer_mm = g_altitude_layer_mm;
+                    CqbNavOutput cout = cqb_nav.update(
+                        cin, cqb_have_target ? &cqb_target : nullptr);
+
+                    throttle_cmd = cout.throttle;
+                    roll_sp = cout.roll_deg;
+                    pitch_sp = cout.pitch_deg;
+                    yaw_sp = cout.yaw_rate_dps;
+                    angle_mode = true;
+                    target_found_flag = cqb_have_target;
+                    g_target_found = cqb_have_target;
+
+                    if (cout.state != cqb_log_state ||
+                        cout.phase != cqb_log_phase ||
+                        (uint32_t)(now - cqb_log_ms) >= 1000u) {
+                        cqb_log_ms = now;
+                        cqb_log_state = cout.state;
+                        cqb_log_phase = cout.phase;
+                        Serial.printf(
+                            "[FC] cqb state=%s phase=%s wp=%d/%d role=%s "
+                            "sector=%u target=%d hold=%d\n",
+                            CqbNav::stateName((CqbState)cout.state),
+                            CqbNav::phaseName((CqbPhase)cout.phase),
+                            cout.waypoint_index, cout.waypoint_count,
+                            cout.role == CQB_ROLE_WING ? "wing" : "lead",
+                            (unsigned)cout.sector_id,
+                            cqb_have_target ? 1 : 0,
+                            cout.safe_hold ? 1 : 0);
+                    }
+                    cqb_prev_engaged = true;
                 } else {
-                    /* Shared vision: the swarm sees a target through a
-                     * neighbour's camera even if our own lens does not. */
-                    g_target_found = false;
-                    if (shared_target) {
+                    if (cqb_prev_engaged) {
+                        cqb_nav.reset();
+                        cqb_prev_engaged = false;
+                        Serial.println("[FC] CQB nav inactive -> legacy nav");
+                    }
+                    NavOutput nav_out = nav.update(FC_LOOP_DT, now, tof_dist,
+                                                   tof_ok_task, est.yaw_deg,
+                                                   g_altitude_layer_mm);
+                    throttle_cmd = nav_out.throttle;
+                    roll_sp = nav_out.roll_deg;
+                    pitch_sp = nav_out.pitch_deg;
+                    yaw_sp = nav_out.yaw_rate_dps;
+                    angle_mode = true;
+
+                    if (local_target) {
+                        /* ESP32-CAM local CV fallback guidance */
                         target_found_flag = true;
+                        g_target_found = true;
+                        angle_mode = (local_ctrl.flags & CTRL_FLAG_ANGLE_MODE) != 0;
+                        if (angle_mode) {
+                            roll_sp = (float)local_ctrl.roll / 100.0f;
+                            pitch_sp = (float)local_ctrl.pitch / 100.0f;
+                        } else {
+                            roll_sp = (float)local_ctrl.roll / 10.0f;
+                            pitch_sp = (float)local_ctrl.pitch / 10.0f;
+                        }
+                        yaw_sp = (float)local_ctrl.yaw_rate / 10.0f;
+                    } else if (radar_fresh) {
+                        /* Radar intercept order takes over when the local
+                         * camera has no contact yet. */
+                        target_found_flag = true;
+                        g_target_found = true;
+                        computeRadarGuidance(radar_pkt, tof_dist, est.yaw_deg,
+                                             roll_sp, pitch_sp, yaw_sp,
+                                             throttle_cmd, angle_mode);
+                    } else {
+                        /* Shared vision: the swarm sees a target through a
+                         * neighbour's camera even if our own lens does not. */
+                        g_target_found = false;
+                        if (shared_target) {
+                            target_found_flag = true;
+                        }
                     }
                 }
 
@@ -1165,6 +1378,7 @@ static void fcTaskLoop(void *arg) {
             case SWARM_STATE_RETURN_TO_CHARGE: {
                 if (!imu_ok) {
                     state = SWARM_STATE_ERROR;
+                    dock_nav.reset();
                     Serial.println("[FC] ERROR: IMU lost during return");
                     break;
                 }
@@ -1172,6 +1386,7 @@ static void fcTaskLoop(void *arg) {
                     state = SWARM_STATE_FS_DISARM;
                     arm_count = 0;
                     await_arm_release = true;
+                    dock_nav.reset();
                     break;
                 }
                 /* Operator changed the policy back to LAST_PASS: resume the
@@ -1179,36 +1394,106 @@ static void fcTaskLoop(void *arg) {
                 if (server_fresh && battery_policy == SWARM_BATTERY_POLICY_LAST_PASS &&
                     (server_ctrl.flags & CTRL_FLAG_ARM) != 0) {
                     state = SWARM_STATE_SERVER_GUIDED;
+                    dock_nav.reset();
                     Serial.println("[FC] RETURN cancelled -> SERVER_GUIDED");
                     break;
                 }
-                /* Dock localisation is still a separate hardware item; until
-                 * it is fitted this state performs a controlled descent at the
-                 * current point instead of an uncontrolled failsafe drop. */
-                const uint16_t down = tof_dist[SWARM_TOF_DOWN];
-                if (down != SWARM_TOF_NONE && down < 80u) {
-                    state = SWARM_STATE_FS_DISARM;
-                    arm_count = 0;
-                    await_arm_release = true;
-                    active_throttle = 0.0f;
-                    Serial.println("[FC] return-to-charge landed -> FS_DISARM");
+
+                DockNavInput din;
+                din.now_ms = now;
+                din.dt = FC_LOOP_DT;
+                din.tof_down_mm = tof_dist[SWARM_TOF_DOWN];
+                din.tof_front_mm = tof_dist[SWARM_TOF_FRONT];
+                din.tof_left_mm = tof_dist[SWARM_TOF_LEFT];
+                din.tof_right_mm = tof_dist[SWARM_TOF_RIGHT];
+                din.yaw_deg = est.yaw_deg;
+                din.battery_mv = battery_mv;
+                din.dock_fresh = dock_fresh;
+                din.dock = dock_pkt;
+                DockNavOutput dout = dock_nav.update(din);
+
+                if (dout.landed) {
+                    if (dout.on_dock) {
+                        state = SWARM_STATE_CHARGING;
+                        arm_count = 0;
+                        await_arm_release = true;
+                        active_throttle = 0.0f;
+                        dock_nav.updateCharging(now, battery_mv,
+                                                tof_dist[SWARM_TOF_DOWN],
+                                                &dock_pkt, dock_fresh);
+                        mixer.update(FC_LOOP_DT, false, false, 0, 0.0f, 0.0f,
+                                     0.0f, att, motors);
+                        used_mixer_update = true;
+                        Serial.printf("[FC] dock %s landed -> CHARGING\n",
+                                      dock_nav.phaseName());
+                    } else {
+                        state = SWARM_STATE_FS_DISARM;
+                        arm_count = 0;
+                        await_arm_release = true;
+                        active_throttle = 0.0f;
+                        dock_nav.reset();
+                        mixer.update(FC_LOOP_DT, false, false, 0, 0.0f, 0.0f,
+                                     0.0f, att, motors);
+                        used_mixer_update = true;
+                        Serial.println("[FC] fallback return landed -> FS_DISARM");
+                    }
                     break;
                 }
-                emerg_throttle -= EMERGENCY_DESCEND_RATE * FC_LOOP_DT;
-                if (emerg_throttle < (float)MOTOR_IDLE) {
-                    emerg_throttle = (float)MOTOR_IDLE;
-                }
-                active_throttle = emerg_throttle;
-                mixer.update(FC_LOOP_DT, true, true,
-                             (uint16_t)(emerg_throttle + 0.5f),
-                             0.0f, 0.0f, 0.0f, att, motors);
-                used_mixer_update = true;
-                if ((uint32_t)(now - emerg_start_ms) > EMERGENCY_LAND_TIMEOUT_MS) {
+                if (dout.timeout) {
                     state = SWARM_STATE_FS_DISARM;
                     arm_count = 0;
                     await_arm_release = true;
                     active_throttle = 0.0f;
+                    dock_nav.reset();
+                    mixer.update(FC_LOOP_DT, false, false, 0, 0.0f, 0.0f,
+                                 0.0f, att, motors);
+                    used_mixer_update = true;
                     Serial.println("[FC] return timeout -> FS_DISARM");
+                    break;
+                }
+
+                float roll_sp = dout.roll_deg;
+                float pitch_sp = dout.pitch_deg;
+                float yaw_sp = dout.yaw_rate_dps;
+                uint16_t throttle_cmd = dout.throttle;
+                if (dout.phase == DockNav::PHASE_HOMING && !bumper.stale) {
+                    roll_sp += bumper.roll_cdeg / 100.0f;
+                    pitch_sp += bumper.pitch_cdeg / 100.0f;
+                    if (bumper.floor_guard &&
+                        throttle_cmd < FLOOR_GUARD_THROTTLE) {
+                        throttle_cmd = FLOOR_GUARD_THROTTLE;
+                    }
+                }
+                active_throttle = (float)throttle_cmd;
+                mixer.update(FC_LOOP_DT, true, true, throttle_cmd,
+                             roll_sp, pitch_sp, yaw_sp, att, motors);
+                used_mixer_update = true;
+                break;
+            }
+
+            case SWARM_STATE_CHARGING: {
+                mixer.update(FC_LOOP_DT, false, false, 0, 0.0f, 0.0f, 0.0f,
+                             att, motors);
+                used_mixer_update = true;
+                active_throttle = 0.0f;
+                if (estop_cmd) {
+                    state = SWARM_STATE_FS_DISARM;
+                    arm_count = 0;
+                    await_arm_release = true;
+                    dock_nav.reset();
+                    break;
+                }
+                DockNavOutput cout = dock_nav.updateCharging(
+                    now, battery_mv, tof_dist[SWARM_TOF_DOWN],
+                    &dock_pkt, dock_fresh);
+                const bool recovered = battery_valid &&
+                    (battery_mv >= BATTERY_RETURN_MV +
+                                    DOCK_NAV_UNDOCK_HYSTERESIS_MV);
+                if (cout.battery_full || recovered) {
+                    dock_nav.reset();
+                    state = SWARM_STATE_DISARMED;
+                    Serial.printf("[FC] dock charge complete (%umV) -> DISARMED\n",
+                                  (unsigned)battery_mv);
                 }
                 break;
             }
@@ -1278,6 +1563,12 @@ static void fcTaskLoop(void *arg) {
                 used_mixer_update = true;
                 break;
             }
+        }
+
+        if (state_before_switch == SWARM_STATE_AUTONOMOUS_SWARM &&
+            state != SWARM_STATE_AUTONOMOUS_SWARM) {
+            cqb_nav.reset();
+            cqb_prev_engaged = false;
         }
 
         if (!used_mixer_update) {

@@ -59,6 +59,7 @@ from protocol import (
     SWARM_ROLE_AUTONOMOUS_RTB,
     SWARM_ROLE_AUTONOMOUS_SEARCH,
     SWARM_ROLE_AUTONOMOUS_TRACK,
+    SWARM_STATE_CHARGING,
     SWARM_STATE_EMERGENCY_LAND,
     SWARM_STATE_ERROR,
     SWARM_STATE_FS_DESCEND,
@@ -948,7 +949,8 @@ class SwarmMind:
             state = getattr(drone, "state", None)
             physical_ok = state not in (
                 SWARM_STATE_EMERGENCY_LAND, SWARM_STATE_FS_DESCEND,
-                SWARM_STATE_FS_DISARM, SWARM_STATE_ERROR)
+                SWARM_STATE_FS_DISARM, SWARM_STATE_ERROR,
+                SWARM_STATE_CHARGING)
             if int(getattr(drone, "battery_mv", 0) or 0) <= 0:
                 physical_ok = False
             if physical_ok:
@@ -1033,7 +1035,11 @@ class SwarmMind:
             state = getattr(drone, "state", None)
             physically_ok = state not in (
                 SWARM_STATE_EMERGENCY_LAND, SWARM_STATE_FS_DESCEND,
-                SWARM_STATE_FS_DISARM, SWARM_STATE_ERROR)
+                SWARM_STATE_FS_DISARM, SWARM_STATE_ERROR,
+                SWARM_STATE_CHARGING)
+            if state == SWARM_STATE_CHARGING:
+                self.mode[did] = "CHARGE"
+                continue
             low_battery = battery > 0 and battery <= self.cfg.rtb_battery_mv
             if (physically_ok and low_battery and
                     policy == SWARM_BATTERY_POLICY_RETURN_TO_CHARGE):

@@ -66,6 +66,10 @@ static MissionLeasePacket g_mission_lease;
 static volatile bool g_have_mission_lease = false;
 static volatile uint32_t g_mission_lease_ms = 0;
 
+static DockNavPacket g_dock_nav;
+static volatile bool g_have_dock_nav = false;
+static volatile uint32_t g_dock_nav_ms = 0;
+
 static TelemetryPacket g_telemetry;
 static volatile bool g_have_telemetry = false;
 static volatile uint32_t g_telemetry_ms = 0;
@@ -965,6 +969,47 @@ static void handleServerDatagram(const uint8_t *buf, int len) {
                               (unsigned)radar.confidence);
             }
         }
+    } else if (len == (int)(sizeof(DockNavPacket) + SWARM_AUTH_TAG_LEN) &&
+               magic == SWARM_MAGIC_DOCK_NAV) {
+        DockNavPacket dock;
+        memcpy(&dock, buf, sizeof(dock));
+        if (!swarm_auth_verify(buf, sizeof(dock), buf + sizeof(dock))) {
+            return;
+        }
+        if (!swarm_validate_dock_nav(&dock)) {
+            return;
+        }
+        if (dock.drone_id != SWARM_DRONE_ID_BROADCAST &&
+            dock.drone_id != (uint8_t)g_drone_id) {
+            return;
+        }
+        taskENTER_CRITICAL(&g_lease_mux);
+        g_dock_nav = dock;
+        g_have_dock_nav = true;
+        g_dock_nav_ms = millis();
+        taskEXIT_CRITICAL(&g_lease_mux);
+        DockNavPacket fwd = dock;
+        fwd.drone_id = SWARM_DRONE_ID_BROADCAST;
+        uart.sendDockNav(fwd);
+        {
+            static uint32_t last_log_ms = 0;
+            static uint8_t last_flags = 0xFFu;
+            const uint32_t now_ms = millis();
+            if ((uint32_t)(now_ms - last_log_ms) >= 2000u ||
+                dock.flags != last_flags) {
+                last_log_ms = now_ms;
+                last_flags = dock.flags;
+                Serial.printf("[DOCK] id=%u flags=0x%02X x=%.2fm y=%.2fm "
+                              "bearing=%.1f range=%.1fm V=%umV I=%umA\n",
+                              (unsigned)dock.dock_id, (unsigned)dock.flags,
+                              (double)(int16_t)dock.x_cm / 100.0,
+                              (double)(int16_t)dock.y_cm / 100.0,
+                              (double)(int16_t)dock.beacon_bearing_cdeg / 100.0,
+                              (double)dock.beacon_range_cm / 100.0,
+                              (unsigned)dock.charge_voltage_mv,
+                              (unsigned)dock.charge_current_ma);
+            }
+        }
     } else if (len == (int)(sizeof(MissionLeasePacket) + SWARM_AUTH_TAG_LEN) &&
                magic == SWARM_MAGIC_MISSION_LEASE) {
         MissionLeasePacket lease;
@@ -1059,7 +1104,8 @@ static SwarmLocalState buildSwarmLocalState(bool server_fresh, bool autonomous,
         s.role = det_fresh ? SWARM_ROLE_TRACK : SWARM_ROLE_SEARCH;
     }
     if (!emergency && have_telem &&
-        telem.state == SWARM_STATE_RETURN_TO_CHARGE) {
+        (telem.state == SWARM_STATE_RETURN_TO_CHARGE ||
+         telem.state == SWARM_STATE_CHARGING)) {
         s.role = SWARM_ROLE_RETURN;
     }
     if (det_fresh) {

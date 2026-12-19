@@ -70,6 +70,7 @@ from protocol import (
     SWARM_ROLE_TRACK,
     SWARM_STATE_ARMED,
     SWARM_STATE_AUTONOMOUS_SWARM,
+    SWARM_STATE_CHARGING,
     SWARM_STATE_DISARMED,
     SWARM_STATE_EMERGENCY_LAND,
     SWARM_STATE_ERROR,
@@ -82,6 +83,7 @@ from protocol import (
     SWARM_TOF_DOWN,
     SWARM_TOF_FRONT,
     SWARM_TOF_LEFT,
+    SWARM_BATTERY_POLICY_LAST_PASS,
     SWARM_BATTERY_POLICY_RETURN_TO_CHARGE,
     SWARM_TOF_NONE,
     SWARM_TOF_REAR,
@@ -147,6 +149,14 @@ BATTERY_CRITICAL_MV = 6000
 BATTERY_RETURN_MV = 7250        # default low-battery return-to-charge threshold
 BATTERY_FULL_MV = 8400          # 2S LiPo
 BATTERY_CAPACITY_MAH = 850.0
+# Dock pad / charging (mirrors firmware/fc/src/dock_nav.h).
+DOCK_PAD_RADIUS_M = 0.35
+DOCK_LANDED_DOWN_MM = 80
+DOCK_DESCEND_RATE = 180.0       # motor units / s (same as FC)
+DOCK_HOMING_TIMEOUT_S = 30.0
+DOCK_LAND_TIMEOUT_S = 4.0
+DOCK_CHARGE_CURRENT_MA = 1200.0  # default 1C charge current
+DOCK_UNDOCK_HYSTERESIS_MV = 400  # re-arm only after pack recovers above return threshold
 
 TOF_MAX_RANGE_M = 4.0
 TOF_NOISE_SIGMA_MM = 6.0
@@ -744,6 +754,21 @@ class VirtualDrone:
         self.battery_capacity_mah = BATTERY_CAPACITY_MAH
         self.battery_used_mah = 0.0
         self.battery_mv = BATTERY_FULL_MV
+        self.charge_current_ma = 0.0
+        self.charge_voltage_mv = BATTERY_FULL_MV
+        self.dock_charge_current_ma = DOCK_CHARGE_CURRENT_MA
+
+        # Charge dock pad (defaults to the launch/home position).
+        self.dock_pos = self.home_pos
+        self.dock_available = True
+        self.dock_pad_radius_m = DOCK_PAD_RADIUS_M
+        self.dock_phase = "IDLE"
+        self.dock_landed = False
+        self.dock_on_pad = False
+        self.dock_homing_start = 0.0
+        self.dock_descend_start = -1e9
+        self.dock_homing_timeout_s = DOCK_HOMING_TIMEOUT_S
+        self.dock_land_timeout_s = DOCK_LAND_TIMEOUT_S
 
         self.telemetry_seq = 0
         self.cam_status_seq = 0
@@ -938,7 +963,7 @@ class VirtualDrone:
         local_det = self.detection.found and (self.detection.timestamp >= now)
         target_found = self.target_found_flag or self.detection.found
         status = SWARM_ROLE_SEARCH
-        if self.state == SWARM_STATE_RETURN_TO_CHARGE:
+        if self.state in (SWARM_STATE_RETURN_TO_CHARGE, SWARM_STATE_CHARGING):
             status = SWARM_ROLE_RETURN
         elif self.state == SWARM_STATE_AUTONOMOUS_SWARM:
             status = SWARM_ROLE_AUTONOMOUS_TRACK if self.local_guidance else SWARM_ROLE_AUTONOMOUS_SEARCH
@@ -987,6 +1012,17 @@ class VirtualDrone:
             "lease_epoch": int(self.lease_epoch),
             "lease_altitude_mm": int(self.altitude_layer_mm),
             "charging": bool(self.charging),
+            "dock_phase": self.dock_phase,
+            "dock_available": bool(self.dock_available),
+            "dock_pos": self.dock_pos,
+            "dock_landed": bool(self.dock_landed),
+            "dock_on_pad": bool(self.dock_on_pad),
+            "dock_distance_m": float(
+                math.hypot(self.dock_pos[0] - self.position[0],
+                           self.dock_pos[1] - self.position[1])
+                if self.dock_pos is not None else -1.0),
+            "charge_current_ma": float(self.charge_current_ma),
+            "charge_voltage_mv": int(self.charge_voltage_mv),
             "telemetry_bytes": self.last_telemetry_bytes,
             "cam_status_bytes": self.last_cam_status_bytes,
         }
@@ -1423,9 +1459,10 @@ class VirtualDrone:
         return t < self.evading_until
 
     def _return_home_guidance(self, dt: float) -> Tuple[float, float, float, float]:
-        """Autopilot to the launch/charge pad (home position recorded at start)."""
-        dx = self.home_pos[0] - self.position[0]
-        dy = self.home_pos[1] - self.position[1]
+        """Autopilot to the charge dock pad (defaults to launch/home position)."""
+        target = self.dock_pos if self.dock_pos is not None else self.home_pos
+        dx = target[0] - self.position[0]
+        dy = target[1] - self.position[1]
         dist = math.hypot(dx, dy)
         yaw_des = math.degrees(math.atan2(-dy, dx))
         yaw_err = _wrap_deg(yaw_des - self.yaw_cw_deg)
@@ -1585,6 +1622,19 @@ class VirtualDrone:
         throttle_cmd = self._autonomous_altitude_throttle(dt, 500.0)
         return roll_sp, pitch_sp, yaw_sp, throttle_cmd
 
+    def _enter_dock_return(self, now: float) -> None:
+        """Switch to RETURN_TO_CHARGE and start dock homing/fallback logic."""
+        self.state = SWARM_STATE_RETURN_TO_CHARGE
+        self.nav.reset()
+        self.charging = False
+        self.dock_phase = "HOMING"
+        self.dock_landed = False
+        self.dock_on_pad = False
+        self.dock_homing_start = now
+        self.dock_descend_start = -1e9
+        self.emerg_throttle = max(self.active_throttle, float(MOTOR_IDLE))
+        self.state_enter_time = now
+
     def step_control(self, now: float, dt: float, radio=None,
                      target_pos: Optional[Tuple[float, float, float]] = None) -> None:
         self._read_pose()
@@ -1648,9 +1698,7 @@ class VirtualDrone:
                 motors_active = False
             elif (battery_return and
                   self.battery_policy == SWARM_BATTERY_POLICY_RETURN_TO_CHARGE):
-                self.state = SWARM_STATE_RETURN_TO_CHARGE
-                self.nav.reset()
-                self.state_enter_time = now
+                self._enter_dock_return(now)
             elif battery_critical:
                 self.state = SWARM_STATE_EMERGENCY_LAND
                 self.emerg_start = now
@@ -1717,9 +1765,7 @@ class VirtualDrone:
                 motors_active = False
             elif (battery_return and
                   self.battery_policy == SWARM_BATTERY_POLICY_RETURN_TO_CHARGE):
-                self.state = SWARM_STATE_RETURN_TO_CHARGE
-                self.nav.reset()
-                self.state_enter_time = now
+                self._enter_dock_return(now)
             elif battery_critical or (self.strict_failsafe and full_loss):
                 self.state = SWARM_STATE_EMERGENCY_LAND
                 self.emerg_start = now
@@ -1825,45 +1871,155 @@ class VirtualDrone:
 
         elif self.state == SWARM_STATE_RETURN_TO_CHARGE:
             motors_active = True
-            dx = self.home_pos[0] - self.position[0]
-            dy = self.home_pos[1] - self.position[1]
-            dist_home = math.hypot(dx, dy)
-            down = self.tof_mm[SWARM_TOF_DOWN]
-            if dist_home <= 0.35:
-                if (down != SWARM_TOF_NONE and down < 80) or \
-                        (now - self.state_enter_time) > 4.0:
-                    self.state = SWARM_STATE_FS_DISARM
-                    self.arm_count = 0
-                    self.await_arm_release = True
-                    self.charging = True
-                    self.state_enter_time = now
-                    motors_active = False
-                else:
-                    if self.emerg_throttle <= 0.0:
+            # Operator LAST_PASS override: resume mission when server guides.
+            if (server_fresh and
+                    self.battery_policy == SWARM_BATTERY_POLICY_LAST_PASS and
+                    (self.server_ctrl.flags & CTRL_FLAG_ARM) != 0):
+                self.state = SWARM_STATE_ARMED
+                self.charging = False
+                self.dock_phase = "IDLE"
+                self.dock_landed = False
+                self.dock_on_pad = False
+                self.mixer.reset()
+                self.state_enter_time = now
+                motors_active = False
+            else:
+                target = (self.dock_pos if self.dock_pos is not None
+                          else self.home_pos)
+                dock_usable = bool(self.dock_available) and \
+                    self.dock_pos is not None
+                dx = target[0] - self.position[0]
+                dy = target[1] - self.position[1]
+                dist_dock = math.hypot(dx, dy)
+                down = self.tof_mm[SWARM_TOF_DOWN]
+                landed_now = (down != SWARM_TOF_NONE and
+                              down < DOCK_LANDED_DOWN_MM)
+
+                if not dock_usable or self.dock_phase == "FALLBACK_DESCEND":
+                    if self.dock_phase != "FALLBACK_DESCEND":
+                        self.dock_phase = "FALLBACK_DESCEND"
+                        self.dock_descend_start = now
+                        self.dock_on_pad = False
                         self.emerg_throttle = max(self.active_throttle,
                                                   float(MOTOR_IDLE))
-                    self.emerg_throttle = max(
-                        float(MOTOR_IDLE),
-                        self.emerg_throttle - 180.0 * dt)
+                    if (landed_now or
+                            (now - self.dock_descend_start) >
+                            self.dock_land_timeout_s):
+                        self.state = SWARM_STATE_FS_DISARM
+                        self.arm_count = 0
+                        self.await_arm_release = True
+                        self.charging = False
+                        self.dock_landed = False
+                        self.dock_phase = ("FALLBACK_LANDED" if landed_now
+                                           else "TIMEOUT")
+                        self.state_enter_time = now
+                        motors_active = False
+                    else:
+                        self.emerg_throttle = max(
+                            float(MOTOR_IDLE),
+                            self.emerg_throttle - DOCK_DESCEND_RATE * dt)
+                        self.active_throttle = self.emerg_throttle
+                        motors_target = self.mixer.update(
+                            dt, True, True, self.emerg_throttle, 0.0, 0.0,
+                            0.0, self.roll_deg, self.pitch_deg,
+                            self.roll_rate_dps, self.pitch_rate_dps,
+                            self.yaw_rate_dps)
+                elif (dist_dock > self.dock_pad_radius_m and
+                      (now - self.dock_homing_start) >
+                      self.dock_homing_timeout_s):
+                    # Homing timeout -> safe controlled descent at current point.
+                    self.dock_phase = "FALLBACK_DESCEND"
+                    self.dock_descend_start = now
+                    self.dock_on_pad = False
+                    self.emerg_throttle = max(self.active_throttle,
+                                              float(MOTOR_IDLE))
                     self.active_throttle = self.emerg_throttle
                     motors_target = self.mixer.update(
                         dt, True, True, self.emerg_throttle, 0.0, 0.0, 0.0,
                         self.roll_deg, self.pitch_deg, self.roll_rate_dps,
                         self.pitch_rate_dps, self.yaw_rate_dps)
-            else:
-                roll_sp, pitch_sp, yaw_sp, throttle_cmd = \
-                    self._return_home_guidance(dt)
-                roll_sp, pitch_sp = add_bumper(True, roll_sp, pitch_sp)
-                if floor_guard and throttle_cmd < FLOOR_GUARD_THROTTLE:
-                    throttle_cmd = FLOOR_GUARD_THROTTLE
-                roll_sp, pitch_sp = self._apply_neighbor_avoidance(
-                    radio, now, True, roll_sp, pitch_sp,
-                    self.roll_deg, self.pitch_deg)
-                self.active_throttle = throttle_cmd
-                motors_target = self.mixer.update(
-                    dt, True, True, throttle_cmd, roll_sp, pitch_sp, yaw_sp,
-                    self.roll_deg, self.pitch_deg, self.roll_rate_dps,
-                    self.pitch_rate_dps, self.yaw_rate_dps)
+                elif dist_dock <= self.dock_pad_radius_m:
+                    if self.dock_phase != "DESCEND":
+                        self.dock_phase = "DESCEND"
+                        self.dock_descend_start = now
+                        self.emerg_throttle = max(self.active_throttle,
+                                                  float(MOTOR_IDLE))
+                    if landed_now:
+                        self.state = SWARM_STATE_CHARGING
+                        self.charging = True
+                        self.dock_phase = "CHARGING"
+                        self.dock_landed = True
+                        self.dock_on_pad = True
+                        self.charge_current_ma = self.dock_charge_current_ma
+                        self.charge_voltage_mv = self.battery_mv
+                        self.arm_count = 0
+                        self.await_arm_release = True
+                        self.state_enter_time = now
+                        motors_active = False
+                    elif (now - self.dock_descend_start) > \
+                            self.dock_land_timeout_s:
+                        self.state = SWARM_STATE_FS_DISARM
+                        self.arm_count = 0
+                        self.await_arm_release = True
+                        self.charging = False
+                        self.dock_landed = False
+                        self.dock_phase = "TIMEOUT"
+                        self.state_enter_time = now
+                        motors_active = False
+                    else:
+                        self.emerg_throttle = max(
+                            float(MOTOR_IDLE),
+                            self.emerg_throttle - DOCK_DESCEND_RATE * dt)
+                        self.active_throttle = self.emerg_throttle
+                        # Keep the airframe centred over the pad while
+                        # descending (horizontal guidance only).
+                        roll_sp, pitch_sp, yaw_sp, _thr = \
+                            self._return_home_guidance(dt)
+                        roll_sp, pitch_sp = add_bumper(
+                            True, roll_sp, pitch_sp)
+                        roll_sp, pitch_sp = self._apply_neighbor_avoidance(
+                            radio, now, True, roll_sp, pitch_sp,
+                            self.roll_deg, self.pitch_deg)
+                        motors_target = self.mixer.update(
+                            dt, True, True, self.emerg_throttle, roll_sp,
+                            pitch_sp, yaw_sp, self.roll_deg, self.pitch_deg,
+                            self.roll_rate_dps, self.pitch_rate_dps,
+                            self.yaw_rate_dps)
+                else:
+                    self.dock_phase = "HOMING"
+                    roll_sp, pitch_sp, yaw_sp, throttle_cmd = \
+                        self._return_home_guidance(dt)
+                    roll_sp, pitch_sp = add_bumper(True, roll_sp, pitch_sp)
+                    if floor_guard and throttle_cmd < FLOOR_GUARD_THROTTLE:
+                        throttle_cmd = FLOOR_GUARD_THROTTLE
+                    roll_sp, pitch_sp = self._apply_neighbor_avoidance(
+                        radio, now, True, roll_sp, pitch_sp,
+                        self.roll_deg, self.pitch_deg)
+                    self.active_throttle = throttle_cmd
+                    motors_target = self.mixer.update(
+                        dt, True, True, throttle_cmd, roll_sp, pitch_sp,
+                        yaw_sp, self.roll_deg, self.pitch_deg,
+                        self.roll_rate_dps, self.pitch_rate_dps,
+                        self.yaw_rate_dps)
+
+        elif self.state == SWARM_STATE_CHARGING:
+            motors_active = False
+            self.charging = True
+            self.dock_landed = True
+            self.dock_on_pad = True
+            self.dock_phase = "CHARGING"
+            self.charge_current_ma = (self.dock_charge_current_ma
+                                      if self.battery_used_mah > 0.0
+                                      else 0.0)
+            self.charge_voltage_mv = self.battery_mv
+            if (self.battery_mv >=
+                    BATTERY_RETURN_MV + DOCK_UNDOCK_HYSTERESIS_MV):
+                self.state = SWARM_STATE_DISARMED
+                self.charging = False
+                self.dock_phase = "UNDOCK_READY"
+                self.charge_current_ma = 0.0
+                self.arm_count = 0
+                self.state_enter_time = now
 
         elif self.state in (SWARM_STATE_EMERGENCY_LAND, SWARM_STATE_FS_DESCEND):
             motors_active = True
@@ -1970,13 +2126,28 @@ class VirtualDrone:
         self.last_accel_g = (acc_body[0] / 9.81, acc_body[1] / 9.81, acc_body[2] / 9.81)
 
         # ---------------------------------------------------- battery model
-        avg_motor = sum(self.motors_actual) / 4.0 if motors_active else 0.0
-        current_a = 0.35 + 14.0 * (avg_motor / 1000.0)
-        self.battery_used_mah += current_a * dt * 1000.0 / 3600.0
-        frac = _clamp(1.0 - self.battery_used_mah / max(1.0, self.battery_capacity_mah),
-                      0.0, 1.0)
-        pack_mv = 6600.0 + 1800.0 * frac - min(350.0, current_a * 30.0)
-        self.battery_mv = int(_clamp(pack_mv, 0.0, 9000.0))
+        if self.charging and self.state == SWARM_STATE_CHARGING:
+            # Dock charger: replace used charge at the configured current.
+            self.charge_current_ma = self.dock_charge_current_ma
+            charge_mah = self.charge_current_ma * dt / 3600.0
+            self.battery_used_mah = max(0.0, self.battery_used_mah - charge_mah)
+            frac = _clamp(1.0 - self.battery_used_mah /
+                          max(1.0, self.battery_capacity_mah), 0.0, 1.0)
+            pack_mv = 6600.0 + 1800.0 * frac
+            self.battery_mv = int(_clamp(pack_mv, 0.0, 9000.0))
+            self.charge_voltage_mv = self.battery_mv
+            if frac >= 1.0:
+                self.charge_current_ma = 0.0
+        else:
+            avg_motor = sum(self.motors_actual) / 4.0 if motors_active else 0.0
+            current_a = 0.35 + 14.0 * (avg_motor / 1000.0)
+            self.battery_used_mah += current_a * dt * 1000.0 / 3600.0
+            frac = _clamp(1.0 - self.battery_used_mah /
+                          max(1.0, self.battery_capacity_mah), 0.0, 1.0)
+            pack_mv = 6600.0 + 1800.0 * frac - min(350.0, current_a * 30.0)
+            self.battery_mv = int(_clamp(pack_mv, 0.0, 9000.0))
+            self.charge_current_ma = 0.0
+            self.charge_voltage_mv = self.battery_mv
 
     # --------------------------------------------------------------- packets
     def make_telemetry(self, now: float) -> Tuple[TelemetryPacket, bytes]:
@@ -2078,6 +2249,8 @@ class VirtualDrone:
     def reset(self, start_pos: Sequence[float], now: float) -> None:
         pos = (float(start_pos[0]), float(start_pos[1]), float(start_pos[2]))
         self.start_pos = pos
+        self.home_pos = pos
+        self.dock_pos = pos
         p.resetBasePositionAndOrientation(
             self.body_id, pos, (0.0, 0.0, 0.0, 1.0), physicsClientId=self.client)
         p.resetBaseVelocity(
@@ -2105,6 +2278,17 @@ class VirtualDrone:
         self.dead_hand_since = 0.0
         self.battery_policy = SWARM_BATTERY_POLICY_RETURN_TO_CHARGE
         self.charging = False
+        self.dock_available = True
+        self.dock_phase = "IDLE"
+        self.dock_landed = False
+        self.dock_on_pad = False
+        self.dock_homing_start = 0.0
+        self.dock_descend_start = -1e9
+        self.dock_homing_timeout_s = DOCK_HOMING_TIMEOUT_S
+        self.dock_land_timeout_s = DOCK_LAND_TIMEOUT_S
+        self.charge_current_ma = 0.0
+        self.charge_voltage_mv = self.battery_full_mv
+        self.dock_charge_current_ma = DOCK_CHARGE_CURRENT_MA
         self.autonomous_role = SWARM_ROLE_AUTONOMOUS_SEARCH
         self.ir_fallback_active = False
         self.wall_touches = 0
@@ -2112,6 +2296,7 @@ class VirtualDrone:
         self.touching_wall = False
         self.battery_used_mah = 0.0
         self.battery_mv = self.battery_full_mv
+        self.charge_voltage_mv = self.battery_full_mv
         self.last_tof_time = -1e9
         self.last_control_latency_ms = 0.0
         self.payload_run = False
@@ -2262,6 +2447,10 @@ class VirtualDrone:
         self.lease_seq = -1
         self.battery_policy = SWARM_BATTERY_POLICY_RETURN_TO_CHARGE
         self.charging = False
+        self.dock_phase = "IDLE"
+        self.dock_landed = False
+        self.dock_on_pad = False
+        self.charge_current_ma = 0.0
         self.autonomous_role = SWARM_ROLE_AUTONOMOUS_SEARCH
 
     def force_autonomous(self, now: float) -> None:

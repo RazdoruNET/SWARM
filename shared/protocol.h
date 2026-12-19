@@ -37,6 +37,7 @@ extern "C" {
 #define SWARM_MAGIC_RADAR_INTERCEPT   0x53575249UL  /* "SWRI" server -> interceptor radar target */
 #define SWARM_MAGIC_MISSION_LEASE     0x53574D4CUL  /* "SWML" server -> drone mission lease */
 #define SWARM_MAGIC_ASSESS            0x53574153UL  /* "SWAS" CAM -> server target assessment */
+#define SWARM_MAGIC_DOCK_NAV          0x5357444EUL  /* "SWDN" dock nav/beacon/charge status */
 
 #define SWARM_UDP_PORT_VIDEO          5600u
 #define SWARM_UDP_PORT_TELEM          5601u
@@ -80,6 +81,7 @@ extern "C" {
 #define SWARM_STATE_AUTONOMOUS_SWARM  6u
 #define SWARM_STATE_EMERGENCY_LAND    7u
 #define SWARM_STATE_RETURN_TO_CHARGE  8u  /* default low-battery policy: return to charge pad */
+#define SWARM_STATE_CHARGING          9u  /* landed on dock, disarmed, battery charging */
 /* Server guided flight is the armed state under server ControlPacket control */
 #define SWARM_STATE_SERVER_GUIDED     SWARM_STATE_ARMED
 
@@ -208,6 +210,7 @@ extern "C" {
 #define SWARM_UART_TYPE_RADAR_STATUS  0x0Cu  /* radar node -> main post: RadarStatusPacket */
 #define SWARM_UART_TYPE_RADAR_INTERCEPT 0x0Du /* CAM -> FC: RadarInterceptPacket */
 #define SWARM_UART_TYPE_MISSION_LEASE 0x0Eu  /* CAM -> FC: MissionLeasePacket */
+#define SWARM_UART_TYPE_DOCK_NAV      0x0Fu  /* CAM/dock link -> FC: DockNavPacket */
 #define SWARM_UART_MAX_PAYLOAD        128u
 #define SWARM_UART_FRAME_MAX          (5u + SWARM_UART_MAX_PAYLOAD + 2u)
 
@@ -590,6 +593,40 @@ typedef struct SWARM_PACKED {                    /* 42 bytes */
 #define SWARM_LEASE_FLAG_ATTACK_ONLY   0x01u
 #define SWARM_LEASE_FLAG_ACTIVE        0x02u
 
+/* Dock navigation / beacon / charge status.  Coordinates are relative to the
+ * launch (home) origin in cm: +x = initial forward, +y = left, +z = up.
+ * beacon_bearing_cdeg is the field heading from the drone to the dock in
+ * centidegrees, same sign convention as TelemetryPacket.yaw_deg (clockwise
+ * positive).  charge_current_ma is positive while charging and 0 otherwise.
+ * All multi-byte fields are little-endian; flags gate optional fields. */
+#define SWARM_DOCK_NAV_FLAG_VALID        0x01u  /* packet fields valid */
+#define SWARM_DOCK_NAV_FLAG_COORDS_VALID 0x02u  /* x_cm/y_cm/z_cm usable */
+#define SWARM_DOCK_NAV_FLAG_BEACON_VALID 0x04u  /* bearing/range usable */
+#define SWARM_DOCK_NAV_FLAG_LANDED       0x08u  /* drone landed on pad */
+#define SWARM_DOCK_NAV_FLAG_CHARGING     0x10u  /* charge current detected */
+#define SWARM_DOCK_NAV_FLAG_FULL         0x20u  /* charge complete / pack full */
+#define SWARM_DOCK_RANGE_UNKNOWN         0xFFFFu
+
+typedef struct SWARM_PACKED {                    /* 34 bytes */
+    uint32_t magic;                /* SWARM_MAGIC_DOCK_NAV */
+    uint8_t  version;              /* SWARM_VERSION */
+    uint8_t  drone_id;             /* assigned drone, 0xFF = broadcast */
+    uint8_t  flags;                /* SWARM_DOCK_NAV_FLAG_* */
+    uint8_t  dock_id;              /* pad / beacon identifier */
+    uint16_t seq;
+    uint32_t timestamp_ms;
+    int16_t  x_cm;                 /* dock centre relative to launch origin */
+    int16_t  y_cm;                 /* + left */
+    int16_t  z_cm;                 /* + up (pad surface usually 0) */
+    int16_t  beacon_bearing_cdeg;  /* heading drone -> dock, centideg */
+    uint16_t beacon_range_cm;      /* horizontal range, SWARM_DOCK_RANGE_UNKNOWN */
+    int16_t  beacon_rssi_dbm;      /* beacon receiver signal strength */
+    uint16_t pad_radius_cm;        /* valid landing zone radius, 0 = default */
+    uint16_t charge_voltage_mv;    /* pack voltage at dock / charger */
+    int16_t  charge_current_ma;    /* + = charging current */
+    uint16_t crc16;                /* over bytes [0..31] */
+} DockNavPacket;
+
 typedef struct SWARM_PACKED {                    /* 32 bytes */
     uint32_t magic;            /* SWARM_MAGIC_MISSION_LEASE */
     uint8_t  version;
@@ -733,6 +770,8 @@ SWARM_STATIC_ASSERT(sizeof(MissionLeasePacket) == 32, "MissionLeasePacket must b
 SWARM_STATIC_ASSERT(offsetof(MissionLeasePacket, crc16) == 30, "MissionLeasePacket CRC offset");
 SWARM_STATIC_ASSERT(sizeof(AssessmentPacket) == 34, "AssessmentPacket must be 34 bytes");
 SWARM_STATIC_ASSERT(offsetof(AssessmentPacket, crc16) == 32, "AssessmentPacket CRC offset");
+SWARM_STATIC_ASSERT(sizeof(DockNavPacket) == 34, "DockNavPacket must be 34 bytes");
+SWARM_STATIC_ASSERT(offsetof(DockNavPacket, crc16) == 32, "DockNavPacket CRC offset");
 
 /* -------------------------------------------------------------------------- */
 /*  CRC16-CCITT (poly 0x1021, init 0xFFFF, no final xor)                      */
@@ -936,6 +975,11 @@ static inline int swarm_validate_mission_lease(const MissionLeasePacket *p) {
 static inline int swarm_validate_assess(const AssessmentPacket *p) {
     return p->magic == SWARM_MAGIC_ASSESS && p->version == SWARM_VERSION &&
            p->crc16 == swarm_crc16_prefix(p, offsetof(AssessmentPacket, crc16));
+}
+
+static inline int swarm_validate_dock_nav(const DockNavPacket *p) {
+    return p->magic == SWARM_MAGIC_DOCK_NAV && p->version == SWARM_VERSION &&
+           p->crc16 == swarm_crc16_prefix(p, offsetof(DockNavPacket, crc16));
 }
 
 static inline int swarm_assess_is_non_threat(uint8_t state) {

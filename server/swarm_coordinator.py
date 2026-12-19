@@ -24,6 +24,7 @@ from protocol import (
     SWARM_BATTERY_POLICY_MASK,
     SWARM_BATTERY_POLICY_RETURN_TO_CHARGE,
     ControlPacket,
+    DockNavPacket,
     MissionLeasePacket,
     MissionTargetPacket,
     RadarInterceptPacket,
@@ -42,17 +43,26 @@ from protocol import (
     SWARM_TOF_RIGHT,
     SWARM_TOF_REAR,
     SWARM_STATE_AUTONOMOUS_SWARM,
+    SWARM_STATE_CHARGING,
     SWARM_STATE_DISARMED,
     SWARM_STATE_EMERGENCY_LAND,
     SWARM_STATE_ERROR,
     SWARM_STATE_FS_DESCEND,
     SWARM_STATE_FS_DISARM,
+    SWARM_STATE_RETURN_TO_CHARGE,
+    SWARM_DOCK_NAV_FLAG_VALID,
+    SWARM_DOCK_NAV_FLAG_COORDS_VALID,
+    SWARM_DOCK_NAV_FLAG_BEACON_VALID,
+    SWARM_DOCK_NAV_FLAG_CHARGING,
+    SWARM_DOCK_NAV_FLAG_FULL,
+    SWARM_DOCK_RANGE_UNKNOWN,
     CTRL_FLAG_ARM,
     CTRL_FLAG_ANGLE_MODE,
     CTRL_FLAG_ALT_HOLD,
     CTRL_FLAG_ESTOP,
     CTRL_FLAG_RADAR_INTERCEPT,
     CTRL_FLAG_TARGET_FOUND,
+    TARGET_CFG_FLAG_MAPPING,
     TARGET_CFG_FLAG_TARGET_ALERT,
     TARGET_TYPE_WEAPON_SHAPE,
     TARGET_TYPE_DRONE_CHARGE,
@@ -63,6 +73,8 @@ from protocol import (
     SWARM_LEASE_FLAG_ACTIVE,
     SWARM_LEASE_FLAG_ATTACK_ONLY,
     SWARM_LEASE_TASK_ATTACK,
+    SWARM_LEASE_TASK_PATROL,
+    SWARM_LEASE_TASK_RECON,
     assess_is_non_threat,
     assess_state_name,
 )
@@ -180,6 +192,8 @@ class DroneState:
     radar_intercept: Optional[object] = None
     radar_intercept_seq: int = 0
     last_radar_intercept_time: float = 0.0
+    dock_seq: int = 0
+    last_dock_nav_time: float = 0.0
     lease_epoch: int = 1
     lease_seq: int = 0
     last_lease_time: float = 0.0
@@ -192,6 +206,17 @@ class DroneState:
     assessment_flags: int = 0
     assessment_seq: int = 0
     assessment_have_seq: bool = False
+    recon_task_id: Optional[int] = None
+    recon_target: Optional[Tuple[float, float]] = None
+    recon_started: float = 0.0
+    recon_assigned_at: float = 0.0
+    mapping_active: bool = False
+    mapping_goal: Optional[Tuple[float, float]] = None
+    mapping_waypoints: List[Tuple[float, float]] = field(default_factory=list)
+    mapping_wp_index: int = 0
+    mapping_started: float = 0.0
+    mapping_plan_time: float = 0.0
+    mapping_done: bool = False
 
     pids: Dict[str, Pid] = field(default_factory=dict)
 
@@ -203,10 +228,18 @@ class DroneState:
             return "ESTOP"
         if self.phase == "LANDING":
             return "LAND"
+        if self.recon_task_id is not None:
+            return "RECON"
+        if self.mapping_active:
+            return "MAPPING"
         if self.force_autonomous:
             return "AUTONOMOUS"
         if self.phase in ("RELEASE", "ARMING"):
             return "ARMING"
+        if self.state == SWARM_STATE_CHARGING:
+            return "CHARGING"
+        if self.state == SWARM_STATE_RETURN_TO_CHARGE:
+            return "RETURN"
         if self.state == SWARM_STATE_AUTONOMOUS_SWARM:
             return "AUTONOMOUS"
         if self.state == SWARM_STATE_EMERGENCY_LAND or self.state == SWARM_STATE_FS_DESCEND:
@@ -245,8 +278,10 @@ class SwarmCoordinator:
         self.map_file: str = getattr(cfg, "map_file", "")
         self._map_dirty = False
         if getattr(cfg, "map_enabled", True):
-            self.map = OccupancyMap(cell_m=getattr(cfg, "map_cell_m", 0.5),
-                                    max_range_m=getattr(cfg, "map_range_m", 4.0))
+            self.map = OccupancyMap(
+                cell_m=getattr(cfg, "map_cell_m", 0.5),
+                max_range_m=getattr(cfg, "map_range_m", 4.0),
+                visibility_ttl_s=getattr(cfg, "map_visibility_ttl_s", 2.0))
             loaded = OccupancyMap.load(self.map_file) if self.map_file else None
             if loaded is not None:
                 self.map = loaded
@@ -256,12 +291,32 @@ class SwarmCoordinator:
         # Link watchdog: lost drones and pending recon requests.
         self.lost_drones: Dict[int, dict] = {}
         self.recon_requests: List[dict] = []
+        self.recon_history: List[dict] = []
+        self._next_recon_id = 1
+        self._pending_events: List[Tuple[str, str]] = []
         # SITL scenario feed: opponent markers on the command-centre map.
         self.opponents: Dict[int, dict] = {}
         # Adaptive camera rate driven by measured capture->server latency.
         self.video_fps_override: Optional[int] = None
 
     # -------------------------------------------------------------- registry
+    def _idle_role(self, d: DroneState) -> str:
+        if d.recon_task_id is not None:
+            return "RECON"
+        if d.mapping_active:
+            return "MAPPING"
+        if d.target_found:
+            return "TRACKING"
+        return "SEARCHING"
+
+    def _record_event(self, kind: str, text: str) -> None:
+        self._pending_events.append((kind, text))
+
+    def pop_events(self) -> List[Tuple[str, str]]:
+        events = self._pending_events
+        self._pending_events = []
+        return events
+
     def _ensure_drone(self, drone_id: int, ip: str = "") -> DroneState:
         d = self.drones.get(drone_id)
         if d is None:
@@ -440,7 +495,7 @@ class SwarmCoordinator:
                 if drone.target_found or drone.detection.found:
                     drone.target_found = False
                     drone.detection = TargetDetection()
-                    drone.role = "SEARCHING"
+                    drone.role = self._idle_role(drone)
             self.active_tracker_id = None
             self.shared_contact = None
             self.shared_contact_source = None
@@ -473,7 +528,7 @@ class SwarmCoordinator:
             if d.target_found:
                 d.detection = TargetDetection()
                 d.target_found = False
-                d.role = "SEARCHING"
+                d.role = self._idle_role(d)
         elif det.found:
             d.detection = det
             d.detection_time = now
@@ -483,7 +538,7 @@ class SwarmCoordinator:
             if (now - d.detection_time) > 0.6:
                 d.detection = det
                 d.target_found = False
-                d.role = "SEARCHING"
+                d.role = self._idle_role(d)
 
         # Choose the best recently-detecting drone as the primary tracker.
         best_id = None
@@ -538,12 +593,12 @@ class SwarmCoordinator:
         for d in self.drones.values():
             if d.target_found and (suppressed or self._assessment_non_threat(d, now)):
                 d.target_found = False
-                d.role = "SEARCHING"
+                d.role = self._idle_role(d)
                 d.detection = TargetDetection()
                 changed = True
             elif d.target_found and (now - d.detection_time) > 0.75:
                 d.target_found = False
-                d.role = "SEARCHING"
+                d.role = self._idle_role(d)
                 d.detection = TargetDetection()
                 changed = True
         if changed or self.active_tracker_id is not None:
@@ -583,7 +638,7 @@ class SwarmCoordinator:
         ]
 
     def expire_links(self, now: Optional[float] = None) -> None:
-        """Link watchdog: flag lost drones and raise a recon request."""
+        """Link watchdog: flag lost drones and manage recon task lifecycle."""
         if now is None:
             now = time.monotonic()
         timeout = self.cfg.drone_offline_timeout_s
@@ -594,28 +649,189 @@ class SwarmCoordinator:
             if age > timeout and did not in self.lost_drones:
                 was_source = self.shared_contact_source == did
                 pose = self.map.pose(did) if self.map is not None else (0.0, 0.0)
+                if was_source:
+                    reason = "lost_contact_witness"
+                elif self.shared_contact_active(now):
+                    reason = "lost_while_contact_active"
+                elif bool(getattr(self.cfg, "recon_request", False)):
+                    reason = "lost_drone"
+                else:
+                    reason = None
                 entry = {
                     "drone_id": did,
                     "lost_at": now,
                     "was_shared_source": was_source,
                     "x": round(pose[0], 2),
                     "y": round(pose[1], 2),
+                    "recon_request": reason is not None,
                 }
                 self.lost_drones[did] = entry
-                if was_source or self.shared_contact_active(now):
-                    self.recon_requests.append({
-                        "drone_id": did,
-                        "time": now,
-                        "x": round(pose[0], 2),
-                        "y": round(pose[1], 2),
-                        "reason": "lost_contact_witness" if was_source
-                                  else "lost_while_contact_active",
-                    })
+                if reason is not None:
+                    self._new_recon_task(did, pose[0], pose[1], reason, now)
                 log.info("Drone %d link lost (>%.1fs); recon request=%s",
-                         did, timeout, was_source or self.shared_contact_active(now))
+                         did, timeout, reason is not None)
             elif age <= timeout and did in self.lost_drones:
                 self.lost_drones.pop(did, None)
                 log.info("Drone %d link recovered", did)
+                self._complete_recon_for_source(did, now)
+        self.update_recon(now)
+
+    # ------------------------------------------------------ recon lifecycle
+    def _recon_timeout_s(self) -> float:
+        return max(0.1, float(getattr(self.cfg, "recon_timeout_s", 15.0)))
+
+    def _recon_arrive_m(self) -> float:
+        return max(0.05, float(getattr(self.cfg, "recon_arrive_m", 0.6)))
+
+    def _new_recon_task(self, lost_id: int, x: float, y: float,
+                        reason: str, now: float) -> dict:
+        tx, ty = round(float(x), 2), round(float(y), 2)
+        task = {
+            "id": self._next_recon_id,
+            "drone_id": int(lost_id),
+            "time": now,
+            "created": now,
+            "x": tx,
+            "y": ty,
+            "target_x": tx,
+            "target_y": ty,
+            "reason": reason,
+            "status": "pending",
+            "assigned_drone_id": None,
+            "assigned_at": None,
+            "deadline": now + self._recon_timeout_s(),
+            "resolved_at": None,
+            "resolution": None,
+        }
+        self._next_recon_id += 1
+        self.recon_requests.append(task)
+        self._record_event(
+            "recon",
+            f"RECON: борт {lost_id} потерян ({reason}), цель "
+            f"({tx:.1f}, {ty:.1f})")
+        return task
+
+    def _resolve_recon_task(self, task: dict, now: float, status: str,
+                            resolution: str) -> None:
+        if task in self.recon_requests:
+            self.recon_requests.remove(task)
+        task["status"] = status
+        task["resolution"] = resolution
+        task["resolved_at"] = now
+        did = task.get("assigned_drone_id")
+        if did is not None:
+            d = self.drones.get(int(did))
+            if d is not None and d.recon_task_id == task.get("id"):
+                d.recon_task_id = None
+                d.recon_target = None
+                d.recon_started = 0.0
+                d.recon_assigned_at = 0.0
+                if d.role == "RECON":
+                    d.role = self._idle_role(d)
+                d.last_lease_time = 0.0
+        self.recon_history.append(dict(task))
+        if len(self.recon_history) > 100:
+            del self.recon_history[:-100]
+        self._record_event(
+            "recon",
+            f"RECON #{task.get('id')}: {status} ({resolution}), "
+            f"борт-источник {task.get('drone_id')}, "
+            f"исполнитель {did if did is not None else '-'}")
+        log.info("Recon task %s %s (%s); source=%s assigned=%s",
+                 task.get("id"), status, resolution, task.get("drone_id"), did)
+
+    def _complete_recon_for_source(self, did: int, now: float) -> None:
+        for task in list(self.recon_requests):
+            if int(task.get("drone_id", -1)) == int(did):
+                self._resolve_recon_task(task, now, "completed", "reconnected")
+
+    def _pick_recon_drone(self, task: dict, now: float) -> Optional[int]:
+        lost_id = int(task.get("drone_id", -1))
+        active = self.active_drones(now)
+        candidates = [
+            d for d in active
+            if d.drone_id != lost_id
+            and d.drone_id not in self.lost_drones
+            and d.recon_task_id is None
+            and d.ip
+            and not d.estop_hold
+            and not d.force_autonomous
+        ]
+        if not candidates:
+            return None
+        tx = float(task.get("x", 0.0))
+        ty = float(task.get("y", 0.0))
+
+        def score(d: DroneState) -> Tuple[int, float, int]:
+            pose = self.map.pose(d.drone_id) if self.map is not None else (0.0, 0.0)
+            dist = math.hypot(pose[0] - tx, pose[1] - ty)
+            return (1 if d.target_found else 0, dist, d.drone_id)
+
+        return min(candidates, key=score).drone_id
+
+    def _dispatch_recon(self, task: dict, drone_id: int, now: float) -> None:
+        d = self.drones.get(int(drone_id))
+        if d is None:
+            return
+        task["assigned_drone_id"] = int(drone_id)
+        task["assigned_at"] = now
+        task["status"] = "dispatched"
+        d.recon_task_id = int(task["id"])
+        d.recon_target = (float(task.get("x", 0.0)),
+                          float(task.get("y", 0.0)))
+        d.recon_started = now
+        d.recon_assigned_at = now
+        d.role = "RECON"
+        d.last_lease_time = 0.0
+        self._record_event(
+            "recon",
+            f"RECON: борт {drone_id} направлен к борту {task.get('drone_id')} "
+            f"({d.recon_target[0]:.1f}, {d.recon_target[1]:.1f})")
+        log.info("Recon task %s dispatched to drone %d",
+                 task.get("id"), drone_id)
+
+    def update_recon(self, now: Optional[float] = None) -> None:
+        """Expire stale recon tasks, dispatch free drones and close on arrival."""
+        if now is None:
+            now = time.monotonic()
+        for task in list(self.recon_requests):
+            if task.get("status") in ("completed", "expired"):
+                continue
+            src = int(task.get("drone_id", -1))
+            src_drone = self.drones.get(src)
+            if (src not in self.lost_drones and src_drone is not None and
+                    src_drone.last_packet_time and
+                    (now - src_drone.last_packet_time) <=
+                    self.cfg.drone_offline_timeout_s):
+                self._resolve_recon_task(task, now, "completed", "reconnected")
+                continue
+            deadline = float(task.get("deadline",
+                                      task.get("created", task.get("time", now)) +
+                                      self._recon_timeout_s()))
+            if now >= deadline:
+                self._resolve_recon_task(task, now, "expired", "timeout")
+        if bool(getattr(self.cfg, "recon_dispatch_enabled", True)):
+            for task in list(self.recon_requests):
+                if task.get("assigned_drone_id") is not None:
+                    continue
+                did = self._pick_recon_drone(task, now)
+                if did is not None:
+                    self._dispatch_recon(task, did, now)
+        if self.map is not None:
+            poses = self.map.poses()
+            arrive = self._recon_arrive_m()
+            for task in list(self.recon_requests):
+                did = task.get("assigned_drone_id")
+                if did is None:
+                    continue
+                pose = poses.get(int(did))
+                if pose is None:
+                    continue
+                tx = float(task.get("x", 0.0))
+                ty = float(task.get("y", 0.0))
+                if math.hypot(pose[0] - tx, pose[1] - ty) <= arrive:
+                    task["arrived"] = True
+                    self._resolve_recon_task(task, now, "completed", "arrived")
 
     def update_opponents(self, items: List[dict], now: float) -> None:
         for item in items:
@@ -636,10 +852,10 @@ class SwarmCoordinator:
                     if now - float(v.get("ts", 0.0)) > ttl_s]:
             self.opponents.pop(oid, None)
 
-    def map_summary(self) -> dict:
+    def map_summary(self, now: Optional[float] = None) -> dict:
         if self.map is None:
             return {}
-        out = self.map.summary()
+        out = self.map.summary(now)
         out["enemies"] = len(self.opponents)
         return out
 
@@ -659,8 +875,191 @@ class SwarmCoordinator:
         if self._map_dirty:
             self.save_map()
 
-    def recon_summary(self) -> List[dict]:
-        return [dict(r) for r in self.recon_requests]
+    def recon_summary(self, now: Optional[float] = None) -> List[dict]:
+        out = []
+        for task in self.recon_requests:
+            item = dict(task)
+            if now is not None:
+                deadline = float(task.get("deadline",
+                                          task.get("created", 0.0) +
+                                          self._recon_timeout_s()))
+                item["remaining_s"] = round(max(0.0, deadline - now), 2)
+            out.append(item)
+        return out
+
+    def recon_stats(self) -> dict:
+        completed = sum(1 for t in self.recon_history
+                        if t.get("status") == "completed")
+        expired = sum(1 for t in self.recon_history
+                      if t.get("status") == "expired")
+        return {
+            "active": len(self.recon_requests),
+            "pending": sum(1 for t in self.recon_requests
+                           if t.get("assigned_drone_id") is None),
+            "dispatched": sum(1 for t in self.recon_requests
+                              if t.get("assigned_drone_id") is not None),
+            "completed": completed,
+            "expired": expired,
+            "lost_drones": len(self.lost_drones),
+            "history": [dict(t) for t in self.recon_history[-10:]],
+        }
+
+    # ------------------------------------------------------ mapping sortie
+    def mapping_available_drones(self, now: Optional[float] = None) -> List[DroneState]:
+        if now is None:
+            now = time.monotonic()
+        return [d for d in self.active_drones(now)
+                if d.ip and d.drone_id not in self.lost_drones]
+
+    def _plan_mapping_for_drone(self, d: DroneState, now: float) -> None:
+        if self.map is None:
+            d.mapping_waypoints = []
+            d.mapping_wp_index = 0
+            d.mapping_goal = None
+            d.mapping_plan_time = now
+            return
+        pose = self.map.pose(d.drone_id)
+        max_points = int(getattr(self.cfg, "map_mapping_waypoints", 6) or 6)
+        waypoints = self.map.mapping_waypoints(
+            pose[0], pose[1], max_points=max_points, now=now)
+        d.mapping_waypoints = waypoints
+        d.mapping_wp_index = 0
+        d.mapping_goal = waypoints[0] if waypoints else None
+        d.mapping_plan_time = now
+
+    def assign_mapping(self, drone_ids: Optional[List[int]] = None,
+                       now: Optional[float] = None) -> List[int]:
+        """Assign the MAPPING role and generate navigation waypoints."""
+        if now is None:
+            now = time.monotonic()
+        if drone_ids is None:
+            targets = [d.drone_id for d in self.mapping_available_drones(now)
+                       if not d.mapping_active]
+        else:
+            targets = [int(i) for i in drone_ids if int(i) in self.drones]
+        assigned: List[int] = []
+        for did in targets:
+            d = self.drones[did]
+            d.mapping_active = True
+            d.mapping_done = False
+            d.mapping_started = now
+            if not d.target_found:
+                d.role = "MAPPING"
+            d.last_lease_time = 0.0
+            self._plan_mapping_for_drone(d, now)
+            assigned.append(did)
+            goal = (f"({d.mapping_goal[0]:.1f}, {d.mapping_goal[1]:.1f})"
+                    if d.mapping_goal else "нет")
+            self._record_event(
+                "mapping",
+                f"MAPPING: борт {did} назначен, цель {goal}, "
+                f"точек {len(d.mapping_waypoints)}")
+            log.info("Mapping assigned to drone %d: %d waypoints, goal=%s",
+                     did, len(d.mapping_waypoints), d.mapping_goal)
+        return assigned
+
+    def start_mapping(self, drone_ids: Optional[List[int]] = None,
+                      now: Optional[float] = None) -> List[int]:
+        return self.assign_mapping(drone_ids, now)
+
+    def release_mapping(self, drone_ids: Optional[List[int]] = None,
+                        now: Optional[float] = None,
+                        reason: str = "released") -> List[int]:
+        if now is None:
+            now = time.monotonic()
+        if drone_ids is None:
+            ids = list(self.drones.keys())
+        else:
+            ids = [int(i) for i in drone_ids if int(i) in self.drones]
+        released: List[int] = []
+        for did in ids:
+            d = self.drones[did]
+            if not d.mapping_active:
+                continue
+            d.mapping_active = False
+            d.mapping_done = True
+            d.mapping_goal = None
+            d.mapping_waypoints = []
+            d.mapping_wp_index = 0
+            d.mapping_plan_time = now
+            if d.role == "MAPPING":
+                d.role = self._idle_role(d)
+            d.last_lease_time = 0.0
+            released.append(did)
+            self._record_event(
+                "mapping", f"MAPPING: борт {did} снят с задачи ({reason})")
+            log.info("Mapping released for drone %d (%s)", did, reason)
+        return released
+
+    def stop_mapping(self, drone_ids: Optional[List[int]] = None,
+                     now: Optional[float] = None) -> List[int]:
+        return self.release_mapping(drone_ids, now, "stopped")
+
+    def update_mapping(self, now: Optional[float] = None) -> None:
+        """Keep MAPPING roles/waypoints fresh and advance on arrival."""
+        if now is None:
+            now = time.monotonic()
+        if bool(getattr(self.cfg, "mapping_mode", False)):
+            if not any(d.mapping_active for d in self.drones.values()):
+                available = [d.drone_id for d in self.mapping_available_drones(now)
+                             if not d.mapping_active]
+                if available:
+                    self.assign_mapping(available, now)
+        arrive = max(0.05, float(getattr(self.cfg, "map_mapping_arrive_m", 0.3)))
+        for did, d in list(self.drones.items()):
+            if not d.mapping_active:
+                continue
+            if d.last_packet_time:
+                age = now - d.last_packet_time
+                if age > self.cfg.drone_offline_timeout_s:
+                    self.release_mapping([did], now, "link_lost")
+                    continue
+            if not d.target_found:
+                d.role = "MAPPING"
+            if not d.mapping_waypoints:
+                self._plan_mapping_for_drone(d, now)
+            if self.map is not None and d.mapping_waypoints:
+                poses = self.map.poses()
+                pose = poses.get(did)
+                if pose is not None:
+                    while d.mapping_wp_index < len(d.mapping_waypoints):
+                        wx, wy = d.mapping_waypoints[d.mapping_wp_index]
+                        if math.hypot(pose[0] - wx, pose[1] - wy) <= arrive:
+                            d.mapping_wp_index += 1
+                        else:
+                            break
+                    if d.mapping_wp_index >= len(d.mapping_waypoints):
+                        self._plan_mapping_for_drone(d, now)
+                    else:
+                        d.mapping_goal = d.mapping_waypoints[d.mapping_wp_index]
+            elif d.mapping_waypoints:
+                d.mapping_goal = d.mapping_waypoints[
+                    min(d.mapping_wp_index, len(d.mapping_waypoints) - 1)]
+
+    def mapping_summary(self, now: Optional[float] = None) -> dict:
+        if now is None:
+            now = time.monotonic()
+        assigned = [d.drone_id for d in self.drones.values() if d.mapping_active]
+        map_info = self.map_summary(now) if self.map is not None else {}
+        return {
+            "enabled": bool(getattr(self.cfg, "mapping_mode", False)),
+            "active": bool(assigned),
+            "assigned_drones": assigned,
+            "map_percent": map_info.get("map_percent", 0.0),
+            "visible_percent": map_info.get("visible_percent", 0.0),
+            "visible_cells": map_info.get("visible_cells", 0),
+            "per_drone": {
+                str(did): {
+                    "goal": ([round(d.mapping_goal[0], 2),
+                              round(d.mapping_goal[1], 2)]
+                             if d.mapping_goal else None),
+                    "waypoints": [[round(x, 2), round(y, 2)]
+                                  for x, y in d.mapping_waypoints],
+                    "wp_index": int(d.mapping_wp_index),
+                }
+                for did, d in sorted(self.drones.items()) if d.mapping_active
+            },
+        }
 
     def drone_ids(self) -> List[int]:
         return sorted(self.drones.keys())
@@ -846,6 +1245,49 @@ class SwarmCoordinator:
                  else "RETURN_TO_CHARGE")
         return value
 
+    # ------------------------------------------------------------ dock nav
+    def _send_dock_nav(self, d: DroneState, now: float) -> None:
+        flags = SWARM_DOCK_NAV_FLAG_VALID | SWARM_DOCK_NAV_FLAG_COORDS_VALID
+        if bool(getattr(self.cfg, "dock_beacon_enabled", False)):
+            flags |= SWARM_DOCK_NAV_FLAG_BEACON_VALID
+        if int(getattr(self.cfg, "dock_charge_current_ma", 0)) > 0:
+            flags |= SWARM_DOCK_NAV_FLAG_CHARGING
+        if bool(getattr(self.cfg, "dock_full", False)):
+            flags |= SWARM_DOCK_NAV_FLAG_FULL
+        pkt = DockNavPacket(
+            drone_id=d.drone_id,
+            flags=flags,
+            dock_id=int(getattr(self.cfg, "dock_id", 1)) & 0xFF,
+            seq=d.dock_seq,
+            timestamp_ms=int(now * 1000.0) & 0xFFFFFFFF,
+            x_cm=max(-32768, min(32767,
+                                 int(getattr(self.cfg, "dock_x_cm", 0)))),
+            y_cm=max(-32768, min(32767,
+                                 int(getattr(self.cfg, "dock_y_cm", 0)))),
+            z_cm=max(-32768, min(32767,
+                                 int(getattr(self.cfg, "dock_z_cm", 0)))),
+            beacon_bearing_cdeg=max(
+                -32768, min(32767,
+                            int(getattr(self.cfg, "dock_beacon_bearing_cdeg", 0)))),
+            beacon_range_cm=max(
+                0, min(65535,
+                       int(getattr(self.cfg, "dock_beacon_range_cm",
+                                   SWARM_DOCK_RANGE_UNKNOWN)))),
+            beacon_rssi_dbm=0,
+            pad_radius_cm=max(
+                0, min(65535,
+                       int(getattr(self.cfg, "dock_pad_radius_cm", 35)))),
+            charge_voltage_mv=max(
+                0, min(65535,
+                       int(getattr(self.cfg, "dock_charge_voltage_mv", 0)))),
+            charge_current_ma=max(
+                0, min(65535,
+                       int(getattr(self.cfg, "dock_charge_current_ma", 0)))),
+        )
+        d.dock_seq = (d.dock_seq + 1) & 0xFFFF
+        d.last_dock_nav_time = now
+        self._send(d, pkt)
+
     # ------------------------------------------------------- mission lease
     def _send_mission_lease(self, d: DroneState, now: float) -> None:
         ids = sorted(self.drones.keys())
@@ -855,12 +1297,21 @@ class SwarmCoordinator:
         layer = (int(getattr(self.cfg, "altitude_layer_base_mm", 350)) +
                  (d.drone_id % 3) * int(getattr(self.cfg, "altitude_layer_step_mm", 150)))
         policy = self.battery_policy()
+        if d.recon_task_id is not None:
+            task_type = SWARM_LEASE_TASK_RECON
+            lease_flags = SWARM_LEASE_FLAG_ACTIVE
+        elif d.mapping_active:
+            task_type = SWARM_LEASE_TASK_PATROL
+            lease_flags = SWARM_LEASE_FLAG_ACTIVE
+        else:
+            task_type = SWARM_LEASE_TASK_ATTACK
+            lease_flags = SWARM_LEASE_FLAG_ATTACK_ONLY | SWARM_LEASE_FLAG_ACTIVE
         pkt = MissionLeasePacket(
             drone_id=d.drone_id,
-            task_type=SWARM_LEASE_TASK_ATTACK,
+            task_type=task_type,
             sector_id=d.drone_id,
             backup_sector_id=backup,
-            flags=SWARM_LEASE_FLAG_ATTACK_ONLY | SWARM_LEASE_FLAG_ACTIVE,
+            flags=lease_flags,
             epoch=d.lease_epoch,
             seq=d.lease_seq,
             altitude_layer_mm=max(0, min(65535, layer)),
@@ -1106,6 +1557,8 @@ class SwarmCoordinator:
 
     def _send_mission_target(self, d: DroneState, now: float) -> None:
         pkt = self.cfg.build_mission_target(d.drone_id)
+        if d.mapping_active:
+            pkt.flags |= TARGET_CFG_FLAG_MAPPING
         alert = self.shared_contact_active(now)
         if alert:
             # Keeps the CAM weapon alarm alive in phases that send no control.
@@ -1132,6 +1585,13 @@ class SwarmCoordinator:
                 continue
             if d.packets_age(now) > self.cfg.drone_offline_timeout_s:
                 continue
+
+            # Dock guidance/beacon (CAM forwards to FC UART 0x0F).
+            if bool(getattr(self.cfg, "dock_nav_enabled", True)):
+                period = float(getattr(self.cfg, "dock_nav_period_s", 0.5))
+                if (d.last_dock_nav_time == 0.0 or
+                        (now - d.last_dock_nav_time) >= period):
+                    self._send_dock_nav(d, now)
 
             # Mission Lease refresh (epoch/sector/altitude/TTL/policy).
             if bool(getattr(self.cfg, "mission_lease_enabled", True)):
@@ -1238,6 +1698,7 @@ class SwarmCoordinator:
                 "ip": d.ip,
                 "status": d.status_label(),
                 "phase": d.phase,
+                "role": d.role,
                 "battery_mv": d.battery_mv,
                 "battery_policy": self.battery_policy(),
                 "fps": round(d.fresh_video_fps(now), 1),
@@ -1260,11 +1721,31 @@ class SwarmCoordinator:
                     self.shared_contact_active(now) and
                     self.shared_contact_source == did),
                 "link_lost": did in self.lost_drones,
+                "recon": ({
+                    "task_id": int(d.recon_task_id),
+                    "target": [round(d.recon_target[0], 2),
+                               round(d.recon_target[1], 2)],
+                    "assigned_at": d.recon_assigned_at,
+                    "timeout_s": self._recon_timeout_s(),
+                    "remaining_s": round(max(
+                        0.0, d.recon_assigned_at + self._recon_timeout_s() - now), 2),
+                } if d.recon_task_id is not None and d.recon_target else None),
+                "mapping": ({
+                    "active": True,
+                    "goal": ([round(d.mapping_goal[0], 2),
+                              round(d.mapping_goal[1], 2)]
+                             if d.mapping_goal else None),
+                    "waypoints": [[round(x, 2), round(y, 2)]
+                                  for x, y in d.mapping_waypoints],
+                    "wp_index": int(d.mapping_wp_index),
+                    "started": d.mapping_started,
+                } if d.mapping_active else None),
                 "radar_intercept": (
                     {
                         "node_id": int(getattr(d.radar_intercept, "node_id", 0)),
                         "target_id": int(getattr(d.radar_intercept, "target_id", 0)),
                         "range_m": round(float(getattr(d.radar_intercept, "range_m", 0.0)), 2),
+                        "posts_used": int(getattr(d.radar_intercept, "posts_used", 1)),
                     } if self._radar_contact_active(d, now) else None),
                 "lease_epoch": int(d.lease_epoch),
                 "lease_altitude_mm": int(d.lease_altitude_mm),

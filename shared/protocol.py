@@ -39,6 +39,7 @@ SWARM_MAGIC_RADAR_STATUS = 0x53575253
 SWARM_MAGIC_RADAR_INTERCEPT = 0x53575249
 SWARM_MAGIC_MISSION_LEASE = 0x53574D4C
 SWARM_MAGIC_ASSESS = 0x53574153
+SWARM_MAGIC_DOCK_NAV = 0x5357444E
 
 SWARM_UDP_PORT_VIDEO = 5600
 SWARM_UDP_PORT_TELEM = 5601
@@ -81,6 +82,7 @@ SWARM_STATE_CALIBRATING = 5
 SWARM_STATE_AUTONOMOUS_SWARM = 6
 SWARM_STATE_EMERGENCY_LAND = 7
 SWARM_STATE_RETURN_TO_CHARGE = 8  # default low-battery policy
+SWARM_STATE_CHARGING = 9  # landed on dock, disarmed, battery charging
 SWARM_STATE_SERVER_GUIDED = SWARM_STATE_ARMED
 
 # Low-battery policy in the low bits of ControlPacket/MissionTargetPacket.reserved.
@@ -224,6 +226,7 @@ SWARM_UART_TYPE_RADAR_TRACK = 0x0B
 SWARM_UART_TYPE_RADAR_STATUS = 0x0C
 SWARM_UART_TYPE_RADAR_INTERCEPT = 0x0D
 SWARM_UART_TYPE_MISSION_LEASE = 0x0E
+SWARM_UART_TYPE_DOCK_NAV = 0x0F
 SWARM_UART_MAX_PAYLOAD = 128
 
 # ---------------------------------------------------------------------------
@@ -251,6 +254,7 @@ RADAR_STATUS_STRUCT = struct.Struct("<I8BHIiiHHBBhhIH")
 RADAR_INTERCEPT_STRUCT = struct.Struct("<I6BHIhhhhhHBBH")
 MISSION_LEASE_STRUCT = struct.Struct("<I6B5HIIBBH")
 ASSESS_STRUCT = struct.Struct("<IBBBBBBHIhhH4HBBH")
+DOCK_NAV_STRUCT = struct.Struct("<IBBBBHIhhhhHhHHhH")
 
 assert CONTROL_STRUCT.size == 24
 assert TELEMETRY_STRUCT.size == 86
@@ -272,6 +276,7 @@ assert RADAR_STATUS_STRUCT.size == 42
 assert RADAR_INTERCEPT_STRUCT.size == 32
 assert MISSION_LEASE_STRUCT.size == 32
 assert ASSESS_STRUCT.size == 34
+assert DOCK_NAV_STRUCT.size == 34
 
 
 def _make_crc_table() -> List[int]:
@@ -1303,6 +1308,89 @@ class MissionLeasePacket:
     @property
     def attack_only(self) -> bool:
         return bool(self.flags & SWARM_LEASE_FLAG_ATTACK_ONLY)
+
+
+# ---------------------------------------------------------------------------
+# DockNavPacket (34 bytes, CAM/dock link -> FC dock navigation/beacon/status)
+# ---------------------------------------------------------------------------
+
+SWARM_DOCK_NAV_FLAG_VALID = 0x01
+SWARM_DOCK_NAV_FLAG_COORDS_VALID = 0x02
+SWARM_DOCK_NAV_FLAG_BEACON_VALID = 0x04
+SWARM_DOCK_NAV_FLAG_LANDED = 0x08
+SWARM_DOCK_NAV_FLAG_CHARGING = 0x10
+SWARM_DOCK_NAV_FLAG_FULL = 0x20
+SWARM_DOCK_RANGE_UNKNOWN = 0xFFFF
+
+
+@dataclass
+class DockNavPacket:
+    magic: int = SWARM_MAGIC_DOCK_NAV
+    version: int = SWARM_VERSION
+    drone_id: int = SWARM_DRONE_ID_BROADCAST
+    flags: int = 0
+    dock_id: int = 0
+    seq: int = 0
+    timestamp_ms: int = 0
+    x_cm: int = 0
+    y_cm: int = 0
+    z_cm: int = 0
+    beacon_bearing_cdeg: int = 0
+    beacon_range_cm: int = SWARM_DOCK_RANGE_UNKNOWN
+    beacon_rssi_dbm: int = 0
+    pad_radius_cm: int = 0
+    charge_voltage_mv: int = 0
+    charge_current_ma: int = 0
+    crc16: int = 0
+
+    def _values(self) -> tuple:
+        return (
+            self.magic, self.version, self.drone_id, self.flags,
+            self.dock_id, self.seq, self.timestamp_ms,
+            self.x_cm, self.y_cm, self.z_cm,
+            self.beacon_bearing_cdeg, self.beacon_range_cm,
+            self.beacon_rssi_dbm, self.pad_radius_cm,
+            self.charge_voltage_mv, self.charge_current_ma, self.crc16,
+        )
+
+    def pack(self) -> bytes:
+        body = DOCK_NAV_STRUCT.pack(*self._values())
+        crc = crc16_ccitt(body[:-2])
+        return body[:-2] + struct.pack("<H", crc)
+
+    @classmethod
+    def unpack(cls, data: bytes) -> "DockNavPacket":
+        if len(data) != DOCK_NAV_STRUCT.size:
+            raise ValueError("DockNavPacket size != 34")
+        return cls(*DOCK_NAV_STRUCT.unpack(data))
+
+    def valid(self) -> bool:
+        body = DOCK_NAV_STRUCT.pack(*self._values())
+        return (
+            self.magic == SWARM_MAGIC_DOCK_NAV
+            and self.version == SWARM_VERSION
+            and self.crc16 == crc16_ccitt(body[:-2])
+        )
+
+    @property
+    def coords_valid(self) -> bool:
+        return bool(self.flags & SWARM_DOCK_NAV_FLAG_COORDS_VALID)
+
+    @property
+    def beacon_valid(self) -> bool:
+        return bool(self.flags & SWARM_DOCK_NAV_FLAG_BEACON_VALID)
+
+    @property
+    def landed(self) -> bool:
+        return bool(self.flags & SWARM_DOCK_NAV_FLAG_LANDED)
+
+    @property
+    def charging(self) -> bool:
+        return bool(self.flags & SWARM_DOCK_NAV_FLAG_CHARGING)
+
+    @property
+    def battery_full(self) -> bool:
+        return bool(self.flags & SWARM_DOCK_NAV_FLAG_FULL)
 
 
 # ---------------------------------------------------------------------------
