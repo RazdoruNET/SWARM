@@ -636,6 +636,8 @@ class WebConsole:
                 "force_autonomous": bool(getattr(d, "force_autonomous", False)),
                 "has_frame": did in frames and fresh_video,
                 "has_stale_frame": did in frames and not fresh_video,
+                "control_age_ms": (int(max(0.0, now - d.last_control_time) * 1000.0)
+                                   if getattr(d, "last_control_time", 0.0) else None),
             })
 
         self._update_target_points(coord, now)
