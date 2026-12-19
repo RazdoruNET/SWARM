@@ -17,6 +17,8 @@ for _p in (str(_SIM), str(_SHARED)):
         sys.path.insert(0, _p)
 
 from protocol import (  # noqa: E402
+    SWARM_BATTERY_POLICY_LAST_PASS,
+    SWARM_BATTERY_POLICY_RETURN_TO_CHARGE,
     SWARM_ROLE_AUTONOMOUS_SEARCH,
     SWARM_STATE_EMERGENCY_LAND,
 )
@@ -212,18 +214,44 @@ class ResilienceUnitTests(unittest.TestCase):
 
 
 class AttackFirstIntegrationTests(unittest.TestCase):
-    def test_low_battery_is_last_pass_not_rtb(self):
+    def test_low_battery_default_returns_to_charge(self):
         maze = FakeMaze()
         mind = _mind(maze, [], drone_ids=(1,), rtb_battery_mv=7250.0)
+        drone = FakeDrone(1, *maze.cell_center(0, 0)[:2])
+        drone.battery_mv = 7000
+        mind.update(1.0, 0.1, {1: drone}, None)
+        self.assertEqual(mind.mode[1], "RTB")
+        self.assertEqual(drone.autonomous_role, 8)  # SWARM_ROLE_AUTONOMOUS_RTB
+        self.assertIsNotNone(drone.training_target)
+        self.assertEqual(mind.stats["rtb"], 1)
+        mind.update(2.0, 0.1, {1: drone}, None)
+        self.assertEqual(mind.degradation_level(1),
+                         DegradationLevel.CRITICAL)
+        self.assertEqual(mind.mode[1], "RTB")
+        self.assertEqual(mind.stats["rtb"], 1)
+        self.assertFalse(mind.resilience.attack_continues(1))
+
+    def test_low_battery_at_home_enters_charge(self):
+        maze = FakeMaze()
+        mind = _mind(maze, [], drone_ids=(1,), rtb_battery_mv=7250.0,
+                     rtb_arrive_m=0.8)
+        home = maze.cell_center(1, 1)
+        drone = FakeDrone(1, *home[:2])
+        drone.battery_mv = 7000
+        mind.update(1.0, 0.1, {1: drone}, None)
+        self.assertEqual(mind.mode[1], "CHARGE")
+
+    def test_low_battery_operator_override_last_pass(self):
+        maze = FakeMaze()
+        mind = _mind(maze, [], drone_ids=(1,), rtb_battery_mv=7250.0,
+                     battery_policy=SWARM_BATTERY_POLICY_LAST_PASS)
         drone = FakeDrone(1, *maze.cell_center(1, 1)[:2])
         drone.battery_mv = 7000
         mind.update(1.0, 0.1, {1: drone}, None)
-        self.assertNotEqual(mind.mode[1], "RTB")
         self.assertEqual(mind.mode[1], "PATROL")
         mind.update(2.0, 0.1, {1: drone}, None)
         self.assertEqual(mind.degradation_level(1),
                          DegradationLevel.CRITICAL)
-        self.assertEqual(mind.mode[1], "PATROL")
         self.assertTrue(mind.resilience.attack_continues(1))
 
     def test_physical_failure_lands_only_then(self):
@@ -293,6 +321,24 @@ class AttackFirstIntegrationTests(unittest.TestCase):
         drone.altitude_layer_mm = 350
         mind.update(1.2, 0.1, {1: drone}, None)
         self.assertEqual(drone.altitude_layer_mm, 650)
+
+    def test_lease_battery_policy_override(self):
+        maze = FakeMaze()
+        mind = _mind(maze, [], drone_ids=(1,), rtb_battery_mv=7250.0)
+        lease = MissionLease("m1", 2, "assault", 1, 0, 0,
+                             battery_policy=SWARM_BATTERY_POLICY_LAST_PASS)
+        self.assertTrue(mind.accept_lease(lease, 1.0))
+        self.assertEqual(mind.battery_policy_for(1),
+                         SWARM_BATTERY_POLICY_LAST_PASS)
+        drone = FakeDrone(1, *maze.cell_center(1, 1)[:2])
+        drone.battery_mv = 7000
+        mind.update(1.2, 0.1, {1: drone}, None)
+        self.assertEqual(mind.mode[1], "PATROL")
+        self.assertTrue(mind.resilience.attack_continues(1))
+        # Invalid policy is rejected and does not advance the epoch.
+        bad = MissionLease("m1", 3, "assault", 1, 0, 0, battery_policy=99)
+        self.assertFalse(mind.accept_lease(bad, 2.0))
+        self.assertEqual(mind.resilience.lease_epoch(1), 2)
 
 
 if __name__ == "__main__":

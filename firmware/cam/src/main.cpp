@@ -831,6 +831,10 @@ static SwarmLocalState buildSwarmLocalState(bool server_fresh, bool autonomous,
     } else {
         s.role = det_fresh ? SWARM_ROLE_TRACK : SWARM_ROLE_SEARCH;
     }
+    if (!emergency && have_telem &&
+        telem.state == SWARM_STATE_RETURN_TO_CHARGE) {
+        s.role = SWARM_ROLE_RETURN;
+    }
     if (det_fresh) {
         s.beacon_flags |= BEACON_FLAG_TARGET_FOUND;
     }

@@ -60,6 +60,7 @@ from protocol import (
     SWARM_ROLE_AUTONOMOUS_RTB,
     SWARM_ROLE_AUTONOMOUS_SEARCH,
     SWARM_ROLE_AUTONOMOUS_TRACK,
+    SWARM_ROLE_RETURN,
     SWARM_ROLE_SEARCH,
     SWARM_ROLE_TRACK,
     SWARM_STATE_ARMED,
@@ -68,6 +69,7 @@ from protocol import (
     SWARM_STATE_EMERGENCY_LAND,
     SWARM_STATE_ERROR,
     SWARM_STATE_FS_DESCEND,
+    SWARM_STATE_RETURN_TO_CHARGE,
     SWARM_STATE_FS_DISARM,
     SWARM_STATE_SERVER_GUIDED,
     SWARM_TARGET_NONE,
@@ -75,6 +77,7 @@ from protocol import (
     SWARM_TOF_DOWN,
     SWARM_TOF_FRONT,
     SWARM_TOF_LEFT,
+    SWARM_BATTERY_POLICY_RETURN_TO_CHARGE,
     SWARM_TOF_NONE,
     SWARM_TOF_REAR,
     SWARM_TOF_RIGHT,
@@ -136,6 +139,7 @@ FULL_LOSS_EMERGENCY_MS = 2000.0
 DEAD_HAND_MS = 1000.0
 ARM_PACKETS_REQUIRED = 10
 BATTERY_CRITICAL_MV = 6000
+BATTERY_RETURN_MV = 7250        # default low-battery return-to-charge threshold
 BATTERY_FULL_MV = 8400          # 2S LiPo
 BATTERY_CAPACITY_MAH = 850.0
 
@@ -693,6 +697,8 @@ class VirtualDrone:
         self.white_flag = WhiteFlagDetection()
         self.dead_hand = False
         self.dead_hand_since = 0.0
+        self.battery_policy = SWARM_BATTERY_POLICY_RETURN_TO_CHARGE
+        self.charging = False
         self.autonomous_role = SWARM_ROLE_AUTONOMOUS_SEARCH
         # Mixed-role swarm: 'ram', 'pyro' or 'scout'.
         self.swarm_role = "ram"
@@ -849,6 +855,7 @@ class VirtualDrone:
             if pkt.drone_id not in (self.drone_id, 0xFF):
                 return
             self.server_ctrl = pkt
+            self.battery_policy = int(pkt.battery_policy)
             self.last_control_rx_time = recv_time
             self.last_server_time = recv_time
             self.last_control_server_ts_ms = pkt.timestamp_ms
@@ -904,7 +911,9 @@ class VirtualDrone:
         local_det = self.detection.found and (self.detection.timestamp >= now)
         target_found = self.target_found_flag or self.detection.found
         status = SWARM_ROLE_SEARCH
-        if self.state == SWARM_STATE_AUTONOMOUS_SWARM:
+        if self.state == SWARM_STATE_RETURN_TO_CHARGE:
+            status = SWARM_ROLE_RETURN
+        elif self.state == SWARM_STATE_AUTONOMOUS_SWARM:
             status = SWARM_ROLE_AUTONOMOUS_TRACK if self.local_guidance else SWARM_ROLE_AUTONOMOUS_SEARCH
         elif target_found:
             status = SWARM_ROLE_TRACK
@@ -947,6 +956,7 @@ class VirtualDrone:
             "relay_chain": bool(self.relay_chain_active),
             "ir_fallback": bool(self.ir_fallback_active),
             "dead_hand": bool(self.dead_hand),
+            "charging": bool(self.charging),
             "telemetry_bytes": self.last_telemetry_bytes,
             "cam_status_bytes": self.last_cam_status_bytes,
         }
@@ -1382,6 +1392,42 @@ class VirtualDrone:
         t = self._now if now is None else now
         return t < self.evading_until
 
+    def _return_home_guidance(self, dt: float) -> Tuple[float, float, float, float]:
+        """Autopilot to the launch/charge pad (home position recorded at start)."""
+        dx = self.home_pos[0] - self.position[0]
+        dy = self.home_pos[1] - self.position[1]
+        dist = math.hypot(dx, dy)
+        yaw_des = math.degrees(math.atan2(-dy, dx))
+        yaw_err = _wrap_deg(yaw_des - self.yaw_cw_deg)
+        vel = self.velocity
+        if dist > 0.7:
+            yaw_sp = _clamp(yaw_err * 1.8, -55.0, 55.0)
+        else:
+            yaw_sp = 0.0
+        kp, kd, vmax = 2.2, 1.0, 1.2
+        vdx = kp * dx - kd * vel[0]
+        vdy = kp * dy - kd * vel[1]
+        spd = math.hypot(vdx, vdy)
+        if spd > vmax:
+            vdx *= vmax / spd
+            vdy *= vmax / spd
+        v_fwd = vdx * self.forward[0] + vdy * self.forward[1]
+        v_right = -(vdx * self.left[0] + vdy * self.left[1])
+        pitch_sp = _clamp(-v_fwd * 9.0, -14.0, 14.0)
+        roll_sp = _clamp(v_right * 9.0, -14.0, 14.0)
+        front = self.tof_mm[SWARM_TOF_FRONT]
+        if (front != SWARM_TOF_NONE and float(front) < 380.0 and
+                (self.velocity[0] * self.forward[0] +
+                 self.velocity[1] * self.forward[1]) > 0.25):
+            left = self.tof_mm[SWARM_TOF_LEFT]
+            right = self.tof_mm[SWARM_TOF_RIGHT]
+            lv = 4000.0 if left == SWARM_TOF_NONE else float(left)
+            rv = 4000.0 if right == SWARM_TOF_NONE else float(right)
+            pitch_sp = max(pitch_sp, 4.0)
+            yaw_sp = -70.0 if lv >= rv else 70.0
+        throttle_cmd = self._autonomous_altitude_throttle(dt, 500.0)
+        return roll_sp, pitch_sp, yaw_sp, throttle_cmd
+
     def _training_guidance(self, dt: float, target: Tuple[float, float, float]
                            ) -> Tuple[float, float, float, float]:
         """Velocity/waypoint autopilot used by the mannequin training scenario."""
@@ -1532,6 +1578,8 @@ class VirtualDrone:
         estop_cmd = server_fresh and (self.server_ctrl.flags & CTRL_FLAG_ESTOP) != 0
         battery_critical = (self.battery_mv > 0 and
                             self.battery_mv < BATTERY_CRITICAL_MV)
+        battery_return = (self.battery_mv > 0 and
+                          self.battery_mv <= BATTERY_RETURN_MV)
         tof_all_fresh = True  # simulator sensors are always present/valid
 
         roll_cdeg, pitch_cdeg, _bumper_emergency, floor_guard = self._compute_bumper()
@@ -1555,7 +1603,7 @@ class VirtualDrone:
             motors_active = False
             if (tof_all_fresh and self.arm_count >= ARM_PACKETS_REQUIRED and
                     self.have_server and server_fresh and not estop_cmd and
-                    not battery_critical):
+                    not battery_return):
                 self.state = SWARM_STATE_ARMED
                 self.mixer.reset()
                 self.state_enter_time = now
@@ -1567,6 +1615,11 @@ class VirtualDrone:
                 self.await_arm_release = True
                 self.state_enter_time = now
                 motors_active = False
+            elif (battery_return and
+                  self.battery_policy == SWARM_BATTERY_POLICY_RETURN_TO_CHARGE):
+                self.state = SWARM_STATE_RETURN_TO_CHARGE
+                self.nav.reset()
+                self.state_enter_time = now
             elif battery_critical:
                 self.state = SWARM_STATE_EMERGENCY_LAND
                 self.emerg_start = now
@@ -1607,6 +1660,11 @@ class VirtualDrone:
                 self.await_arm_release = True
                 self.state_enter_time = now
                 motors_active = False
+            elif (battery_return and
+                  self.battery_policy == SWARM_BATTERY_POLICY_RETURN_TO_CHARGE):
+                self.state = SWARM_STATE_RETURN_TO_CHARGE
+                self.nav.reset()
+                self.state_enter_time = now
             elif battery_critical or (self.strict_failsafe and full_loss):
                 self.state = SWARM_STATE_EMERGENCY_LAND
                 self.emerg_start = now
@@ -1709,6 +1767,48 @@ class VirtualDrone:
                         self.pitch_rate_dps, self.yaw_rate_dps,
                         pitch_limit=(ATTACK_SPRINT_ANGLE_DEG if sprint
                                      else MAX_ANGLE_SETPOINT_DEG))
+
+        elif self.state == SWARM_STATE_RETURN_TO_CHARGE:
+            motors_active = True
+            dx = self.home_pos[0] - self.position[0]
+            dy = self.home_pos[1] - self.position[1]
+            dist_home = math.hypot(dx, dy)
+            down = self.tof_mm[SWARM_TOF_DOWN]
+            if dist_home <= 0.35:
+                if (down != SWARM_TOF_NONE and down < 80) or \
+                        (now - self.state_enter_time) > 4.0:
+                    self.state = SWARM_STATE_FS_DISARM
+                    self.arm_count = 0
+                    self.await_arm_release = True
+                    self.charging = True
+                    self.state_enter_time = now
+                    motors_active = False
+                else:
+                    if self.emerg_throttle <= 0.0:
+                        self.emerg_throttle = max(self.active_throttle,
+                                                  float(MOTOR_IDLE))
+                    self.emerg_throttle = max(
+                        float(MOTOR_IDLE),
+                        self.emerg_throttle - 180.0 * dt)
+                    self.active_throttle = self.emerg_throttle
+                    motors_target = self.mixer.update(
+                        dt, True, True, self.emerg_throttle, 0.0, 0.0, 0.0,
+                        self.roll_deg, self.pitch_deg, self.roll_rate_dps,
+                        self.pitch_rate_dps, self.yaw_rate_dps)
+            else:
+                roll_sp, pitch_sp, yaw_sp, throttle_cmd = \
+                    self._return_home_guidance(dt)
+                roll_sp, pitch_sp = add_bumper(True, roll_sp, pitch_sp)
+                if floor_guard and throttle_cmd < FLOOR_GUARD_THROTTLE:
+                    throttle_cmd = FLOOR_GUARD_THROTTLE
+                roll_sp, pitch_sp = self._apply_neighbor_avoidance(
+                    radio, now, True, roll_sp, pitch_sp,
+                    self.roll_deg, self.pitch_deg)
+                self.active_throttle = throttle_cmd
+                motors_target = self.mixer.update(
+                    dt, True, True, throttle_cmd, roll_sp, pitch_sp, yaw_sp,
+                    self.roll_deg, self.pitch_deg, self.roll_rate_dps,
+                    self.pitch_rate_dps, self.yaw_rate_dps)
 
         elif self.state in (SWARM_STATE_EMERGENCY_LAND, SWARM_STATE_FS_DESCEND):
             motors_active = True
@@ -1948,6 +2048,8 @@ class VirtualDrone:
         self.cqb_tactic = ""
         self.dead_hand = False
         self.dead_hand_since = 0.0
+        self.battery_policy = SWARM_BATTERY_POLICY_RETURN_TO_CHARGE
+        self.charging = False
         self.autonomous_role = SWARM_ROLE_AUTONOMOUS_SEARCH
         self.ir_fallback_active = False
         self.wall_touches = 0
@@ -1955,6 +2057,8 @@ class VirtualDrone:
         self.touching_wall = False
         self.battery_used_mah = 0.0
         self.battery_mv = self.battery_full_mv
+        self.battery_policy = SWARM_BATTERY_POLICY_RETURN_TO_CHARGE
+        self.charging = False
         self.last_tof_time = -1e9
         self.last_control_latency_ms = 0.0
         self.payload_run = False
@@ -2100,6 +2204,8 @@ class VirtualDrone:
     def clear_dead_hand(self, now: float) -> None:
         self.dead_hand = False
         self.dead_hand_since = 0.0
+        self.battery_policy = SWARM_BATTERY_POLICY_RETURN_TO_CHARGE
+        self.charging = False
         self.autonomous_role = SWARM_ROLE_AUTONOMOUS_SEARCH
 
     def force_autonomous(self, now: float) -> None:

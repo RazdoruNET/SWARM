@@ -18,7 +18,7 @@
 
 **ПАК «Периметр» — стационарная установка в составе «матки»/места оператора:**
 
-[Состав ПАК](#perimeter) · [«Матка» и место оператора](#operator) · [Веб-консоль](#web-console) · [Wi-Fi CSI](#wifi-csi) · [Радарный канал 60 ГГц](./docs/RADAR_UPGRADE.md) · [Магнитно-индуктивный «Периметр»](./docs/MAG_PERIMETER.md) · [Скриншоты](#screenshots)
+[Состав ПАК](#perimeter) · [«Матка» и место оператора](#operator) · [Веб-консоль](#web-console) · [Wi-Fi CSI](#wifi-csi) · [Радарный канал 60 ГГц](./docs/RADAR_UPGRADE.md) · [Магнитно-индуктивный «Периметр»](./docs/MAG_PERIMETER.md) · [Скриншоты](#screenshots) · [Соответствие сайту](./docs/SITE_COVERAGE_MATRIX.md) · [Техдолг](./docs/TECH_DEBT.md)
 
 **ПАК «Рой» — микро-БПЛА:**
 
@@ -305,7 +305,7 @@ M4 (RL, CW)  = T + roll + pitch - yaw
 | Сервер → CAM (управление) | Wi-Fi UDP, порт **5602** | `ControlPacket` (24 байта), `CamConfigPacket` | 30–60 Гц | 1–4 мс |
 | Борт ↔ Борт (рой) | **ESP-NOW**, 2.4 ГГц, фиксированный канал AP | `SwarmBeaconPacket`, `SwarmRelayPacket` | маяки 10–20 Гц, ретрансляция по событию | < 3 мс на хоп |
 | Борт ↔ Борт (резерв) | **ИК-приёмопередатчик** (IrDA, UART2 57600), автоматически при подавлении 2.4 ГГц | `SwarmIrFrame` → `SwarmBeaconPacket` / `SwarmMissionPacket` | маяки 350 мс, миссии 700 мс | ~10–30 мс на кадр |
-| Сервер ↔ Рой | Wi-Fi UDP + ESP-NOW multi-hop | адресные/широковещательные `ControlPacket` | 30–60 Гц | 3–8 мс (1–2 хопа) |
+| Сервер ↔ Рой | Wi-Fi UDP + ESP-NOW multi-hop | адресные/широковещательные `ControlPacket` | 30–60 Гц | до 3 хопов (`SWARM_RELAY_DEFAULT_TTL = 3`) |
 
 Порты UDP задаются в одном месте (общий заголовок `swarm_protocol.h`): `5600/5601/5602/5603`. Сервер слушает 5600/5601/5603 и шлёт на 5602. IP бортов назначаются DHCP с резервированием по MAC; IP сервера фиксирован `192.168.0.216`.
 
@@ -448,6 +448,8 @@ M4 (RL, CW)  = T + roll + pitch - yaw
 | Взведение | Только при `ARM` в ≥ 10 последовательных пакетах, `throttle < 50`, успешной калибровке IMU, свежих ToF; после failsafe требуется явный цикл ARM: 0 → 1 |
 | Зависание `fc_loop` | `watchdog` (50 мс) + TWDT → сброс MCU / принудительный safe-state ESC |
 
+**Политика низкого заряда.** По умолчанию борт уходит в `RETURN_TO_CHARGE` (возврат на зарядную площадку/док; в SITL — к точке старта). Оператор может выбрать `LAST_PASS` («последний заход»). Политика передаётся в `ControlPacket.reserved[1:0]` и `MissionTargetPacket.reserved[1:0]`, отображается в веб-консоли (`BAT: RETURN` / `BAT: LAST PASS`) и проверяется в `tests/server/test_battery_policy.py`, `tests/test_protocol_policy.py`, `tests/sim/test_resilient_tasking.py`.
+
 Failsafe — **latching**: автоматического возврата в `ARMED` без явного ARM от оператора/сервера нет.
 
 ### 5.5 Режим стендовых испытаний (Bench Test Mode)
@@ -589,6 +591,7 @@ Failsafe — **latching**: автоматического возврата в `A
 #define SWARM_STATE_FS_DESCEND 2
 #define SWARM_STATE_FS_DISARM  3
 #define SWARM_STATE_ERROR      4
+#define SWARM_STATE_RETURN_TO_CHARGE 8   /* политика батареи по умолчанию */
 
 #define CTRL_FLAG_ARM          0x01
 #define CTRL_FLAG_ANGLE_MODE   0x02

@@ -28,7 +28,7 @@ flowchart LR
     subgraph SIM["sim/ — цифровой двойник роя"]
         RUN["sim_runner.py<br/>цикл 100 Гц, HUD, клавиши B/T/R/C, метрики CSV"]
         VD["virtual_drone.py<br/>VirtualDrone × N<br/>PyBullet rigid body + PID/mixer<br/>5×VL53L1X rayTestBatch<br/>OV2640 render_fpv + HSV detector"]
-        RAD["swarm_radio.py<br/>ESP-NOW 15 Гц, RSSI path-loss<br/>Mission/Beacon/Relay TTL=2"]
+        RAD["swarm_radio.py<br/>ESP-NOW 15 Гц, RSSI path-loss<br/>Mission/Beacon/Relay TTL=3"]
         MAZE["maze_builder.py<br/>labyrinth_1..3 / testing_arena<br/>комнаты, коридоры, цель"]
         BR["sim_net_bridge.py<br/>UDP-роутер 5602 → localhost:5610+i<br/>JPEG chunking 1400 Б"]
     end
@@ -731,8 +731,8 @@ altitude_layer_mm = 350 + (drone_id % 3) * 150
 **Ретрансляция (SwarmRelayPacket):**
 
 - `SwarmRadio` строит граф достижимости по `_link_ok` (порог `range_m = 8.0 м`, RSSI > −92 дБм, модель `RSSI = −42 − 10·n·log10(d)`, `n = 2.2`, шум σ=1.5 дБм).
-- BFS с `TTL = SWARM_RELAY_DEFAULT_TTL = 2`; выбирается наиболее далёкий достижимый шлюз; пакет `pack_relay(kind, origin, msg_id, payload, relay_id=gateway, ttl=max_ttl−hops, hops)`. Телеметрия/статус камеры уходят в 5601 как relay; в консоли видно `relay orig/fwd/max_hops`.
-- Сценарий «тупик»: поместите дрон за пределы прямого радиуса, но с цепочкой соседей (например, `--espnow-range 4.0`, 3–5 дронов в лабиринте) — трафик должен доходить по 2 хопам.
+- BFS с `TTL = SWARM_RELAY_DEFAULT_TTL = 3`; выбирается наиболее далёкий достижимый шлюз; пакет `pack_relay(kind, origin, msg_id, payload, relay_id=gateway, ttl=max_ttl−hops, hops)`. Телеметрия/статус камеры уходят в 5601 как relay; в консоли видно `relay orig/fwd/max_hops`.
+- Сценарий «тупик»: поместите дрон за пределы прямого радиуса, но с цепочкой соседей (например, `--espnow-range 4.0`, 3–5 дронов в лабиринте) — трафик должен доходить до 3 хопов (проверяется `tests/sim/test_relay_hops.py`).
 
 **Процедура теста:**
 

@@ -55,7 +55,13 @@
 #define ARM_PACKETS_REQUIRED            10
 #define BENCH_CMD_TIMEOUT_MS            2000u
 #define BENCH_RAMP_UNITS_PER_S          800.0f
-#define BATTERY_CRITICAL_MV             6000u    /* TBD: depends on 2S/3S */
+/* 4S LiPo defaults (override with build_flags for another pack). */
+#ifndef BATTERY_RETURN_MV
+#define BATTERY_RETURN_MV               13600u   /* default return-to-charge */
+#endif
+#ifndef BATTERY_CRITICAL_MV
+#define BATTERY_CRITICAL_MV             13200u   /* emergency threshold */
+#endif
 #define BATTERY_DIVIDER_RATIO           3.0f     /* TBD: set to PCB divider */
 
 /* -------------------------------------------------------------------------- */
@@ -93,6 +99,7 @@ static bool g_tof_any_fresh = false;
 static uint8_t g_tof_fresh_count = 0;
 
 static volatile uint16_t g_battery_mv = 0;
+static volatile uint8_t g_battery_policy = SWARM_BATTERY_POLICY_RETURN_TO_CHARGE;
 static volatile bool g_target_found = false;
 static volatile uint16_t g_altitude_layer_mm = 0;
 static volatile uint32_t g_last_swarm_ms = 0;
@@ -521,6 +528,7 @@ static void fcTaskLoop(void *arg) {
                 server_ctrl = rx.pkt;
                 have_server = true;
                 last_server_ms = rx.rx_ms;
+                g_battery_policy = swarm_battery_policy_from_control(&rx.pkt);
                 if (await_arm_release) {
                     if ((rx.pkt.flags & CTRL_FLAG_ARM) == 0) {
                         await_arm_release = false;
@@ -589,8 +597,11 @@ static void fcTaskLoop(void *arg) {
 
         const uint16_t battery_mv = g_battery_mv;
         const bool battery_valid = battery_mv >= 1500u;
+        const bool battery_return = battery_valid &&
+                                    (battery_mv <= BATTERY_RETURN_MV);
         const bool battery_critical = battery_valid &&
                                       (battery_mv < BATTERY_CRITICAL_MV);
+        const uint8_t battery_policy = g_battery_policy;
 
         const bool estop_cmd =
             (server_fresh && (server_ctrl.flags & CTRL_FLAG_ESTOP) != 0) ||
@@ -700,7 +711,7 @@ static void fcTaskLoop(void *arg) {
                              att, motors);
                 used_mixer_update = true;
                 if (imu_ok && tof_all_fresh_now && arm_count >= ARM_PACKETS_REQUIRED &&
-                    have_server && server_fresh && !estop_cmd && !battery_critical) {
+                    have_server && server_fresh && !estop_cmd && !battery_return) {
                     state = SWARM_STATE_SERVER_GUIDED;
                     mixer.reset();
                     Serial.println("[FC] ARM -> SERVER_GUIDED");
@@ -718,6 +729,15 @@ static void fcTaskLoop(void *arg) {
                     arm_count = 0;
                     await_arm_release = true;
                     Serial.println("[FC] ESTOP -> FS_DISARM");
+                    break;
+                }
+                if (battery_return &&
+                    battery_policy == SWARM_BATTERY_POLICY_RETURN_TO_CHARGE) {
+                    state = SWARM_STATE_RETURN_TO_CHARGE;
+                    emerg_start_ms = now;
+                    emerg_throttle = active_throttle > (float)MOTOR_IDLE
+                                         ? active_throttle : (float)MOTOR_IDLE;
+                    Serial.println("[FC] low battery -> RETURN_TO_CHARGE");
                     break;
                 }
                 if (battery_critical) {
@@ -787,6 +807,15 @@ static void fcTaskLoop(void *arg) {
                     arm_count = 0;
                     await_arm_release = true;
                     Serial.println("[FC] ESTOP -> FS_DISARM");
+                    break;
+                }
+                if (battery_return &&
+                    battery_policy == SWARM_BATTERY_POLICY_RETURN_TO_CHARGE) {
+                    state = SWARM_STATE_RETURN_TO_CHARGE;
+                    emerg_start_ms = now;
+                    emerg_throttle = active_throttle > (float)MOTOR_IDLE
+                                         ? active_throttle : (float)MOTOR_IDLE;
+                    Serial.println("[FC] low battery -> RETURN_TO_CHARGE");
                     break;
                 }
                 if (battery_critical || full_loss) {
@@ -873,6 +902,57 @@ static void fcTaskLoop(void *arg) {
                 mixer.update(FC_LOOP_DT, true, angle_mode, throttle_cmd,
                              roll_sp, pitch_sp, yaw_sp, att, motors);
                 used_mixer_update = true;
+                break;
+            }
+
+            case SWARM_STATE_RETURN_TO_CHARGE: {
+                if (!imu_ok) {
+                    state = SWARM_STATE_ERROR;
+                    Serial.println("[FC] ERROR: IMU lost during return");
+                    break;
+                }
+                if (estop_cmd) {
+                    state = SWARM_STATE_FS_DISARM;
+                    arm_count = 0;
+                    await_arm_release = true;
+                    break;
+                }
+                /* Operator changed the policy back to LAST_PASS: resume the
+                 * mission while the server is guiding again. */
+                if (server_fresh && battery_policy == SWARM_BATTERY_POLICY_LAST_PASS &&
+                    (server_ctrl.flags & CTRL_FLAG_ARM) != 0) {
+                    state = SWARM_STATE_SERVER_GUIDED;
+                    Serial.println("[FC] RETURN cancelled -> SERVER_GUIDED");
+                    break;
+                }
+                /* Dock localisation is still a separate hardware item; until
+                 * it is fitted this state performs a controlled descent at the
+                 * current point instead of an uncontrolled failsafe drop. */
+                const uint16_t down = tof_dist[SWARM_TOF_DOWN];
+                if (down != SWARM_TOF_NONE && down < 80u) {
+                    state = SWARM_STATE_FS_DISARM;
+                    arm_count = 0;
+                    await_arm_release = true;
+                    active_throttle = 0.0f;
+                    Serial.println("[FC] return-to-charge landed -> FS_DISARM");
+                    break;
+                }
+                emerg_throttle -= EMERGENCY_DESCEND_RATE * FC_LOOP_DT;
+                if (emerg_throttle < (float)MOTOR_IDLE) {
+                    emerg_throttle = (float)MOTOR_IDLE;
+                }
+                active_throttle = emerg_throttle;
+                mixer.update(FC_LOOP_DT, true, true,
+                             (uint16_t)(emerg_throttle + 0.5f),
+                             0.0f, 0.0f, 0.0f, att, motors);
+                used_mixer_update = true;
+                if ((uint32_t)(now - emerg_start_ms) > EMERGENCY_LAND_TIMEOUT_MS) {
+                    state = SWARM_STATE_FS_DISARM;
+                    arm_count = 0;
+                    await_arm_release = true;
+                    active_throttle = 0.0f;
+                    Serial.println("[FC] return timeout -> FS_DISARM");
+                }
                 break;
             }
 
