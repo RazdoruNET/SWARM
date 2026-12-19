@@ -55,6 +55,7 @@ class WebConsoleStateTests(unittest.TestCase):
         d.yaw_deg = 90.0
         d.video_fps = 12.5
         d.last_packet_time = time.monotonic()
+        d.last_video_time = d.last_packet_time
         self.frames = {1: object()}
         self.console = WebConsole(self.cfg, self.coord, _FakeSensing(),
                                   frames_getter=lambda: self.frames)

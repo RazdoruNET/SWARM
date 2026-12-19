@@ -279,6 +279,11 @@ class WebConsole:
         if frame is None:
             await self._send_json(writer, {"error": "no frame"}, status=404)
             return
+        d = self.coordinator.drones.get(drone_id)
+        now = time.monotonic()
+        if d is not None and d.last_video_time > 0.0 and not d.has_fresh_video(now):
+            await self._send_json(writer, {"error": "stale frame"}, status=404)
+            return
         cached = self._jpeg_cache.get(drone_id)
         data: Optional[bytes]
         if cached is not None and cached[0] is frame:
@@ -472,6 +477,7 @@ class WebConsole:
             if d.altitude_m is not None and d.altitude_m >= 0.0:
                 alt = round(float(d.altitude_m), 3)
             det = d.detection
+            fresh_video = d.has_fresh_video(now)
             drones.append({
                 "drone_id": did,
                 "ip": d.ip,
@@ -485,7 +491,7 @@ class WebConsole:
                 "altitude_m": alt,
                 "link_age_ms": int(age * 1000.0) if age is not None else None,
                 "last_packet_age_s": round(age, 3) if age is not None else None,
-                "video_fps": round(float(d.video_fps), 1),
+                "video_fps": round(d.fresh_video_fps(now), 1),
                 "tof_mm": [int(v) for v in d.dist_mm],
                 "target_found": bool(d.target_found),
                 "detection_confidence": round(float(getattr(det, "confidence", 0.0)), 3),
@@ -496,7 +502,7 @@ class WebConsole:
                 "estop": bool(getattr(d, "estop_hold", False) or
                               getattr(d, "estop_pulse_left", 0) > 0),
                 "force_autonomous": bool(getattr(d, "force_autonomous", False)),
-                "has_frame": did in frames,
+                "has_frame": did in frames and fresh_video,
             })
 
         map_data = {"enabled": False, "cell_m": None, "cells": [],

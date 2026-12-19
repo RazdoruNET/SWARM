@@ -121,6 +121,16 @@ class DroneState:
     video_fps: float = 0.0
     _frame_times: Deque[float] = field(default_factory=deque)
 
+    def fresh_video_fps(self, now: float, timeout_s: float = 2.5) -> float:
+        """FPS to display: zero when the video stream has gone stale."""
+        if self.last_video_time <= 0.0 or (now - self.last_video_time) > timeout_s:
+            return 0.0
+        return float(self.video_fps)
+
+    def has_fresh_video(self, now: float, timeout_s: float = 2.5) -> bool:
+        return (self.last_video_time > 0.0 and
+                (now - self.last_video_time) <= timeout_s)
+
     detection: TargetDetection = field(default_factory=TargetDetection)
     detection_time: float = 0.0
     target_found: bool = False
@@ -273,7 +283,10 @@ class SwarmCoordinator:
             d._frame_times.popleft()
         if len(d._frame_times) >= 2:
             span = now - d._frame_times[0]
-            d.video_fps = (len(d._frame_times) - 1) / span if span > 0.0 else 0.0
+            # Ignore tiny bursts (e.g. queued frames arriving together) so
+            # the UI does not show an absurd FPS spike; cameras cap at 30.
+            if span >= 0.25:
+                d.video_fps = min(30.0, (len(d._frame_times) - 1) / span)
         return d
 
     def update_detection(self, drone_id: int, det: TargetDetection, now: float) -> None:
@@ -882,7 +895,7 @@ class SwarmCoordinator:
                 "status": d.status_label(),
                 "phase": d.phase,
                 "battery_mv": d.battery_mv,
-                "fps": round(d.video_fps, 1),
+                "fps": round(d.fresh_video_fps(now), 1),
                 "link_age_ms": int(max(0.0, (now - d.last_packet_time) * 1000.0))
                 if d.last_packet_time else 999999,
                 "tracking": did == self.active_tracker_id,

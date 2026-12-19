@@ -89,7 +89,9 @@
 #define CAM_TASK_CAMERA_PRIO        6
 
 /* Network timing */
-#define CAM_SERVER_LOSS_TIMEOUT_MS  200u
+/* Camera mode hysteresis: tolerate Wi-Fi jitter without re-initialising the
+ * camera (repeated deinit/init fragments PSRAM DMA buffers and kills video). */
+#define CAM_SERVER_LOSS_TIMEOUT_MS  1000u
 #define CAM_BEACON_PERIOD_MS        66u     /* ~15 Hz */
 #define CAM_MISSION_TX_PERIOD_MS    200u    /* 5 Hz in autonomous mode */
 #define CAM_CAM_STATUS_PERIOD_MS    1000u
