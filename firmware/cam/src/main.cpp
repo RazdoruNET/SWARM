@@ -1071,6 +1071,16 @@ static void netTaskLoop(void *arg) {
                 }
             }
         }
+        {
+            static uint32_t last_csi_log_ms = 0;
+            if ((uint32_t)(now - last_csi_log_ms) >= 5000u) {
+                last_csi_log_ms = now;
+                Serial.printf("[CSI] rx=%u probes=%u drop=%u\n",
+                              (unsigned)wifi_csi.rxCount(),
+                              (unsigned)wifi_csi.txProbes(),
+                              (unsigned)wifi_csi.droppedCount());
+            }
+        }
 #endif
 
         /* ---- LED status ---- */

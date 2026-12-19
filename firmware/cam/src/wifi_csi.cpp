@@ -97,9 +97,10 @@ void WifiCsi::handleCsi(wifi_csi_info_t *info) {
     if (info == nullptr || info->buf == nullptr || info->len < 2) {
         return;
     }
-    if (swarm_ == nullptr || !swarm_->isSwarmMac(info->mac)) {
-        return;
-    }
+    /* Capture CSI from any transmitter, not only known swarm peers: a lone
+     * node still receives 802.11 data/beacon frames from its AP, which is
+     * enough for motion/presence sensing. The server keys links by
+     * (rx drone_id, tx_mac) so AP and peer links stay separate. */
     uint32_t n = (uint32_t)info->len / 2u;
     if (n > SWARM_CSI_MAX_SUBCARRIERS) {
         n = SWARM_CSI_MAX_SUBCARRIERS;

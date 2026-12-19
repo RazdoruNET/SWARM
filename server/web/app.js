@@ -353,6 +353,7 @@
     const stats = [
       `линков: <b>${summary.links ?? 0}</b>`,
       `активных: <b>${summary.active_links ?? 0}</b>`,
+      `пакетов: <b>${summary.packets ?? 0}</b>`,
       `score: <b>${Number(summary.max_score ?? 0).toFixed(3)}</b> / ${Number(summary.threshold ?? 0).toFixed(2)}`,
     ];
     $("csi-stats").innerHTML = stats

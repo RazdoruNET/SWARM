@@ -267,6 +267,8 @@ class WifiSensingEngine:
                 age = 0.0
         return {
             "enabled": self.enabled,
+            "packets": self.packets,
+            "bad_packets": self.bad_packets,
             "links": len(self.links),
             "active_links": active_links,
             "motion": self.motion,
