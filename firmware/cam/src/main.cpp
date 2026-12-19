@@ -846,6 +846,15 @@ static void netTaskLoop(void *arg) {
                 TelemetryPacket telem;
                 memcpy(&telem, uart_msg.payload, sizeof(telem));
                 if (swarm_validate_telemetry(&telem)) {
+                    /* The CAM is the network identity of the unit (its STA
+                     * MAC gives Drone_ID); the FC has its own chip MAC, so
+                     * stamp the unit's ID and refresh the CRC before the
+                     * telemetry is stored or forwarded to the server. */
+                    if (telem.drone_id != g_drone_id) {
+                        telem.drone_id = g_drone_id;
+                        telem.crc16 = swarm_crc16_prefix(
+                            &telem, offsetof(TelemetryPacket, crc16));
+                    }
                     taskENTER_CRITICAL(&g_state_mux);
                     g_telemetry = telem;
                     g_have_telemetry = true;
@@ -853,11 +862,11 @@ static void netTaskLoop(void *arg) {
                     taskEXIT_CRITICAL(&g_state_mux);
 
                     if (g_cam_mode_request == RUN_SERVER_GUIDED) {
-                        udpSendPort(SWARM_UDP_PORT_TELEM, uart_msg.payload, uart_msg.len);
+                        udpSendPort(SWARM_UDP_PORT_TELEM, &telem, sizeof(telem));
                     } else if ((uint32_t)(now - last_auto_telem_ms) >= 1000u) {
                         /* In autonomous mode keep only rare server-search
                          * beacons, not the 50 Hz stream. */
-                        udpSendPort(SWARM_UDP_PORT_TELEM, uart_msg.payload, uart_msg.len);
+                        udpSendPort(SWARM_UDP_PORT_TELEM, &telem, sizeof(telem));
                         last_auto_telem_ms = now;
                     }
                 }
