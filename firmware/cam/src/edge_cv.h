@@ -75,7 +75,8 @@ private:
 
     EdgeDetection detectWeaponRgb565(const uint8_t *buf, uint16_t width,
                                      uint16_t height);
-    void buildWeaponScales(const uint8_t *buf, uint16_t width, uint16_t height);
+    void buildWeaponBase(const uint8_t *buf, uint16_t width, uint16_t height);
+    void buildWeaponLevel(int level);
     void finishWeaponSweep(uint32_t now, uint16_t width, uint16_t height);
     void resetWeaponScan();
 
@@ -94,6 +95,8 @@ private:
     uint16_t weapon_best_x_ = 0;
     uint16_t weapon_best_y_ = 0;
     float weapon_best_prob_ = 0.0f;
+    bool weapon_need_base_ = true;
+    bool weapon_need_level_ = true;
     uint32_t weapon_windows_ = 0;
     uint32_t weapon_sweeps_ = 0;
     uint32_t last_build_ms_ = 0;

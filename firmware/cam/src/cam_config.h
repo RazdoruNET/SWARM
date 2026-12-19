@@ -126,8 +126,8 @@
 /* On-board weapon CNN (autonomous mode, no server): the sliding-window sweep
  * advances inside this per-frame CPU budget and the last sweep result stays
  * valid for CAM_WEAPON_RESULT_TTL_MS so the LED alarm does not flicker. */
-#define CAM_WEAPON_SCAN_BUDGET_MS   25u
-#define CAM_WEAPON_RESULT_TTL_MS    900u
+#define CAM_WEAPON_SCAN_BUDGET_MS   40u
+#define CAM_WEAPON_RESULT_TTL_MS    1800u
 
 /* UART extension types used between CAM and FC (same framing as FC UART) */
 #define CAM_UART_TYPE_SWARM_BEACON  0x06u

@@ -56,7 +56,7 @@
 #define RADAR_V1_RS485_RX_BUF       1024
 
 /* ---------- Status / alarm outputs ---------- */
-#define RADAR_V1_ALERT_PIN          27
+#define RADAR_V1_ALERT_PIN          23
 #define RADAR_V1_STATUS_LED_PIN     2
 #define RADAR_V1_LINK_LED_PIN       12
 
@@ -73,7 +73,7 @@
 #define RADAR_V1_SCAN_PAN_STEP_DEG  6.0f
 #define RADAR_V1_SCAN_TILT_STEP_DEG 6.0f
 #define RADAR_V1_SCAN_DWELL_MS      400u
-#define RADAR_V1_VITAL_ACQUIRE_MS   12000u
+#define RADAR_V1_VITAL_ACQUIRE_MS   30000u  /* LD6002 needs 30-60 s, MR60BHA1 ~20 s */
 #define RADAR_V1_LOCK_LOSS_MS       2500u
 #define RADAR_V1_LOCK_MAX_MS        120000u
 #define RADAR_V1_MOTION_HOLD_MS     3000u

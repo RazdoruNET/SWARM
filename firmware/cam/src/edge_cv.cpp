@@ -26,9 +26,9 @@ struct WeaponLevel {
  * frame width.  Three scales cover a weapon held close (32) up to one at
  * several metres (96), the same spread the server scans with 64/96. */
 constexpr WeaponLevel kWeaponLevels[] = {
-    {32, 24, 4},
-    {64, 48, 8},
-    {96, 72, 12},
+    {32, 24, 8},
+    {64, 48, 16},
+    {96, 72, 24},
 };
 constexpr int kWeaponLevelCount =
     (int)(sizeof(kWeaponLevels) / sizeof(kWeaponLevels[0]));
@@ -132,6 +132,8 @@ void EdgeCv::resetWeaponScan() {
     weapon_level_ = 0;
     weapon_wx_ = 0;
     weapon_wy_ = 0;
+    weapon_need_base_ = true;
+    weapon_need_level_ = true;
     weapon_best_prob_ = 0.0f;
     weapon_best_x_ = 0;
     weapon_best_y_ = 0;
@@ -366,8 +368,8 @@ EdgeDetection EdgeCv::detectRgb565(const uint8_t *buf, uint16_t width, uint16_t 
 /*  On-board weapon silhouette scan (colour-invariant CNN)                    */
 /* -------------------------------------------------------------------------- */
 
-void EdgeCv::buildWeaponScales(const uint8_t *buf, uint16_t width,
-                               uint16_t height) {
+void EdgeCv::buildWeaponBase(const uint8_t *buf, uint16_t width,
+                             uint16_t height) {
     uint8_t *base = weapon_gray_;
     const uint16_t stepx = width >= kWeaponBaseW
                                ? (uint16_t)(width / kWeaponBaseW)
@@ -387,30 +389,36 @@ void EdgeCv::buildWeaponScales(const uint8_t *buf, uint16_t width,
             out[x] = rgb565ToGray((uint16_t)(((uint16_t)p[0] << 8) | p[1]));
         }
     }
+}
 
-    for (int l = 0; l < kWeaponLevelCount; ++l) {
-        const uint16_t dw = kWeaponLevels[l].w;
-        const uint16_t dh = kWeaponLevels[l].h;
-        uint8_t *dst = weapon_scaled_[l];
-        for (uint16_t y = 0; y < dh; ++y) {
-            uint16_t sy0 = (uint16_t)((uint32_t)y * kWeaponBaseH / dh);
-            uint16_t sy1 = (uint16_t)((uint32_t)(y + 1) * kWeaponBaseH / dh);
-            if (sy1 <= sy0) sy1 = (uint16_t)(sy0 + 1);
-            for (uint16_t x = 0; x < dw; ++x) {
-                uint16_t sx0 = (uint16_t)((uint32_t)x * kWeaponBaseW / dw);
-                uint16_t sx1 = (uint16_t)((uint32_t)(x + 1) * kWeaponBaseW / dw);
-                if (sx1 <= sx0) sx1 = (uint16_t)(sx0 + 1);
-                uint32_t sum = 0;
-                uint32_t cnt = 0;
-                for (uint16_t yy = sy0; yy < sy1; ++yy) {
-                    const uint8_t *row = base + (size_t)yy * kWeaponBaseW;
-                    for (uint16_t xx = sx0; xx < sx1; ++xx) {
-                        sum += row[xx];
-                        ++cnt;
-                    }
+void EdgeCv::buildWeaponLevel(int level) {
+    const uint8_t *base = weapon_gray_;
+    const uint16_t dw = kWeaponLevels[level].w;
+    const uint16_t dh = kWeaponLevels[level].h;
+    uint8_t *dst = weapon_scaled_[level];
+    /* Fixed-point step avoids a division per cell (the ESP32 has no integer
+     * divider, and this loop is the bulk of the pre-processing cost). */
+    const uint32_t stepx_fp = ((uint32_t)kWeaponBaseW << 16) / dw;
+    const uint32_t stepy_fp = ((uint32_t)kWeaponBaseH << 16) / dh;
+    for (uint16_t y = 0; y < dh; ++y) {
+        const uint16_t sy0 = (uint16_t)(((uint32_t)y * stepy_fp) >> 16);
+        uint16_t sy1 = (uint16_t)(((uint32_t)(y + 1) * stepy_fp) >> 16);
+        if (sy1 <= sy0) sy1 = (uint16_t)(sy0 + 1);
+        const uint32_t invy = (1u << 16) / (uint32_t)(sy1 - sy0);
+        for (uint16_t x = 0; x < dw; ++x) {
+            const uint16_t sx0 = (uint16_t)(((uint32_t)x * stepx_fp) >> 16);
+            uint16_t sx1 = (uint16_t)(((uint32_t)(x + 1) * stepx_fp) >> 16);
+            if (sx1 <= sx0) sx1 = (uint16_t)(sx0 + 1);
+            uint32_t sum = 0;
+            for (uint16_t yy = sy0; yy < sy1; ++yy) {
+                const uint8_t *row = base + (size_t)yy * kWeaponBaseW;
+                for (uint16_t xx = sx0; xx < sx1; ++xx) {
+                    sum += row[xx];
                 }
-                dst[(size_t)y * dw + x] = (uint8_t)(sum / cnt);
             }
+            const uint32_t invx = (1u << 16) / (uint32_t)(sx1 - sx0);
+            const uint32_t avg = (sum * invx >> 16) * invy >> 16;
+            dst[(size_t)y * dw + x] = (uint8_t)(avg > 255u ? 255u : avg);
         }
     }
 }
@@ -427,12 +435,10 @@ void EdgeCv::finishWeaponSweep(uint32_t now, uint16_t width,
     }
     if (weapon_best_prob_ >= thr) {
         const WeaponLevel &lv = kWeaponLevels[weapon_best_level_];
-        const uint16_t fw = width;
-        const uint16_t fh = height;
-        const uint16_t bx = (uint16_t)((uint32_t)weapon_best_x_ * fw / lv.w);
-        const uint16_t by = (uint16_t)((uint32_t)weapon_best_y_ * fh / lv.h);
-        uint16_t bw = (uint16_t)((uint32_t)kWeaponWin * fw / lv.w);
-        uint16_t bh = (uint16_t)((uint32_t)kWeaponWin * fh / lv.h);
+        const uint16_t bx = (uint16_t)((uint32_t)weapon_best_x_ * width / lv.w);
+        const uint16_t by = (uint16_t)((uint32_t)weapon_best_y_ * height / lv.h);
+        uint16_t bw = (uint16_t)((uint32_t)kWeaponWin * width / lv.w);
+        uint16_t bh = (uint16_t)((uint32_t)kWeaponWin * height / lv.h);
         if (bw < 1) bw = 1;
         if (bh < 1) bh = 1;
         result.found = true;
@@ -445,8 +451,8 @@ void EdgeCv::finishWeaponSweep(uint32_t now, uint16_t width,
         result.area_px = (uint32_t)bw * (uint32_t)bh;
         const float cx = (float)bx + 0.5f * (float)bw;
         const float cy = (float)by + 0.5f * (float)bh;
-        const float half_w = (float)fw * 0.5f;
-        const float half_h = (float)fh * 0.5f;
+        const float half_w = (float)width * 0.5f;
+        const float half_h = (float)height * 0.5f;
         result.cx = clampf((cx - half_w) / half_w, -1.0f, 1.0f);
         result.cy = clampf((cy - half_h) / half_h, -1.0f, 1.0f);
         if (params_.target_width_mm > 0) {
@@ -464,6 +470,8 @@ void EdgeCv::finishWeaponSweep(uint32_t now, uint16_t width,
     weapon_wx_ = 0;
     weapon_wy_ = 0;
     weapon_best_prob_ = 0.0f;
+    weapon_need_base_ = true;
+    weapon_need_level_ = true;
 }
 
 EdgeDetection EdgeCv::detectWeaponRgb565(const uint8_t *buf, uint16_t width,
@@ -473,13 +481,24 @@ EdgeDetection EdgeCv::detectWeaponRgb565(const uint8_t *buf, uint16_t width,
         width < 8 || height < 8) {
         return empty;
     }
-    const uint32_t build_start = millis();
-    buildWeaponScales(buf, width, height);
-    last_build_ms_ = (uint32_t)(millis() - build_start);
-    last_call_windows_ = 0;
 
     const uint32_t start = millis();
-    while (weapon_level_ < kWeaponLevelCount) {
+    if (weapon_need_base_) {
+        buildWeaponBase(buf, width, height);
+        last_build_ms_ = (uint32_t)(millis() - start);
+        weapon_need_base_ = false;
+        weapon_need_level_ = true;
+    }
+    if (weapon_need_level_ && weapon_level_ < kWeaponLevelCount) {
+        const uint32_t lv_start = millis();
+        buildWeaponLevel(weapon_level_);
+        last_build_ms_ += (uint32_t)(millis() - lv_start);
+        weapon_need_level_ = false;
+    }
+    last_call_windows_ = 0;
+
+    const uint32_t budget_start = millis();
+    while (weapon_level_ < kWeaponLevelCount && !weapon_need_level_) {
         const WeaponLevel &lv = kWeaponLevels[weapon_level_];
         const uint8_t *src = weapon_scaled_[weapon_level_];
         uint8_t win[kWeaponWin * kWeaponWin];
@@ -498,16 +517,28 @@ EdgeDetection EdgeCv::detectWeaponRgb565(const uint8_t *buf, uint16_t width,
             weapon_best_level_ = weapon_level_;
         }
 
-        weapon_wx_ = (uint16_t)(weapon_wx_ + lv.stride);
-        if (weapon_wx_ + kWeaponWin > lv.w) {
+        /* Stride is half a window (50 % overlap); the last step clamps to
+         * the far edge so no frame border stays unscanned. */
+        const uint16_t max_x = (uint16_t)(lv.w - kWeaponWin);
+        const uint16_t max_y = (uint16_t)(lv.h - kWeaponWin);
+        if (weapon_wx_ < max_x) {
+            const uint16_t nx = (uint16_t)(weapon_wx_ + lv.stride);
+            weapon_wx_ = nx > max_x ? max_x : nx;
+        } else {
             weapon_wx_ = 0;
-            weapon_wy_ = (uint16_t)(weapon_wy_ + lv.stride);
-            if (weapon_wy_ + kWeaponWin > lv.h) {
+            if (weapon_wy_ < max_y) {
+                const uint16_t ny = (uint16_t)(weapon_wy_ + lv.stride);
+                weapon_wy_ = ny > max_y ? max_y : ny;
+            } else {
                 weapon_wy_ = 0;
                 ++weapon_level_;
+                if (weapon_level_ < kWeaponLevelCount) {
+                    weapon_need_level_ = true;
+                }
+                break;
             }
         }
-        if ((uint32_t)(millis() - start) >= CAM_WEAPON_SCAN_BUDGET_MS) {
+        if ((uint32_t)(millis() - budget_start) >= CAM_WEAPON_SCAN_BUDGET_MS) {
             break;
         }
     }

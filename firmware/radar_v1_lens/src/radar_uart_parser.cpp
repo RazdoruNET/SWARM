@@ -33,10 +33,6 @@ inline float clampFloat(float v, float lo, float hi) {
     return v;
 }
 
-inline int16_t readI16BE(const uint8_t *p) {
-    return (int16_t)readU16BE(p);
-}
-
 } // namespace
 
 RadarUartParser::RadarUartParser(Stream &stream) : stream_(stream) {}
@@ -260,9 +256,15 @@ void RadarUartParser::parseMr60bha1Frame(uint32_t now_ms) {
             break;
         case 0x05:
             if (len >= 6) {
-                sample_.dir_x_m = (float)readI16BE(data + 0) * 0.01f;
-                sample_.dir_y_m = (float)readI16BE(data + 2) * 0.01f;
-                sample_.dir_z_m = (float)readI16BE(data + 4) * 0.01f;
+                /* MR60BHA1 direction: sign-magnitude 16-bit, value / 100 m. */
+                auto signMag = [](const uint8_t *p) {
+                    const uint16_t raw = readU16BE(p);
+                    const float v = (float)(raw & 0x7FFFu) * 0.01f;
+                    return (raw & 0x8000u) ? -v : v;
+                };
+                sample_.dir_x_m = signMag(data + 0);
+                sample_.dir_y_m = signMag(data + 2);
+                sample_.dir_z_m = signMag(data + 4);
                 sample_.has_direction = true;
             }
             break;
