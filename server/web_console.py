@@ -284,24 +284,107 @@ class WebConsole:
         if d is not None and d.last_video_time > 0.0 and not d.has_fresh_video(now):
             await self._send_json(writer, {"error": "stale frame"}, status=404)
             return
+        sig = self._danger_signature(d)
         cached = self._jpeg_cache.get(drone_id)
         data: Optional[bytes]
-        if cached is not None and cached[0] is frame:
-            data = cached[1]
+        if cached is not None and cached[0] is frame and cached[1] == sig:
+            data = cached[2]
         else:
             if cv2 is None:
                 await self._send_json(writer, {"error": "cv2 unavailable"},
                                       status=503)
                 return
             loop = asyncio.get_running_loop()
-            data = await loop.run_in_executor(self._executor,
-                                              self._encode_jpeg, frame)
+            data = await loop.run_in_executor(
+                self._executor, self._encode_frame, frame, d, sig)
             if data is None:
                 await self._send_json(writer, {"error": "encode failed"},
                                       status=500)
                 return
-            self._jpeg_cache[drone_id] = (frame, data)
+            self._jpeg_cache[drone_id] = (frame, sig, data)
         await self._send(writer, 200, "image/jpeg", data)
+
+    @staticmethod
+    def _danger_signature(drone) -> Optional[tuple]:
+        if drone is None or not bool(getattr(drone, "target_found", False)):
+            return None
+        det = getattr(drone, "detection", None)
+        if det is None or not bool(getattr(det, "found", False)):
+            return None
+        bbox = tuple(int(v) for v in getattr(det, "bbox", (0, 0, 0, 0)))
+        return (bbox, round(float(getattr(det, "confidence", 0.0)), 2),
+                int(getattr(det, "distance_mm", 0) or 0),
+                str(getattr(det, "label", "")),
+                bool(getattr(drone, "estop_hold", False)))
+
+    @staticmethod
+    def _draw_danger_overlay(frame, drone):
+        """Return a copy of the frame with combat danger markers drawn."""
+        if cv2 is None or frame is None or drone is None:
+            return frame
+        det = getattr(drone, "detection", None)
+        if det is None or not bool(getattr(det, "found", False)):
+            return frame
+        img = frame.copy()
+        h_img, w_img = img.shape[:2]
+        try:
+            x, y, w, h = [int(v) for v in det.bbox]
+        except Exception:
+            return img
+        x = max(0, min(w_img - 1, x))
+        y = max(0, min(h_img - 1, y))
+        w = max(1, min(w_img - x, w))
+        h = max(1, min(h_img - y, h))
+        red = (40, 40, 255)
+        white = (245, 245, 245)
+        dark = (10, 10, 90)
+
+        # Outer threat frame + corner brackets.
+        cv2.rectangle(img, (2, 2), (w_img - 3, h_img - 3), (30, 30, 170), 1)
+        cv2.rectangle(img, (x, y), (x + w, y + h), red, 2)
+        arm = max(6, min(18, min(w, h) // 4))
+        for (px, py, dx, dy) in (
+                (x, y, 1, 1), (x + w, y, -1, 1),
+                (x, y + h, 1, -1), (x + w, y + h, -1, -1)):
+            cv2.line(img, (px, py), (px + dx * arm, py), red, 2)
+            cv2.line(img, (px, py), (px, py + dy * arm), red, 2)
+
+        # Targeting crosshair through the box centre.
+        cx, cy = x + w // 2, y + h // 2
+        cross = max(10, min(28, max(w, h) // 2))
+        cv2.line(img, (cx - cross, cy), (cx + cross, cy), red, 1)
+        cv2.line(img, (cx, cy - cross), (cx, cy + cross), red, 1)
+        cv2.circle(img, (cx, cy), 3, red, 1)
+
+        label = str(getattr(det, "label", "") or "").lower()
+        if label in ("weapon", "weapon_shape", "shape", ""):
+            label_ru = "УГРОЗА: ОРУЖИЕ"
+        elif label in ("hsv",):
+            label_ru = "ЦЕЛЬ"
+        else:
+            label_ru = label.upper()
+        conf = float(getattr(det, "confidence", 0.0) or 0.0) * 100.0
+        dist = int(getattr(det, "distance_mm", 0) or 0)
+        text = f"! {label_ru}  {conf:.0f}%"
+        if dist > 0:
+            text += f"  {dist} мм"
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        scale = 0.42
+        thickness = 1
+        (tw, th), baseline = cv2.getTextSize(text, font, scale, thickness)
+        tx = max(2, min(w_img - tw - 8, x))
+        ty = y - 6 if y > th + 12 else y + h + th + 8
+        cv2.rectangle(img, (tx - 2, ty - th - 5),
+                      (tx + tw + 6, ty + baseline), dark, -1)
+        cv2.putText(img, text, (tx + 2, ty - 2), font, scale, white,
+                    thickness, cv2.LINE_AA)
+        return img
+
+    def _encode_frame(self, frame, drone, sig) -> Optional[bytes]:
+        out = frame
+        if sig is not None:
+            out = self._draw_danger_overlay(frame, drone)
+        return self._encode_jpeg(out)
 
     @staticmethod
     def _encode_jpeg(frame) -> Optional[bytes]:
@@ -494,6 +577,11 @@ class WebConsole:
                 "video_fps": round(d.fresh_video_fps(now), 1),
                 "tof_mm": [int(v) for v in d.dist_mm],
                 "target_found": bool(d.target_found),
+                "threat": bool(d.target_found),
+                "detection_label": (str(getattr(det, "label", "") or "")
+                                    if bool(getattr(det, "found", False)) else ""),
+                "detection_bbox": ([int(v) for v in getattr(det, "bbox", (0, 0, 0, 0))]
+                                   if bool(getattr(det, "found", False)) else []),
                 "detection_confidence": round(float(getattr(det, "confidence", 0.0)), 3),
                 "detection_distance_mm": int(getattr(det, "distance_mm", 0) or 0),
                 "selected": did == coord.selected_drone_id,
@@ -527,14 +615,29 @@ class WebConsole:
                 "links": sensing.links_summary(now),
             }
 
+        threats = []
+        for drone in drones:
+            if drone.get("threat"):
+                threats.append({
+                    "drone_id": drone["drone_id"],
+                    "label": drone.get("detection_label", ""),
+                    "confidence": drone.get("detection_confidence", 0.0),
+                    "distance_mm": drone.get("detection_distance_mm", 0),
+                    "bbox": drone.get("detection_bbox", []),
+                })
+        shared_active = bool(coord.shared_contact_active(now))
+
         return {
             "now": round(now, 3),
             "wall_time": round(time.time(), 3),
             "drones": drones,
+            "threats": threats,
+            "threat_level": "high" if threats else (
+                "medium" if shared_active else "none"),
             "selected_drone_id": coord.selected_drone_id,
             "active_tracker_id": coord.active_tracker_id,
             "shared_contact": {
-                "active": bool(coord.shared_contact_active(now)),
+                "active": shared_active,
                 "source": coord.shared_contact_source,
             },
             "estop_all_latch": bool(getattr(coord, "estop_all_latch", False)),

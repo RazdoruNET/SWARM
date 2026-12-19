@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SWARM — диспетчерская матки</title>
+  <title>SWARM — боевой пульт матки</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -12,16 +12,21 @@
       <span class="logo">◈</span>
       <div>
         <h1>SWARM</h1>
-        <div class="sub">диспетчерская матки</div>
+        <div class="sub">боевой пульт матки</div>
       </div>
     </div>
     <div class="top-status">
+      <div id="threat-pill" class="pill pill-idle">УГРОЗ НЕТ</div>
       <div id="conn" class="pill pill-bad">нет связи</div>
       <div id="clock" class="clock">--:--:--</div>
     </div>
   </header>
 
   <main>
+    <section id="threat-banner" class="threat-banner hidden">
+      <span class="threat-icon">⚠</span>
+      <span id="threat-text">ОБНАРУЖЕНА ВООРУЖЁННАЯ ЦЕЛЬ</span>
+    </section>
     <section class="card controls">
       <div class="row">
         <button class="btn btn-arm" data-action="arm_all">ARM ALL</button>
@@ -49,9 +54,10 @@
           <h2>Видео <span id="video-title" class="muted"></span></h2>
           <span id="video-fps" class="muted"></span>
         </div>
-        <div class="video-box">
+        <div id="video-box" class="video-box">
           <img id="video" alt="видео с борта">
           <div id="video-empty" class="video-empty">нет кадров</div>
+          <div id="video-alert" class="video-alert hidden">⚠ ОРУЖИЕ</div>
         </div>
         <div id="tof" class="tof"></div>
         <div id="detect" class="detect muted"></div>
