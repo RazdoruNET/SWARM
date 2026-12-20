@@ -734,6 +734,7 @@ class VirtualDrone:
         self.pitch_rate_dps = 0.0
         self.yaw_rate_dps = 0.0
         self.body_velocity = (0.0, 0.0, 0.0)
+        self.last_wind = (0.0, 0.0, 0.0)
 
         # Battery (2S LiPo).
         self.battery_full_mv = BATTERY_FULL_MV
@@ -1065,7 +1066,8 @@ class VirtualDrone:
                 dist_values.append(SWARM_TOF_NONE)
                 visuals.append((origins[i], ends[i], False))
                 continue
-            noisy = dist_mm + self.rng.gauss(0.0, TOF_NOISE_SIGMA_MM)
+            noisy = dist_mm + self.rng.gauss(
+                0.0, TOF_NOISE_SIGMA_MM * self.weather.tof_noise_scale())
             noisy = _clamp(noisy, 20.0, TOF_MAX_RANGE_M * 1000.0)
             mm = int(round(noisy))
             dist_values.append(mm)
@@ -1372,12 +1374,44 @@ class VirtualDrone:
             pitch_sp += d_pitch_deg * 8.0
         return roll_sp, pitch_sp
 
+    def effective_mass(self) -> float:
+        """All-up mass including a still-attached pyrotechnic payload."""
+        attached = 0.0
+        if (self.payload_installed and not self.payload_released and
+                self.payload_body_id >= 0):
+            attached = PAYLOAD_MASS
+        return float(self.mass) + attached
+
+    def set_weather(self, weather: WeatherState) -> None:
+        self.weather = weather if weather is not None else CALM
+
+    def set_mass(self, mass: float) -> None:
+        """Change all-up mass while keeping the same propulsion hardware."""
+        self.mass = float(max(0.20, mass))
+        self.hover_total_thrust = self.mass * 9.81
+        try:
+            p.changeDynamics(
+                self.body_id, -1, mass=self.mass,
+                localInertiaDiagonal=list(frame_inertia_diagonal(self.mass)),
+                physicsClientId=self.client)
+        except Exception:
+            pass
+
+    def _hover_throttle_ff(self) -> float:
+        """Throttle feed-forward that compensates weight and airframe tilt."""
+        weight_scale = self.effective_mass() / self.base_mass
+        up_z = max(0.30, float(self.up[2]))
+        return NAV_HOVER_THROTTLE * weight_scale / up_z
+
     def _autonomous_altitude_throttle(self, dt: float, target_mm: float) -> float:
         down = self.tof_mm[SWARM_TOF_DOWN]
         if down == SWARM_TOF_NONE:
             return self.nav.last_throttle
-        desired = _clamp(NAV_HOVER_THROTTLE + NAV_ALT_KP * (target_mm - float(down)),
-                         NAV_THROTTLE_MIN, NAV_THROTTLE_MAX)
+        weight_scale = self.effective_mass() / self.base_mass
+        desired = _clamp(
+            self._hover_throttle_ff() + NAV_ALT_KP * weight_scale *
+            (target_mm - float(down)),
+            NAV_THROTTLE_MIN, NAV_THROTTLE_MAX)
         alpha = _clamp(dt * 5.0, 0.0, 1.0)
         self.nav.last_throttle += (desired - self.nav.last_throttle) * alpha
         return _clamp(self.nav.last_throttle, NAV_THROTTLE_MIN, NAV_THROTTLE_MAX)
@@ -1485,6 +1519,8 @@ class VirtualDrone:
     def _training_guidance(self, dt: float, target: Tuple[float, float, float]
                            ) -> Tuple[float, float, float, float]:
         """Velocity/waypoint autopilot used by the mannequin training scenario."""
+        if self.policy_guidance_fn is not None:
+            return self.policy_guidance_fn(self, dt, target)
         if self._now < self.evading_until:
             return self._evasion_guidance(dt)
         tx, ty, _tz = target
@@ -1514,9 +1550,7 @@ class VirtualDrone:
             roll_sp = _clamp(t_right * 55.0, -25.0, 25.0)
             # Tilt-aware altitude hold: the attached payload adds mass and the
             # body-axis down ToF ray stretches by 1/cos(tilt).
-            attached = self.mass + (PAYLOAD_MASS if not self.payload_released
-                                    else 0.0)
-            mass_ratio = attached / self.mass
+            mass_ratio = self.effective_mass() / self.base_mass
             tilt_cos = max(0.35, math.cos(math.radians(abs(self.pitch_deg))))
             desired = NAV_HOVER_THROTTLE * mass_ratio / tilt_cos
             down = self.tof_mm[SWARM_TOF_DOWN]
@@ -2059,24 +2093,21 @@ class VirtualDrone:
             self.mixer.reset()
 
         # ------------------------------------------------ rigid-body forces
-        thrusts = [self.hover_total_thrust * max(0.0, self.motors_actual[i]) / 2000.0
+        # Fixed propulsion hardware: motor 0..1000 maps to 0..max_total_thrust/4.
+        motor_thrust = self.max_total_thrust / 4000.0
+        thrusts = [motor_thrust * max(0.0, self.motors_actual[i])
                    for i in range(MOTOR_COUNT)]
-        total_thrust = sum(thrusts)
+        total_thrust = sum(thrusts) * self.weather.thrust_factor()
         up = self.up
-        # Aerodynamic drag: quadratic plus linear term.  Ducted frames have
-        # much stronger vertical drag, which also damps altitude hold.
+        # Aerodynamic drag relative to the local air mass (wind + gusts).
+        wind = self.weather.wind_at(now) if self.weather is not None else (0.0, 0.0, 0.0)
+        self.last_wind = wind
         vx, vy, vz = self.velocity
-        speed = math.sqrt(vx * vx + vy * vy + vz * vz)
-        drag = (-(self.drag_quad * speed + 0.12) * vx,
-                -(self.drag_quad * speed + 0.12) * vy,
-                -(self.drag_quad * speed + 1.0) * vz)
-        force_world = (
-            up[0] * total_thrust + drag[0],
-            up[1] * total_thrust + drag[1],
-            up[2] * total_thrust + drag[2] - self.mass * 9.81,
-        )
-        # In PyBullet gravity is already applied by the engine, so do NOT
-        # subtract mg here.
+        rvx, rvy, rvz = vx - wind[0], vy - wind[1], vz - wind[2]
+        speed = math.sqrt(rvx * rvx + rvy * rvy + rvz * rvz)
+        drag = (-(self.drag_quad * speed + 0.12) * rvx,
+                -(self.drag_quad * speed + 0.12) * rvy,
+                -(self.drag_quad * speed + 1.0) * rvz)
         force_world = (
             up[0] * total_thrust + drag[0],
             up[1] * total_thrust + drag[1],
@@ -2085,11 +2116,21 @@ class VirtualDrone:
 
         # Torques from motor thrust differentials (body frame).
         t1, t2, t3, t4 = thrusts
-        arm = self.arm_length
-        tau_roll = arm * (t2 + t4 - t1 - t3)
-        tau_pitch_noseup = arm * (t1 + t2 - t3 - t4)
+        tau_roll = self.arm_roll * (t2 + t4 - t1 - t3)
+        tau_pitch_noseup = self.arm_pitch * (t1 + t2 - t3 - t4)
         tau_yaw_cw = self.yaw_arm * (t2 + t3 - t1 - t4)
-        torque_body = (tau_roll, -tau_pitch_noseup, -tau_yaw_cw)
+        # Gust/weather-vane disturbance torque around the airframe.
+        gust = math.hypot(wind[0], wind[1])
+        if gust > 1e-6:
+            body_wind = qrot(qconj(self.orientation), (wind[0], wind[1], wind[2]))
+            tau_gust = (0.0025 * body_wind[1],
+                        -0.0025 * body_wind[0],
+                        0.0015 * (body_wind[0] - body_wind[1]))
+        else:
+            tau_gust = (0.0, 0.0, 0.0)
+        torque_body = (tau_roll + tau_gust[0],
+                       -tau_pitch_noseup + tau_gust[1],
+                       -tau_yaw_cw + tau_gust[2])
         torque_world = qrot(self.orientation, torque_body)
 
         try:
@@ -2104,10 +2145,11 @@ class VirtualDrone:
 
         # Specific force for the simulated accelerometer (body frame, g).
         g_vec = (0.0, 0.0, 9.81)
+        eff_mass = max(0.05, self.effective_mass())
         specific_world = (
-            force_world[0] / self.mass + g_vec[0],
-            force_world[1] / self.mass + g_vec[1],
-            force_world[2] / self.mass + g_vec[2],
+            force_world[0] / eff_mass + g_vec[0],
+            force_world[1] / eff_mass + g_vec[1],
+            force_world[2] / eff_mass + g_vec[2],
         )
         acc_body = qrot(qconj(self.orientation), specific_world)
         self.last_accel_g = (acc_body[0] / 9.81, acc_body[1] / 9.81, acc_body[2] / 9.81)
@@ -2294,6 +2336,8 @@ class VirtualDrone:
         self.evading_until = -1e9
         self.evasion_start = -1e9
         self.evasion_events = 0
+        # Keep policy_guidance_fn / weather / mass across resets: a scenario
+        # may reuse one body with a new episode seed.
         self._read_pose()
         self.update_tof(now)
         if self.payload_installed:
