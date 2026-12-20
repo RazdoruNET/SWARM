@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <ArduinoOTA.h>
 #include <WiFi.h>
 #include <esp_heap_caps.h>
 #include <esp_wifi.h>
@@ -175,6 +176,10 @@ static volatile bool g_solo_suppress_server = false;
 static uint8_t g_solo_logged_state = 0xFFu;
 static uint32_t g_last_solo_radar_tx_ms = 0;
 static uint32_t g_last_solo_arm_tx_ms = 0;
+
+#if CAM_OTA_ENABLE
+static volatile bool g_ota_active = false;
+#endif
 
 /* -------------------------------------------------------------------------- */
 /*  Helpers                                                                   */
@@ -683,6 +688,12 @@ static void cameraTaskLoop(void *arg) {
     bool was_found = false;
 
     for (;;) {
+#if CAM_OTA_ENABLE
+        if (g_ota_active) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+#endif
         const uint8_t req = g_cam_mode_request;
         const CamMode want = (req == RUN_SERVER_GUIDED) ? CAM_MODE_SERVER_GUIDED
                                                         : CAM_MODE_AUTONOMOUS;
@@ -871,6 +882,12 @@ static void videoTxTaskLoop(void *arg) {
     uint32_t frame_gap_ms = 300u;
     uint32_t next_send_ms = 0u;
     for (;;) {
+#if CAM_OTA_ENABLE
+        if (g_ota_active) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+#endif
         CamFrameMeta meta;
         if (!cam.receiveFrame(meta, pdMS_TO_TICKS(50))) {
             continue;
@@ -1427,6 +1444,11 @@ static void netTaskLoop(void *arg) {
     for (;;) {
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(CAM_NET_TICK_MS));
         uint32_t now = millis();
+#if CAM_OTA_ENABLE
+        if (g_ota_active) {
+            continue;
+        }
+#endif
         bool case_open_now = true;
 
         /* ---- Physical safety inputs: pouch/stow + red E-STOP button ---- */
@@ -2302,6 +2324,95 @@ static bool wifiInit() {
     return ap_ok;
 }
 
+#if CAM_OTA_ENABLE
+static bool otaSafeToUpdate() {
+    TelemetryPacket telem;
+    bool have = false;
+    uint32_t ms = 0;
+    taskENTER_CRITICAL(&g_state_mux);
+    telem = g_telemetry;
+    have = g_have_telemetry;
+    ms = g_telemetry_ms;
+    taskEXIT_CRITICAL(&g_state_mux);
+    if (!have || (uint32_t)(millis() - ms) > 1000u) {
+        return true;
+    }
+    switch (telem.state) {
+    case SWARM_STATE_ARMED:
+    case SWARM_STATE_AUTONOMOUS_SWARM:
+    case SWARM_STATE_RETURN_TO_CHARGE:
+    case SWARM_STATE_FS_DESCEND:
+    case SWARM_STATE_FS_DISARM:
+    case SWARM_STATE_EMERGENCY_LAND:
+        return false;
+    default:
+        return true;
+    }
+}
+
+static void otaTaskLoop(void *arg) {
+    (void)arg;
+    char hostname[24];
+    snprintf(hostname, sizeof(hostname), "swarm-cam-%u", (unsigned)g_drone_id);
+
+    ArduinoOTA.setPort((uint16_t)CAM_OTA_PORT);
+    ArduinoOTA.setHostname(hostname);
+    ArduinoOTA.setPassword(CAM_OTA_PASSWORD);
+    ArduinoOTA.setTimeout((int)CAM_OTA_TIMEOUT_MS);
+    ArduinoOTA.setRebootOnSuccess(true);
+    ArduinoOTA.onStart([]() {
+        g_ota_active = true;
+        /* Let the camera/video/network tasks notice the flag and stop
+         * touching PSRAM/camera DMA before flash writes begin. */
+        vTaskDelay(pdMS_TO_TICKS(150));
+        cam.suspendForOta();
+        Serial.println("[OTA] update started (camera suspended)");
+    });
+    ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+        static int last_bucket = -1;
+        const int bucket = total
+            ? (int)(((uint64_t)progress * 100u) / (uint64_t)total) / 10
+            : -1;
+        if (bucket >= 0 && bucket != last_bucket) {
+            last_bucket = bucket;
+            Serial.printf("[OTA] %d%% (%u/%u)\n",
+                          bucket * 10, progress, total);
+        }
+    });
+    ArduinoOTA.onEnd([]() {
+        Serial.println("[OTA] update complete, rebooting");
+    });
+    ArduinoOTA.onError([](ota_error_t err) {
+        if (g_ota_active) {
+            g_ota_active = false;
+            cam.resumeAfterOta();
+        }
+        Serial.printf("[OTA] error %u\n", (unsigned)err);
+    });
+
+    bool started = false;
+    for (;;) {
+        if (WiFi.status() == WL_CONNECTED) {
+            if (!started) {
+                ArduinoOTA.begin();
+                started = true;
+                Serial.printf("[OTA] ready hostname=%s ip=%s port=%u\n",
+                              hostname, WiFi.localIP().toString().c_str(),
+                              (unsigned)CAM_OTA_PORT);
+            } else if (g_ota_active || otaSafeToUpdate()) {
+                ArduinoOTA.handle();
+            }
+        } else if (started) {
+            ArduinoOTA.end();
+            started = false;
+            g_ota_active = false;
+            Serial.println("[OTA] Wi-Fi lost, OTA stopped");
+        }
+        vTaskDelay(pdMS_TO_TICKS(CAM_OTA_POLL_MS));
+    }
+}
+#endif
+
 /* -------------------------------------------------------------------------- */
 /*  Arduino entry points                                                      */
 /* -------------------------------------------------------------------------- */
@@ -2485,6 +2596,12 @@ void setup() {
     xTaskCreatePinnedToCore([](void *arg) { netTaskLoop(arg); }, "cam_net",
                             CAM_NET_TASK_STACK, nullptr, CAM_TASK_NET_PRIO,
                             nullptr, CAM_CORE_NET);
+#if CAM_OTA_ENABLE
+    xTaskCreatePinnedToCore(otaTaskLoop, "cam_ota", CAM_OTA_TASK_STACK, nullptr,
+                            CAM_OTA_TASK_PRIO, nullptr, CAM_OTA_TASK_CORE);
+    Serial.printf("[OTA] enabled host=swarm-cam-%u port=%u\n",
+                  (unsigned)g_drone_id, (unsigned)CAM_OTA_PORT);
+#endif
 
     Serial.println("[CAM] tasks started");
 }

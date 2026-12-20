@@ -157,6 +157,28 @@ bool CamStreamer::setMode(CamMode mode) {
     return ok;
 }
 
+void CamStreamer::suspendForOta() {
+    if (!begun_) {
+        return;
+    }
+    if (cam_ok_) {
+        esp_camera_deinit();
+        cam_ok_ = false;
+    }
+    CamFrameMeta meta;
+    while (video_queue_ != nullptr &&
+           xQueueReceive(video_queue_, &meta, 0) == pdTRUE) {
+        releaseSlot(meta.slot);
+    }
+}
+
+bool CamStreamer::resumeAfterOta() {
+    if (!begun_ || cam_ok_) {
+        return cam_ok_;
+    }
+    return initCamera(mode_);
+}
+
 bool CamStreamer::captureJpegToQueue(uint16_t frame_id, uint8_t flags, bool &dropped) {
     dropped = false;
     if (!begun_ || !cam_ok_) {

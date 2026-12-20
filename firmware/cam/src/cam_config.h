@@ -133,6 +133,27 @@
 #define CAM_WEAPON_SCAN_BUDGET_MS   40u
 #define CAM_WEAPON_RESULT_TTL_MS    1800u
 
+/* OTA over Wi-Fi (ArduinoOTA / espota). The first flash still needs UART
+ * (IO0 + USB-TTL); after that the CAM can be updated by IP. */
+#ifndef CAM_OTA_ENABLE
+#define CAM_OTA_ENABLE              1
+#endif
+#ifndef CAM_OTA_PORT
+#define CAM_OTA_PORT                3232
+#endif
+#ifndef CAM_OTA_PASSWORD
+#define CAM_OTA_PASSWORD            CAM_AUTH_KEY
+#endif
+#ifndef CAM_OTA_TIMEOUT_MS
+#define CAM_OTA_TIMEOUT_MS          10000
+#endif
+#define CAM_OTA_TASK_STACK          8192
+/* Above the network/video tasks so OTA invitations are not starved by the
+ * streaming load; the task sleeps between polls and pauses them when active. */
+#define CAM_OTA_TASK_PRIO           11
+#define CAM_OTA_TASK_CORE           CAM_CORE_NET
+#define CAM_OTA_POLL_MS             5u
+
 /* UART extension types used between CAM and FC (same framing as FC UART) */
 #define CAM_UART_TYPE_SWARM_BEACON  0x06u
 #define CAM_UART_TYPE_SWARM_MISSION 0x07u

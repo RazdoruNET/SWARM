@@ -252,6 +252,13 @@ IMU и дальномеры делят одну шину I2C (`GPIO 21/22`); MPU
 
 Отдельный линк FC ↔ бортовой детектор (`firmware/onboard`): **WROOM GPIO14 (UART1 TX) → ONBOARD GPIO16 (RX)**, **WROOM GPIO5 (UART1 RX) ← ONBOARD GPIO17 (TX)**, **GND ↔ GND**, 921600 8N1, 3.3 В. `UART1` настраивается в `UartBridge::begin(1, 14, 5, 921600)`; линк CAM (`UART2`) при этом не затрагивается.
 
+#### 3.4.1 Обновление прошивки `ESP32-CAM` по Wi-Fi (OTA)
+
+- CAM использует разметку `min_spiffs.csv`: два слота приложения `app0`/`app1` по 1.92 МБ (текущая прошивка ~925 КБ), переключение через `otadata`; при неудачном обновлении остаётся рабочая прошивка.
+- В прошивке поднят `ArduinoOTA` на UDP-порту 3232, hostname `swarm-cam-<drone_id>`, пароль — `CAM_OTA_PASSWORD` (по умолчанию `CAM_AUTH_KEY` из `swarm_secrets.h`). Обновление блокируется в активных полётных состояниях FC (`ARMED`, `AUTONOMOUS_SWARM`, `RETURN_TO_CHARGE`, `FS_DESCEND`, `FS_DISARM`, `EMERGENCY_LAND`); на время передачи CAM приостанавливает камеру, видео и сетевые задачи.
+- **Первая прошивка после перехода на OTA — один раз по кабелю**: USB-TTL → `U0T/U0R` + `GND` + `5V`, `IO0 → GND` на время загрузки, затем `pio run -d firmware/cam -e esp32cam -t upload --upload-port <serial-port>`.
+- Дальше обновление по воздуху: `bash tools/flash_cam_ota.sh <CAM_IP>` (например, `192.168.0.188`); в логе CAM появится `[OTA] ready hostname=swarm-cam-88 ip=... port=3232`. На время загрузки скрипт кратковременно останавливает локальный сервер (`SIGSTOP`/`SIGCONT`), чтобы CAM вышел из `SERVER_GUIDED` и прекратил видеотрансляцию; после успешной записи CAM перезагружается автоматически.
+
 ### 3.5 Последовательность инициализации VL53L1X (переназначение адресов)
 
 1. Все `XSHUT` = LOW (датчики в standby), I2C-драйвер инициализирован (400 кГц), MPU-6050 уже на шине (`0x68`).

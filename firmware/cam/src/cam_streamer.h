@@ -41,6 +41,11 @@ public:
     bool applyServerConfig(const CamConfigPacket &cfg);
     CamConfigPacket activeConfig() const;
 
+    /* Stop camera DMA and flash/PSRAM traffic while an OTA update writes the
+     * inactive app partition; resume restores the current mode. */
+    void suspendForOta();
+    bool resumeAfterOta();
+
     bool camOk() const { return cam_ok_; }
     uint16_t frameWidth() const { return width_; }
     uint16_t frameHeight() const { return height_; }

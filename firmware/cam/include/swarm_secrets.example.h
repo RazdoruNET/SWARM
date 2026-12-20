@@ -14,6 +14,9 @@
  * SWARM_AUTH_KEY. Generate with e.g. `openssl rand -hex 32`. */
 #define CAM_AUTH_KEY        "REPLACE_WITH_RANDOM_SHARED_KEY"
 
+/* Optional OTA password (ArduinoOTA/espota). Defaults to CAM_AUTH_KEY. */
+// #define CAM_OTA_PASSWORD    "ANOTHER_STRONG_PASSWORD"
+
 /* Optional field-provisioning SoftAP (disabled by default). */
 // #define CAM_ENABLE_SOFTAP 1
 // #define CAM_AP_SSID        "YOUR_CAM_AP_SSID"
