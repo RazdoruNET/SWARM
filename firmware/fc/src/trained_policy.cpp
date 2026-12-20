@@ -11,6 +11,20 @@ inline float clampf(float v, float lo, float hi) {
 }
 } // namespace
 
+TrainedPolicyInputs trainedPolicyInputsFromBodyTarget(bool valid,
+                                                      float fwd_m,
+                                                      float right_m) {
+    TrainedPolicyInputs in{};
+    if (!valid) {
+        return in;
+    }
+    in.t_fwd_m = fwd_m;
+    in.t_right_m = right_m;
+    in.yaw_err_deg = atan2f(right_m, fwd_m) * 57.2957795f;
+    in.chase = true;
+    return in;
+}
+
 void trainedPolicyFeatures(const TrainedPolicyInputs &in,
                            const uint16_t dist_mm[SWARM_TOF_COUNT],
                            float out[TRAINED_POLICY_FEATURE_COUNT]) {

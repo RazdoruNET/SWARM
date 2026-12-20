@@ -10,6 +10,9 @@
 #if __has_include("swarm_secrets.h")
 #include "swarm_secrets.h"
 #endif
+#if __has_include("../include/swarm_tuned_params.h")
+#include "../include/swarm_tuned_params.h"
+#endif
 
 #ifndef CAM_WIFI_CHANNEL
 #define CAM_WIFI_CHANNEL            6
@@ -110,7 +113,13 @@
  * report (server flag, neighbour beacon or local EdgeCV detection). */
 #define CAM_TARGET_ALERT_HOLD_MS    700u
 #define CAM_BEACON_PERIOD_MS        66u     /* ~15 Hz */
+#ifndef CAM_MISSION_TX_PERIOD_MS
+#ifdef SWARM_TUNED_MSG_PERIOD_MS
+#define CAM_MISSION_TX_PERIOD_MS    SWARM_TUNED_MSG_PERIOD_MS
+#else
 #define CAM_MISSION_TX_PERIOD_MS    200u    /* 5 Hz in autonomous mode */
+#endif
+#endif
 #define CAM_CAM_STATUS_PERIOD_MS    1000u
 #define CAM_NEIGHBOR_UART_PERIOD_MS 250u
 #define CAM_WIFI_RETRY_MS           5000u

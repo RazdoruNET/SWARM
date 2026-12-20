@@ -7,8 +7,8 @@
 #define SWARM_TUNED_MSG_PERIOD_MS    200u
 #define SWARM_TUNED_CONTACT_TTL_MS   6000u
 #define SWARM_TUNED_COST_W           1.0f
-#define SWARM_TUNED_URGENCY_W        0.55f
-#define SWARM_TUNED_HYSTERESIS       1.4f
+#define SWARM_TUNED_URGENCY_W        0.550000012f
+#define SWARM_TUNED_HYSTERESIS       1.39999998f
 #define SWARM_TUNED_RTB_BATTERY_MV   7250u  /* 2S simulator pack */
 #define SWARM_TUNED_RTB_BATTERY_MV_4S 14500u  /* same threshold on the real 4S board */
 #define SWARM_TUNED_BATT_WARN_MV_4S   14000u

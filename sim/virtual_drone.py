@@ -158,7 +158,8 @@ DOCK_LAND_TIMEOUT_S = 4.0
 DOCK_CHARGE_CURRENT_MA = 1200.0  # default 1C charge current
 DOCK_UNDOCK_HYSTERESIS_MV = 400  # re-arm only after pack recovers above return threshold
 
-TOF_MAX_RANGE_M = 4.0
+# VL53L1X in Short Distance mode (firmware/fc/src/tof_array.cpp) reaches ~1.3 m.
+TOF_MAX_RANGE_M = 1.3
 TOF_NOISE_SIGMA_MM = 6.0
 TOF_UPDATE_PERIOD_S = 0.02      # VL53L1X timing budget 20 ms
 CAMERA_TILT_DEG = 15.0
@@ -173,9 +174,7 @@ NAV_CENTER_MAX_ROLL_DEG = 12.0
 NAV_FORWARD_TILT_DEG = 8.0
 NAV_TURN_RATE_DPS = 60.0
 NAV_TURN_ANGLE_DEG = 75.0
-NAV_TURN_180_DEG = 180.0
 NAV_TURN_TIMEOUT_MS = 1400.0
-NAV_TURN_180_TIMEOUT_MS = 3200.0
 NAV_HOVER_THROTTLE = 500.0
 NAV_ALT_KP = 0.5
 NAV_THROTTLE_MIN = 280.0
@@ -548,19 +547,14 @@ class LocalNavigator:
 
             if front == SWARM_TOF_NONE or float(front) < NAV_FRONT_TURN_MM:
                 if left != SWARM_TOF_NONE and right != SWARM_TOF_NONE:
-                    if abs(float(left) - float(right)) < 60.0:
-                        turn_left = bool(self.rng.getrandbits(1))
-                    else:
-                        turn_left = float(left) >= float(right)
+                    turn_left = float(left) >= float(right)
                 elif left != SWARM_TOF_NONE:
-                    turn_left = float(left) >= float(right) if right != SWARM_TOF_NONE else False
+                    turn_left = False
                 elif right != SWARM_TOF_NONE:
                     turn_left = True
                 else:
-                    turn_left = bool(self.rng.getrandbits(1))
-                dead_end = (left != SWARM_TOF_NONE and right != SWARM_TOF_NONE and
-                            float(left) < 500.0 and float(right) < 500.0)
-                self.turn_angle_deg = NAV_TURN_180_DEG if dead_end else NAV_TURN_ANGLE_DEG
+                    turn_left = False
+                self.turn_angle_deg = NAV_TURN_ANGLE_DEG
                 self.state = 2 if turn_left else 3
                 self.turn_start_yaw = yaw_cw_deg
                 self.turn_start_ms = now_ms
@@ -569,28 +563,6 @@ class LocalNavigator:
                 out.yaw_rate_dps = -NAV_TURN_RATE_DPS if turn_left else NAV_TURN_RATE_DPS
                 out.state_name = self._state_name()
                 return out
-
-            # Opportunistically take open side branches at T-junctions so the
-            # 5-sensor explorer does not only turn at dead ends.
-            if now_ms >= self._next_intersection_check_ms:
-                self._next_intersection_check_ms = now_ms + 500.0
-                l_open = left != SWARM_TOF_NONE and float(left) > 2200.0
-                r_open = right != SWARM_TOF_NONE and float(right) > 2200.0
-                if (l_open or r_open) and (now_ms - self._last_turn_end_ms) > 900.0:
-                    if self.rng.random() < 0.55:
-                        if l_open and r_open:
-                            turn_left = bool(self.rng.getrandbits(1))
-                        else:
-                            turn_left = l_open
-                        self.turn_angle_deg = NAV_TURN_ANGLE_DEG
-                        self.state = 2 if turn_left else 3
-                        self.turn_start_yaw = yaw_cw_deg
-                        self.turn_start_ms = now_ms
-                        out.roll_deg = 0.0
-                        out.pitch_deg = 0.0
-                        out.yaw_rate_dps = -NAV_TURN_RATE_DPS if turn_left else NAV_TURN_RATE_DPS
-                        out.state_name = self._state_name()
-                        return out
 
             scale = 1.0
             if float(front) < NAV_FRONT_SLOW_MM:
@@ -610,8 +582,7 @@ class LocalNavigator:
             angle_done = delta <= -self.turn_angle_deg
         else:
             angle_done = delta >= self.turn_angle_deg
-        timeout_limit = NAV_TURN_180_TIMEOUT_MS if self.turn_angle_deg >= 150.0 else NAV_TURN_TIMEOUT_MS
-        if angle_done or (now_ms - self.turn_start_ms) > timeout_limit:
+        if angle_done or (now_ms - self.turn_start_ms) > NAV_TURN_TIMEOUT_MS:
             self.state = 1
             self._last_turn_end_ms = now_ms
             out.yaw_rate_dps = 0.0
@@ -1074,12 +1045,12 @@ class VirtualDrone:
                 visuals.append((origins[i], ends[i], False))
                 continue
             dist_mm = frac * TOF_MAX_RANGE_M * 1000.0
-            if dist_mm > 4000.0:
+            if dist_mm > TOF_MAX_RANGE_M * 1000.0:
                 dist_values.append(SWARM_TOF_NONE)
                 visuals.append((origins[i], ends[i], False))
                 continue
             noisy = dist_mm + self.rng.gauss(0.0, TOF_NOISE_SIGMA_MM)
-            noisy = _clamp(noisy, 20.0, 4000.0)
+            noisy = _clamp(noisy, 20.0, TOF_MAX_RANGE_M * 1000.0)
             mm = int(round(noisy))
             dist_values.append(mm)
             bumper = mm < BUMPER_D0_MM

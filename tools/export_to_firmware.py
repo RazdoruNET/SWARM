@@ -147,7 +147,9 @@ def _float_literal(v: float) -> str:
     v = float(v)
     if not math.isfinite(v):
         return "NAN"
-    s = f"{v:.9g}"
+    # Round-trip through binary32 first so the C literal compiles to the exact
+    # same float as the FNV-1a checksum table (9 digits of float32 suffice).
+    s = f"{float(np.float32(v)):.9g}"
     if "." not in s and "e" not in s and "E" not in s:
         s += ".0"
     return s + "f"
@@ -256,7 +258,11 @@ _HOST_TEST_SRC = r"""
 
 int main(void) {
     for (int i = 0; i < TrainedPolicy::count(); ++i) {
-        printf("CHECKSUM %d %u\n", i, (unsigned)TrainedPolicy::entryChecksum(i));
+        const uint32_t stored = TrainedPolicy::entryChecksum(i);
+        const uint32_t computed =
+            TrainedPolicy::checksum(kTrainedPolicies[i].w);
+        printf("CHECKSUM %d %u %u\n", i, (unsigned)stored,
+               (unsigned)computed);
     }
     int idx = -1;
     float t_fwd, t_right, v_fwd, v_right, yaw_err;
@@ -364,6 +370,7 @@ def verify_export(entries: List[Dict], fc_dir: Path, shared_dir: Path,
 
         ok = True
         c_checksums: Dict[int, int] = {}
+        c_computed: Dict[int, int] = {}
         c_cases: List[List[str]] = []
         for line in run.stdout.splitlines():
             parts = line.split()
@@ -371,6 +378,7 @@ def verify_export(entries: List[Dict], fc_dir: Path, shared_dir: Path,
                 continue
             if parts[0] == "CHECKSUM":
                 c_checksums[int(parts[1])] = int(parts[2])
+                c_computed[int(parts[1])] = int(parts[3])
             elif parts[0] == "CASE":
                 c_cases.append(parts[1:])
             elif parts[0] == "SELECT_FAIL":
@@ -380,9 +388,11 @@ def verify_export(entries: List[Dict], fc_dir: Path, shared_dir: Path,
         for i, e in enumerate(entries):
             expect = fnv1a_weights(e["weights"])
             got = c_checksums.get(i)
-            if got != expect:
+            compiled = c_computed.get(i)
+            if got != expect or compiled != expect:
                 print(f"[verify] checksum mismatch for {e['name']}: "
-                      f"C=0x{got or 0:08X} py=0x{expect:08X}")
+                      f"stored=0x{got or 0:08X} "
+                      f"compiled=0x{compiled or 0:08X} py=0x{expect:08X}")
                 ok = False
 
         if len(c_cases) != len(test_cases):

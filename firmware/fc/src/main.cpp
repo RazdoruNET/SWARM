@@ -1316,9 +1316,32 @@ static void fcTaskLoop(void *arg) {
                         cqb_prev_engaged = false;
                         Serial.println("[FC] CQB nav inactive -> legacy nav");
                     }
+                    /* Feed the trained policy the same body-frame target
+                     * vector the simulator uses.  Velocity features remain 0
+                     * (the FC has no flow/odometry yet). */
+                    TrainedPolicyInputs policy_in{};
+                    if (shared_target) {
+                        policy_in = trainedPolicyInputsFromBodyTarget(
+                            true, (float)sv.rel_cm[0] / 100.0f,
+                            -(float)sv.rel_cm[1] / 100.0f);
+                    } else if (radar_fresh) {
+                        const float rx_m = (float)radar_pkt.x_cm / 100.0f;
+                        const float ry_m = (float)radar_pkt.y_cm / 100.0f;
+                        const float range_m =
+                            (radar_pkt.range_cm > 0)
+                                ? (float)radar_pkt.range_cm / 100.0f
+                                : sqrtf(rx_m * rx_m + ry_m * ry_m);
+                        const float target_yaw =
+                            atan2f(-ry_m, rx_m) * 57.2957795f;
+                        const float br =
+                            radarWrapDeg(target_yaw - est.yaw_deg) * 0.0174532925f;
+                        policy_in = trainedPolicyInputsFromBodyTarget(
+                            true, range_m * cosf(br), range_m * sinf(br));
+                    }
                     NavOutput nav_out = nav.update(FC_LOOP_DT, now, tof_dist,
                                                    tof_ok_task, est.yaw_deg,
-                                                   g_altitude_layer_mm);
+                                                   g_altitude_layer_mm,
+                                                   &policy_in);
                     throttle_cmd = nav_out.throttle;
                     roll_sp = nav_out.roll_deg;
                     pitch_sp = nav_out.pitch_deg;

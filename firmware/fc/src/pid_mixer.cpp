@@ -147,11 +147,11 @@ void PidMixer::mix(uint16_t throttle, float roll, float pitch, float yaw,
         t = (float)MOTOR_MAX;
     }
 
-    /* X quad per README.md section 2.6 */
-    float m1 = t - roll - pitch - yaw; /* FR CW  */
-    float m2 = t + roll - pitch + yaw; /* FL CCW */
-    float m3 = t - roll + pitch + yaw; /* RR CCW */
-    float m4 = t + roll + pitch - yaw; /* RL CW  */
+    /* X quad per README.md section 3.6 (pitch + = nose up: raise front motors) */
+    float m1 = t - roll + pitch - yaw; /* FR CW  */
+    float m2 = t + roll + pitch + yaw; /* FL CCW */
+    float m3 = t - roll - pitch + yaw; /* RR CCW */
+    float m4 = t + roll - pitch - yaw; /* RL CW  */
 
     const float raw[MOTOR_COUNT] = {m1, m2, m3, m4};
     for (int i = 0; i < MOTOR_COUNT; ++i) {

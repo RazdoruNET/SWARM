@@ -285,10 +285,10 @@ IMU и дальномеры делят одну шину I2C (`GPIO 21/22`); MPU
 Соглашения: `roll +` — правый крен (правая сторона вниз), `pitch +` — нос вверх, `yaw +` — нос вправо (по часовой стрелке сверху). Диапазон команды мотора `0..1000` (0–100 %), при `ARMED` минимальный газ `MOTOR_IDLE = 50`.
 
 ```text
-M1 (FR, CW)  = T - roll - pitch - yaw
-M2 (FL, CCW) = T + roll - pitch + yaw
-M3 (RR, CCW) = T - roll + pitch + yaw
-M4 (RL, CW)  = T + roll + pitch - yaw
+M1 (FR, CW)  = T - roll + pitch - yaw
+M2 (FL, CCW) = T + roll + pitch + yaw
+M3 (RR, CCW) = T - roll - pitch + yaw
+M4 (RL, CW)  = T + roll - pitch - yaw
 ```
 
 При смене прошивки ESC (DShot вместо PWM) меняется только драйвер вывода, микшер и логика не затрагиваются.

@@ -46,6 +46,13 @@ struct TrainedPolicyOut {
 #define TRAINED_POLICY_ALT_HOLD_MM    500.0f
 #define TRAINED_POLICY_YAW_SCALE_DEG  60.0f
 
+/* Build policy inputs from a target vector in body axes (forward/right, m).
+ * Same convention as VirtualDrone._policy_features() in the simulator:
+ * yaw_err is + when the target is to the right (clockwise). */
+TrainedPolicyInputs trainedPolicyInputsFromBodyTarget(bool valid,
+                                                      float fwd_m,
+                                                      float right_m);
+
 void trainedPolicyFeatures(const TrainedPolicyInputs &in,
                            const uint16_t dist_mm[SWARM_TOF_COUNT],
                            float out[TRAINED_POLICY_FEATURE_COUNT]);
