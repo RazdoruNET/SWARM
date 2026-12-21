@@ -38,6 +38,16 @@ ENEMY_CRUISE_Z = 1.25
 ENEMY_DIVE_SPEED_MPS = 5.2
 PVO_ASSET_Z = 0.35
 
+# Trainable PVO interceptor parameters (optimised by CEM in train_all_cycle).
+PVO_TUNING_NAMES = (
+    "lead_gain", "pitch_lead_gain", "align_cone_deg", "reload_s",
+    "missile_speed", "missile_turn_dps", "fuse_radius_m",
+    "turret_priority_weight",
+)
+PVO_TUNING_DEFAULT = (0.8, 0.6, 9.0, 1.0, 22.0, 260.0, 0.75, 0.15)
+PVO_TUNING_LOW = (0.20, 0.10, 3.0, 0.40, 14.0, 120.0, 0.35, 0.0)
+PVO_TUNING_HIGH = (1.50, 1.20, 15.0, 2.00, 28.0, 420.0, 1.10, 1.0)
+
 
 @dataclass
 class EnemyKamikaze:
@@ -78,10 +88,25 @@ class PvoScenario:
     """PVO complex + waves of enemy kamikaze drones."""
 
     def __init__(self, client: int, maze, rng: Optional[random.Random] = None,
-                 enemies: int = 4, radar_range: float = PVO_RADAR_RANGE_M) -> None:
+                 enemies: int = 4, radar_range: float = PVO_RADAR_RANGE_M,
+                 tuning: Optional[Sequence[float]] = None) -> None:
         self.client = client
         self.maze = maze
         self.rng = rng or random.Random(2024)
+        vals = list(PVO_TUNING_DEFAULT)
+        if tuning is not None:
+            try:
+                raw = list(tuning.tolist() if hasattr(tuning, "tolist")
+                           else tuning)
+                for i in range(min(len(vals), len(raw))):
+                    vals[i] = float(raw[i])
+            except Exception:
+                pass
+        self.tuning = [min(PVO_TUNING_HIGH[i], max(PVO_TUNING_LOW[i], vals[i]))
+                       for i in range(len(vals))]
+        (self.lead_gain, self.pitch_lead_gain, self.align_cone_deg,
+         self.reload_s, self.missile_speed, self.missile_turn_dps,
+         self.fuse_radius_m, self.turret_priority_weight) = self.tuning
         self.enemy_count = max(1, min(10, int(enemies)))
         self.radar_range = float(radar_range)
         self.asset_xy: Tuple[float, float] = maze.start_center
@@ -426,7 +451,7 @@ class PvoScenario:
                 continue
             # Prioritise drones closest to the asset, then nearest to turret.
             score = math.hypot(e.x - self.asset_xy[0], e.y - self.asset_xy[1])
-            score += 0.15 * d
+            score += self.turret_priority_weight * d
             if score < best_score:
                 best_score = score
                 best = e
@@ -436,10 +461,11 @@ class PvoScenario:
         tx, ty = self.turret_xy
         target = self._select_target(sim_now)
         if target is not None:
-            lead = math.hypot(target.x - tx, target.y - ty) / PVO_MISSILE_SPEED
-            px = target.x + target.vx * lead * 0.8
-            py = target.y + target.vy * lead * 0.8
-            pz = target.z + target.vz * lead * 0.6
+            lead = (math.hypot(target.x - tx, target.y - ty) /
+                    self.missile_speed)
+            px = target.x + target.vx * lead * self.lead_gain
+            py = target.y + target.vy * lead * self.lead_gain
+            pz = target.z + target.vz * lead * self.pitch_lead_gain
             dx, dy, dz = px - tx, py - ty, pz - PVO_TURRET_PIVOT_Z
             desired_yaw = math.atan2(dy, dx)
             desired_pitch = math.atan2(dz, max(0.05, math.hypot(dx, dy)))
@@ -448,8 +474,8 @@ class PvoScenario:
             self.turret_yaw += max(-max_step, min(max_step, dyaw))
             dpitch = desired_pitch - self.turret_pitch
             self.turret_pitch += max(-max_step, min(max_step, dpitch))
-            aligned = (abs(dyaw) <= math.radians(PVO_ALIGN_CONE_DEG) and
-                       abs(dpitch) <= math.radians(PVO_ALIGN_CONE_DEG))
+            aligned = (abs(dyaw) <= math.radians(self.align_cone_deg) and
+                       abs(dpitch) <= math.radians(self.align_cone_deg))
             dist = math.hypot(target.x - tx, target.y - ty)
             if (aligned and sim_now >= self.next_fire_at and
                     dist <= PVO_ENGAGE_RANGE_M):
@@ -472,15 +498,16 @@ class PvoScenario:
         my = ty + sy * cp * PVO_BARREL_LEN
         mz = PVO_TURRET_PIVOT_Z + sp * PVO_BARREL_LEN
         # Aim straight at the (slightly led) target point.
-        lead = math.hypot(target.x - mx, target.y - my, target.z - mz) / PVO_MISSILE_SPEED
-        ax = target.x + target.vx * lead * 0.8
-        ay = target.y + target.vy * lead * 0.8
-        az = target.z + target.vz * lead * 0.6
+        lead = (math.hypot(target.x - mx, target.y - my, target.z - mz) /
+                self.missile_speed)
+        ax = target.x + target.vx * lead * self.lead_gain
+        ay = target.y + target.vy * lead * self.lead_gain
+        az = target.z + target.vz * lead * self.pitch_lead_gain
         dx, dy, dz = ax - mx, ay - my, az - mz
         norm = math.sqrt(dx * dx + dy * dy + dz * dz) or 1.0
-        vx = dx / norm * PVO_MISSILE_SPEED
-        vy = dy / norm * PVO_MISSILE_SPEED
-        vz = dz / norm * PVO_MISSILE_SPEED
+        vx = dx / norm * self.missile_speed
+        vy = dy / norm * self.missile_speed
+        vz = dz / norm * self.missile_speed
         body = self._spawn_missile_body(mx, my, mz)
         self.missiles.append(Missile(
             missile_id=self._next_missile_id, body_id=body,
@@ -488,7 +515,7 @@ class PvoScenario:
             target_id=target.enemy_id, born=sim_now))
         self._next_missile_id += 1
         self.missiles_fired += 1
-        self.next_fire_at = sim_now + PVO_RELOAD_S
+        self.next_fire_at = sim_now + self.reload_s
         print(f"[PVO] SAM launch #{self.missiles_fired} -> enemy "
               f"#{target.enemy_id}", flush=True)
 
@@ -505,7 +532,7 @@ class PvoScenario:
                 norm = math.sqrt(dx * dx + dy * dy + dz * dz) or 1.0
                 des = (dx / norm * speed, dy / norm * speed, dz / norm * speed)
                 # Limit the turn rate (pure pursuit).
-                max_turn = math.radians(PVO_MISSILE_TURN_DPS) * dt
+                max_turn = math.radians(self.missile_turn_dps) * dt
                 cur_yaw = math.atan2(m.vy, m.vx)
                 cur_pitch = math.atan2(m.vz, math.hypot(m.vx, m.vy))
                 des_yaw = math.atan2(des[1], des[0])
@@ -543,7 +570,7 @@ class PvoScenario:
             for e in self.enemies:
                 if not e.alive:
                     continue
-                if math.hypot(e.x - m.x, e.y - m.y, e.z - m.z) <= PVO_FUSE_RADIUS_M:
+                if math.hypot(e.x - m.x, e.y - m.y, e.z - m.z) <= self.fuse_radius_m:
                     m.alive = False
                     try:
                         p.removeBody(m.body_id, physicsClientId=self.client)

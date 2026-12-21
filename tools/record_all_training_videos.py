@@ -821,9 +821,16 @@ def _record_single(spec: ScenarioSpec, cond: dict, args) -> Path:
                 sink, width, height, fps, duration, renderer,
                 f"{spec.key}  |  {cond['name']}",
                 _markers_pvo, _hud_pvo)
+            pvo_tuning = None
+            pvo_policy = CYCLE_DIR / f"policy_{spec.key}.npz"
+            if pvo_policy.exists():
+                try:
+                    pvo_tuning = np.load(str(pvo_policy))["weights"]
+                except Exception:
+                    pvo_tuning = None
             res = run_pvo_episode(
                 cond, enemies=4, duration=duration, client=client,
-                frame_cb=pump)
+                frame_cb=pump, tuning=pvo_tuning)
             if res is None:
                 raise RuntimeError("pvo episode returned None")
             pump.finish()

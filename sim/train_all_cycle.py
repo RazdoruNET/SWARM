@@ -55,7 +55,12 @@ _SHARED = _HERE.parent / "shared"
 if str(_SHARED) not in sys.path:
     sys.path.insert(0, str(_SHARED))
 
-from air_defense import PvoScenario
+from air_defense import (
+    PVO_TUNING_DEFAULT,
+    PVO_TUNING_HIGH,
+    PVO_TUNING_LOW,
+    PvoScenario,
+)
 from viewer_wall import FpvWall
 from maze_builder import MazeBuilder
 from swarm_intellect import SwarmConfig, SwarmMind
@@ -637,7 +642,8 @@ def run_pvo_episode(cond: dict, enemies: int, duration: float = 25.0,
                     client: Optional[int] = None,
                     hud: Optional[ShowHud] = None,
                     hud_ctx: Optional[Dict[str, str]] = None,
-                    frame_cb=None
+                    frame_cb=None,
+                    tuning=None
                     ) -> Optional[Dict[str, float]]:
     seed = int(cond["seed"]) + int(seed_offset)
     own_client = client is None
@@ -651,7 +657,7 @@ def run_pvo_episode(cond: dict, enemies: int, duration: float = 25.0,
         if hud is not None:
             hud.begin(maze)
         pvo = PvoScenario(client, maze, rng=random.Random(seed * 3 + 1),
-                          enemies=enemies)
+                          enemies=enemies, tuning=tuning)
         _viewer_rendering(client, hud, True)
         t = 0.0
         frame_i = 0
@@ -1014,51 +1020,176 @@ def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
     }
 
 
-def run_pvo_stage(cond: dict, args, elapsed_fn: Callable[[], float],
+PVO_INIT_SIGMA = np.array([0.35, 0.30, 4.0, 0.40, 4.0, 80.0, 0.20, 0.30],
+                           dtype=np.float64)
+
+
+def _pvo_clip(vec) -> np.ndarray:
+    arr = np.asarray(vec, dtype=np.float64).reshape(-1)
+    low = np.asarray(PVO_TUNING_LOW, dtype=np.float64)
+    high = np.asarray(PVO_TUNING_HIGH, dtype=np.float64)
+    if arr.size < low.size:
+        pad = np.asarray(PVO_TUNING_DEFAULT, dtype=np.float64)[arr.size:]
+        arr = np.concatenate([arr, pad])
+    return np.clip(arr[:low.size], low, high)
+
+
+def run_pvo_stage(spec: ScenarioSpec, cond: dict, args,
+                  elapsed_fn: Callable[[], float], models_dir: Path,
                   client: Optional[int] = None,
                   hud: Optional[ShowHud] = None,
                   hud_footer: str = ""
                   ) -> Optional[dict]:
+    """CEM training of the PVO turret/interceptor parameters."""
     t0 = time.time()
-    rows = []
-    pvo_seconds = float(cond.get("pvo_seconds", 25.0))
-    for rep in range(3):
+    cycle_dir = models_dir / "cycle"
+    cycle_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = cycle_dir / f"checkpoint_{spec.key}.npz"
+    ckpt = None
+    if ckpt_path.exists():
+        try:
+            data = np.load(str(ckpt_path))
+            ckpt = {
+                "mean": _pvo_clip(data["mean"]),
+                "sigma": np.asarray(data["sigma"], dtype=np.float64).reshape(-1),
+                "generation": int(data["generation"]),
+                "best_reward": float(data["best_reward"]),
+                "best_weights": _pvo_clip(data["best_weights"]),
+                "policy_weights": _pvo_clip(data["policy_weights"])
+                if "policy_weights" in data.files else None,
+                "policy_val_reward": float(data["policy_val_reward"])
+                if "policy_val_reward" in data.files else -1e18,
+            }
+            if ckpt["policy_weights"] is None:
+                ckpt["policy_weights"] = ckpt["mean"].copy()
+        except Exception:
+            ckpt = None
+    if ckpt is None:
+        base = _pvo_clip(PVO_TUNING_DEFAULT)
+        ckpt = {
+            "mean": base.copy(), "sigma": PVO_INIT_SIGMA.copy(),
+            "generation": 0, "best_reward": -1e18,
+            "best_weights": base.copy(), "policy_weights": base.copy(),
+            "policy_val_reward": -1e18,
+        }
+    gen = int(ckpt["generation"]) + 1
+    mean = _pvo_clip(ckpt["mean"])
+    sigma = np.asarray(ckpt["sigma"], dtype=np.float64).reshape(-1)
+    if sigma.size != mean.size:
+        sigma = PVO_INIT_SIGMA.copy()
+    sigma = np.maximum(sigma, 1e-3)
+    best_reward = float(ckpt["best_reward"])
+    best_weights = _pvo_clip(ckpt["best_weights"])
+    policy_weights = _pvo_clip(ckpt["policy_weights"])
+    cur_val = float(ckpt.get("policy_val_reward", -1e18))
+
+    rng = np.random.RandomState(
+        (args.seed * 131 + 6 * 1009 + gen * 37) % (2 ** 31 - 1))
+    train_cond = dict(cond)
+    train_cond["seed"] = int(cond["seed"]) + 1000 * (gen % 4) + 17
+    val_cond = dict(cond)
+    val_cond["seed"] = int(cond["seed"]) + 555
+    duration = max(8.0, min(float(cond.get("pvo_seconds", 25.0)),
+                            max(8.0, float(args.episode_seconds) * 1.5)))
+
+    candidates = [mean.copy()]
+    if np.max(np.abs(policy_weights - mean)) > 1e-9:
+        candidates.append(policy_weights.copy())
+    while len(candidates) < int(args.population):
+        candidates.append(_pvo_clip(mean + sigma * rng.randn(mean.size)))
+
+    results = []
+    for ci, cand in enumerate(candidates):
         ctx = {
-            "title": (f"TRAIN CYCLE | pvo (air defence) | {cond['name']} | "
-                      f"episode {rep + 1}/3"),
-            "line3": f"PVO turret vs kamikaze waves (enemies {args.pvo_enemies})",
+            "title": (f"TRAIN CYCLE | pvo | {cond['name']} | gen {gen} | "
+                      f"CANDIDATE {ci + 1}/{len(candidates)}"),
+            "line3": (f"CEM PVO parameters | population {len(candidates)} | "
+                      f"enemies {args.pvo_enemies}"),
             "line4": hud_footer,
         }
-        stats = run_pvo_episode(cond, args.pvo_enemies, duration=pvo_seconds,
-                                seed_offset=rep * 97,
-                                stop_check=stop_requested,
-                                client=client, hud=hud, hud_ctx=ctx)
+        stats = run_pvo_episode(
+            train_cond, args.pvo_enemies, duration=duration, seed_offset=0,
+            tuning=cand, stop_check=stop_requested, client=client, hud=hud,
+            hud_ctx=ctx)
         if stats is None:
             return None
-        rows.append(stats)
-    avg_int = sum(r["pvo_intercepts"] for r in rows) / len(rows)
-    avg_imp = sum(r["pvo_impacts"] for r in rows) / len(rows)
+        reward = 10.0 * stats["pvo_intercepts"] - 10.0 * stats["pvo_impacts"]
+        results.append((reward, stats, cand))
+
+    results.sort(key=lambda item: item[0], reverse=True)
+    elites_n = max(1, min(int(args.elites), len(results)))
+    elite_weights = np.stack([r[2] for r in results[:elites_n]], axis=0)
+    new_mean = _pvo_clip(elite_weights.mean(axis=0))
+    new_sigma = np.maximum(elite_weights.std(axis=0),
+                           0.02 * (np.asarray(PVO_TUNING_HIGH) -
+                                   np.asarray(PVO_TUNING_LOW)))
+    train_best = float(results[0][0])
+    train_mean = float(np.mean([r[0] for r in results]))
+    if train_best > best_reward:
+        best_reward = train_best
+        best_weights = _pvo_clip(results[0][2])
+
+    def _val(tuning) -> Optional[float]:
+        st = run_pvo_episode(
+            val_cond, args.pvo_enemies, duration=duration, seed_offset=0,
+            tuning=tuning, stop_check=stop_requested, client=client, hud=hud,
+            hud_ctx={"title": f"TRAIN CYCLE | pvo | {cond['name']} | VALIDATE",
+                     "line3": f"gen {gen} validation", "line4": hud_footer})
+        if st is None:
+            return None
+        return 10.0 * st["pvo_intercepts"] - 10.0 * st["pvo_impacts"]
+
+    cand_val = _val(new_mean)
+    if cand_val is None:
+        return None
+    if cur_val <= -1e17:
+        cur_val_eval = _val(policy_weights)
+        if cur_val_eval is None:
+            return None
+        cur_val = cur_val_eval
+    accepted = bool(cand_val > cur_val + 1e-6)
+    if accepted:
+        policy_weights = new_mean.copy()
+        cur_val = cand_val
     wall_s = time.time() - t0
-    print(f"[cycle] {'pvo':17s} loc={cond['name']:11s} "
-          f"intercepts={avg_int:.1f} impacts={avg_imp:.1f} "
+    avg_int = float(np.mean([r[1]["pvo_intercepts"]
+                             for r in results[:elites_n]]))
+    avg_imp = float(np.mean([r[1]["pvo_impacts"]
+                             for r in results[:elites_n]]))
+
+    save_npz_atomic(
+        ckpt_path, mean=new_mean, sigma=new_sigma,
+        generation=np.array(gen), best_weights=best_weights,
+        best_reward=np.array(best_reward), policy_weights=policy_weights,
+        policy_val_reward=np.array(cur_val))
+    save_policy_file(cycle_dir / f"policy_{spec.key}.npz", policy_weights,
+                     spec, cond, gen, cur_val)
+    print(f"[cycle] {spec.key:17s} loc={cond['name']:11s} gen={gen:4d} "
+          f"train best={train_best:+6.1f} mean={train_mean:+6.1f} "
+          f"val new={cand_val:+6.1f} cur={cur_val:+6.1f} "
+          f"{'ACCEPT' if accepted else 'keep'} "
+          f"(int={avg_int:.1f} impact={avg_imp:.1f}) "
           f"[{wall_s:.0f}s, elapsed {elapsed_fn():.0f}s]", flush=True)
     return {
         "row": {
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
             "elapsed_s": round(elapsed_fn(), 1),
-            "scenario": "pvo", "regime": "pvo",
-            "location": cond["name"], "generation": 0,
-            "train_best": round(10.0 * avg_int - 10.0 * avg_imp, 2),
-            "train_mean": "", "val_candidate": "", "val_current": "",
-            "accepted": "",
+            "scenario": spec.key, "regime": "pvo",
+            "location": cond["name"], "generation": gen,
+            "train_best": round(train_best, 2),
+            "train_mean": round(train_mean, 2),
+            "val_candidate": round(cand_val, 2),
+            "val_current": round(cur_val, 2),
+            "accepted": 1 if accepted else 0,
             "intercepted": "", "breaches": "", "walls": "", "flags": "",
             "gun_shots": "", "gun_hits": "", "evasions": "",
             "pyro_launches": "", "pyro_detonations": "", "pyro_hits": "",
             "pvo_intercepts": round(avg_int, 1),
             "pvo_impacts": round(avg_imp, 1),
-            "episode_seconds": pvo_seconds,
+            "episode_seconds": duration,
             "wall_s": round(wall_s, 1),
-        }
+        },
+        "policy_weights": policy_weights,
     }
 
 
@@ -1360,7 +1491,7 @@ def main(argv=None) -> int:
                   f"...", flush=True)
             footer = hud_footer()
             if spec.regime == "pvo":
-                result = run_pvo_stage(cond, args, elapsed,
+                result = run_pvo_stage(spec, cond, args, elapsed, models_dir,
                                        client=show_client, hud=hud,
                                        hud_footer=footer)
             elif spec.kind == "mag_train":

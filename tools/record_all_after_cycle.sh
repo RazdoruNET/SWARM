@@ -11,11 +11,14 @@ echo "[watcher] started $(date '+%Y-%m-%d %H:%M:%S'); waiting for cycle pid=${CY
 if [ -n "$CYCLE_PID" ]; then
   while kill -0 "$CYCLE_PID" 2>/dev/null; do sleep 30; done
 fi
-echo "[watcher] training cycle stopped $(date '+%Y-%m-%d %H:%M:%S'); starting all-video recording" >> "$LOG"
+echo "[watcher] training cycle stopped $(date '+%Y-%m-%d %H:%M:%S'); waiting for any active recorder" >> "$LOG"
+while pgrep -f "tools/record_all_training_videos.py" >/dev/null 2>&1; do sleep 30; done
+echo "[watcher] refreshing all-video batch with fully trained policies" >> "$LOG"
 cd "$ROOT"
 "$ROOT/.venv/bin/python" -u tools/record_all_training_videos.py \
-  --workers 4 --duration 30 --size 1600x900 --fps 20 --out-dir "$OUT" >> "$LOG" 2>&1
+  --workers 4 --duration 30 --size 1600x900 --fps 20 --out-dir "$OUT" --force >> "$LOG" 2>&1
 RC=$?
-echo "[watcher] recording finished rc=$RC $(date '+%Y-%m-%d %H:%M:%S')" >> "$LOG"
+"$ROOT/.venv/bin/python" tools/training_statistics.py >> "$LOG" 2>&1
+echo "[watcher] recording+stats finished rc=$RC $(date '+%Y-%m-%d %H:%M:%S')" >> "$LOG"
 echo "$RC" > "$OUT/done.rc"
 exit "$RC"
