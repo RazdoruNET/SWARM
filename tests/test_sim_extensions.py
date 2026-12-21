@@ -265,6 +265,16 @@ class TrainingCycleExtensionTests(unittest.TestCase):
         self.assertEqual(by_key["race_maze"].policy_profile, "racing")
         self.assertEqual(by_key["evade_melee"].policy_profile, "evasion")
 
+    def test_cycle_locations_include_robot_dogs_and_dog_assault(self):
+        self.assertIn("dog_assault",
+                      {s.key for s in train_all_cycle.SCENARIOS})
+        dog_spec = [s for s in train_all_cycle.SCENARIOS
+                    if s.key == "dog_assault"][0]
+        self.assertGreaterEqual(int(dog_spec.robot_dogs or 0), 1)
+        for loc in train_all_cycle.LOCATIONS:
+            self.assertGreaterEqual(int(loc.get("robot_dogs", 0)), 1,
+                                    loc["name"])
+
     def test_profile_checkpoints_roundtrip(self):
         with tempfile.TemporaryDirectory() as td:
             md = Path(td)

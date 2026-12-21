@@ -89,6 +89,15 @@ SMOKE_RADIUS_M = 3.8
 SMOKE_DURATION_S = 6.0
 SMOKE_COOLDOWN_S = 10.0
 DRONE_GUN_DAMAGE = 25.0
+ROBOT_DOG_DAMAGE = 20.0
+ROBOT_DOG_BURST_SHOTS = 6
+ROBOT_DOG_BURST_COOLDOWN_S = 1.1
+ROBOT_DOG_BLIND_SCALE = 0.75
+HEARING_RANGE_HUMAN_M = 14.0
+HEARING_RANGE_DOG_M = 17.0
+HEARING_HOLD_S = 1.4
+HEARING_REPATH_S = 0.55
+HEARING_WALL_ATTEN = 0.45
 TACTIC_BOUND_PERIOD_S = 1.6
 TACTIC_HOLD_FRACTION = 0.22
 
@@ -162,6 +171,17 @@ class Mannequin:
     smoke_cooldown: float = 0.0
     cover_until: float = 0.0
     bound_offset: float = 0.0
+    is_robot: bool = False
+    rifle_auto: bool = False
+    optics_blind_until: float = 0.0
+    heard_x: float = 0.0
+    heard_y: float = 0.0
+    heard_until: float = 0.0
+    hearing_level: float = 0.0
+    investigate_cell: Optional[Tuple[int, int]] = None
+    investigating: bool = False
+    hear_repath_at: float = 0.0
+    hear_target_id: int = 0
 
 
 class TrainingScenario:
@@ -177,7 +197,8 @@ class TrainingScenario:
                  shooters: int = 0,
                  evade: bool = True,
                  endless: bool = False,
-                 spawn_radius_m: float = 0.0) -> None:
+                 spawn_radius_m: float = 0.0,
+                 robot_dogs: int = 0) -> None:
         self.client = client
         self.maze = maze
         self.rng = rng or random.Random(4242)
@@ -196,7 +217,10 @@ class TrainingScenario:
         self.pyro_hits = 0
         self._blasts: List[Tuple[int, float]] = []
         self.evade_enabled = bool(evade)
-        self.enemy_fire_enabled = int(shooters) > 0
+        robot_dogs = max(0, min(6, int(robot_dogs)))
+        self.robot_dog_count = robot_dogs
+        self.robot_dogs_spawned = 0
+        self.enemy_fire_enabled = int(shooters) > 0 or robot_dogs > 0
         self.shooter_count = max(0, int(shooters))
         self.gun_shots = 0
         self.gun_hits = 0
@@ -229,10 +253,12 @@ class TrainingScenario:
         self.smokes = 0
         self.drone_blinds = 0
         self.stagger_events = 0
+        self.hearing_contacts = 0
         self._effects: List[Tuple[int, float]] = []
         self._smoke_clouds: List[dict] = []
 
         count = max(1, min(12, int(count)))
+        total_count = count + robot_dogs
         armed_count = max(1, int(round(count * max(0.0, min(1.0, armed_ratio)))))
         armed_flags = [True] * armed_count + [False] * (count - armed_count)
         self.rng.shuffle(armed_flags)
@@ -249,7 +275,7 @@ class TrainingScenario:
         self._assault_group_cursor = 0
         self.assault_span: float = 1.0
         if self.assault:
-            self._init_assault_geometry(count)
+            self._init_assault_geometry(total_count)
 
         used: set = set()
         self.mannequins: List[Mannequin] = []
@@ -296,10 +322,47 @@ class TrainingScenario:
                 self._apply_headstart(mq)
             self.mannequins.append(mq)
 
+        # Quadruped combat robots with a back-mounted automatic rifle.
+        for i in range(robot_dogs):
+            if self.assault:
+                cell = self._assault_entry_cell(occupied=used)
+            else:
+                cell = self._pick_cell(start_cell, used, min_dist_cells=2,
+                                       near_xy=maze.start_center,
+                                       max_dist_m=self.spawn_radius_m)
+            used.add(cell)
+            cx, cy = maze.cell_center(*cell)
+            body_id = self._create_robot_dog_body(cx, cy)
+            mq = Mannequin(
+                mannequin_id=count + i + 1,
+                armed=True,
+                body_id=body_id,
+                row=cell[0],
+                col=cell[1],
+                x=cx,
+                y=cy,
+                speed=self.mannequin_speed * 1.25,
+                can_surrender=False,
+                entry_cell=cell,
+                is_robot=True,
+                rifle_auto=True,
+                shooter=True,
+                start_dist_m=self._dist_to_objective(cx, cy),
+            )
+            mq.weapon_body_id = self._create_dog_rifle_body(cx, cy)
+            mq.flag_body_id = -1
+            mq.bound_offset = (i * 0.41) % TACTIC_BOUND_PERIOD_S
+            self._sync_accessories(mq)
+            if self.assault:
+                self._route_to_objective(mq)
+                self._apply_headstart(mq)
+            self.mannequins.append(mq)
+            self.robot_dogs_spawned += 1
+
         if self.assault:
             self._create_objective_marker()
         if self.shooter_count > 0:
-            armed = [m for m in self.mannequins if m.armed]
+            armed = [m for m in self.mannequins if m.armed and not m.is_robot]
             for mq in armed[:self.shooter_count]:
                 mq.shooter = True
         self._guidance: Dict[int, Dict[str, object]] = {}
@@ -459,6 +522,8 @@ class TrainingScenario:
         mq.path.clear()
         for other in self.mannequins:
             other.mothership_kill_done = True
+            other.investigating = False
+            other.investigate_cell = None
             other.path.clear()
             if self.is_threat(other):
                 self._route_to_exit(other)
@@ -525,6 +590,11 @@ class TrainingScenario:
             mq.stagger_vx = 0.0
             mq.stagger_vy = 0.0
             mq.shock_until = 0.0
+            mq.optics_blind_until = 0.0
+            mq.heard_until = 0.0
+            mq.investigating = False
+            mq.investigate_cell = None
+            mq.hear_target_id = 0
             mq.mothership_kill_done = False
             mq.flash_cooldown = 1.0 + 0.4 * mq.mannequin_id
             mq.smoke_cooldown = 2.5 + 0.5 * mq.mannequin_id
@@ -541,6 +611,7 @@ class TrainingScenario:
         self.intercepted = 0
         self.armed_hits = 0
         self.stagger_events = 0
+        self.hearing_contacts = 0
         self.drone_losses = 0
         self.shock_zaps = 0
         self.flashbangs = 0
@@ -743,6 +814,87 @@ class TrainingScenario:
             pass
         return body
 
+    def _create_robot_dog_body(self, x: float, y: float) -> int:
+        # Quadruped chassis: body, head, 4 legs, tail antenna, red optic.
+        positions = [
+            (0.0, 0.0, 0.48), (0.34, 0.0, 0.58), (0.45, 0.0, 0.60),
+            (0.22, 0.14, 0.24), (0.22, -0.14, 0.24),
+            (-0.22, 0.14, 0.24), (-0.22, -0.14, 0.24),
+            (-0.36, 0.0, 0.62),
+        ]
+        shape_types = [p.GEOM_BOX, p.GEOM_BOX, p.GEOM_SPHERE,
+                       p.GEOM_BOX, p.GEOM_BOX, p.GEOM_BOX, p.GEOM_BOX,
+                       p.GEOM_BOX]
+        half_extents = [
+            (0.30, 0.16, 0.11), (0.10, 0.10, 0.08), (0, 0, 0),
+            (0.045, 0.045, 0.22), (0.045, 0.045, 0.22),
+            (0.045, 0.045, 0.22), (0.045, 0.045, 0.22),
+            (0.035, 0.02, 0.02),
+        ]
+        radii = [0.0, 0.0, 0.045, 0.0, 0.0, 0.0, 0.0, 0.0]
+        lengths = [0.0] * len(positions)
+        colors = [
+            (0.16, 0.18, 0.20, 1.0), (0.13, 0.15, 0.18, 1.0),
+            (1.0, 0.15, 0.05, 1.0),
+            (0.22, 0.24, 0.26, 1.0), (0.22, 0.24, 0.26, 1.0),
+            (0.22, 0.24, 0.26, 1.0), (0.22, 0.24, 0.26, 1.0),
+            (0.55, 0.12, 0.08, 1.0),
+        ]
+        orientations = [(0.0, 0.0, 0.0, 1.0)] * len(positions)
+        col = p.createCollisionShapeArray(
+            shapeTypes=shape_types, radii=radii, lengths=lengths,
+            halfExtents=half_extents,
+            collisionFramePositions=positions,
+            collisionFrameOrientations=orientations,
+            physicsClientId=self.client)
+        vis = p.createVisualShapeArray(
+            shapeTypes=shape_types, radii=radii, lengths=lengths,
+            halfExtents=half_extents, rgbaColors=colors,
+            visualFramePositions=positions,
+            visualFrameOrientations=orientations,
+            physicsClientId=self.client)
+        body = p.createMultiBody(
+            baseMass=0.0, baseCollisionShapeIndex=col,
+            baseVisualShapeIndex=vis, basePosition=[x, y, 0.0],
+            physicsClientId=self.client)
+        try:
+            p.setCollisionFilterGroupMask(body, -1, 2, 4,
+                                          physicsClientId=self.client)
+        except Exception:
+            pass
+        try:
+            p.changeDynamics(body, -1, restitution=0.25,
+                             lateralFriction=0.55,
+                             physicsClientId=self.client)
+        except Exception:
+            pass
+        return body
+
+    def _create_dog_rifle_body(self, x: float, y: float) -> int:
+        rot_y = p.getQuaternionFromEuler((0.0, math.pi / 2.0, 0.0))
+        positions = [(0.0, 0.0, 0.0), (0.40, 0.0, 0.02),
+                     (0.10, 0.0, -0.11), (0.04, 0.0, 0.09)]
+        shape_types = [p.GEOM_BOX, p.GEOM_CYLINDER,
+                       p.GEOM_BOX, p.GEOM_BOX]
+        half_extents = [(0.22, 0.035, 0.055), (0, 0, 0),
+                        (0.062, 0.045, 0.11), (0.10, 0.025, 0.025)]
+        radii = [0.0, 0.022, 0.0, 0.0]
+        lengths = [0.0, 0.55, 0.0, 0.0]
+        colors = [(0.10, 0.10, 0.12, 1.0), (0.08, 0.08, 0.09, 1.0),
+                  (0.12, 0.12, 0.14, 1.0), (0.16, 0.18, 0.20, 1.0)]
+        orientations = [(0.0, 0.0, 0.0, 1.0), rot_y,
+                        (0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0, 1.0)]
+        vis = p.createVisualShapeArray(
+            shapeTypes=shape_types, halfExtents=half_extents,
+            radii=radii, lengths=lengths, rgbaColors=colors,
+            visualFramePositions=positions,
+            visualFrameOrientations=orientations,
+            physicsClientId=self.client)
+        return p.createMultiBody(
+            baseMass=0.0, baseCollisionShapeIndex=-1,
+            baseVisualShapeIndex=vis, basePosition=[x, y, 0.67],
+            physicsClientId=self.client)
+
     def _create_weapon_body(self, x: float, y: float, yaw: float) -> int:
         vis = p.createVisualShape(
             p.GEOM_BOX, halfExtents=(0.30, 0.028, 0.035),
@@ -787,6 +939,13 @@ class TrainingScenario:
         return (mq.x + lx * c - ly * s, mq.y + lx * s + ly * c)
 
     def _sync_accessories(self, mq: Mannequin) -> None:
+        if mq.is_robot:
+            if mq.weapon_body_id >= 0:
+                p.resetBasePositionAndOrientation(
+                    mq.weapon_body_id, (mq.x, mq.y, 0.67),
+                    p.getQuaternionFromEuler((0.0, 0.0, mq.yaw_rad)),
+                    physicsClientId=self.client)
+            return
         if mq.weapon_body_id >= 0:
             if mq.surrendered:
                 wx, wy = self._local_to_world(mq, 0.42, -0.28)
@@ -878,6 +1037,79 @@ class TrainingScenario:
                 else:
                     self._choose_mannequin_destination(mq)
 
+    def _drone_noise(self, drone) -> float:
+        if getattr(drone, "shot_down", False):
+            return 0.0
+        motors = getattr(drone, "motors_actual", None)
+        if not motors:
+            return 0.0
+        try:
+            avg = sum(float(m) for m in motors) / max(1, len(motors))
+        except Exception:
+            return 0.0
+        if avg <= 1.0:
+            return 0.0
+        return max(0.0, min(1.5, avg / 1000.0))
+
+    def update_hearing(self, sim_now: float, drones) -> None:
+        """Enemies hear noisy drone motors, attenuate through walls, and move
+        to investigate the sound even without a line of sight."""
+        drones = [d for d in drones if not getattr(d, "shot_down", False)]
+        if not drones:
+            return
+        for mq in self.mannequins:
+            if not self.is_threat(mq):
+                continue
+            base_range = (HEARING_RANGE_DOG_M if mq.is_robot
+                          else HEARING_RANGE_HUMAN_M)
+            best = None
+            best_score = 0.0
+            for d in drones:
+                noise = self._drone_noise(d)
+                if noise <= 0.15:
+                    continue
+                dx = d.position[0] - mq.x
+                dy = d.position[1] - mq.y
+                dist = math.hypot(dx, dy)
+                clear = True
+                if dist > 0.2:
+                    try:
+                        res = p.rayTest([mq.x, mq.y, 0.75],
+                                        list(d.position),
+                                        physicsClientId=self.client)
+                        if (res and res[0][0] >= 0 and
+                                res[0][0] != getattr(d, "body_id", -1)):
+                            clear = False
+                    except Exception:
+                        clear = True
+                eff = base_range * min(1.35, max(0.25, noise))
+                if not clear:
+                    eff *= HEARING_WALL_ATTEN
+                if dist > eff:
+                    continue
+                score = (noise * (1.0 if clear else 0.55)) / (dist + 1.0)
+                if score > best_score:
+                    best_score = score
+                    best = (d, dist, noise, clear)
+            if best is None:
+                continue
+            d, dist, noise, clear = best
+            first = (not mq.investigating or
+                     mq.hear_target_id != int(d.drone_id) or
+                     sim_now >= mq.heard_until)
+            mq.heard_x = float(d.position[0])
+            mq.heard_y = float(d.position[1])
+            mq.hearing_level = noise
+            mq.heard_until = sim_now + HEARING_HOLD_S
+            mq.hear_target_id = int(d.drone_id)
+            if first:
+                self.hearing_contacts += 1
+                who = "robot-dog" if mq.is_robot else "mannequin"
+                through = "" if clear else " through wall"
+                print(f"[HEAR] {who} #{mq.mannequin_id} hears "
+                      f"d{d.drone_id} at {dist:.1f} m{through} "
+                      f"(noise={noise:.2f}) -> investigating", flush=True)
+
     def update_motion(self, sim_now: float, dt: float) -> None:
         if self.patrol_paused:
             return
@@ -897,6 +1129,28 @@ class TrainingScenario:
                     self._route_to_objective(mq)
                 else:
                     self._choose_mannequin_destination(mq)
+            if mq.investigating and sim_now >= mq.heard_until:
+                mq.investigating = False
+                mq.investigate_cell = None
+                mq.path.clear()
+                if self.mothership_destroyed or mq.mothership_kill_done:
+                    self._route_to_exit(mq)
+                elif self.assault:
+                    self._route_to_objective(mq)
+                else:
+                    self._choose_mannequin_destination(mq)
+            if sim_now < mq.heard_until:
+                hc = self.maze.point_to_cell(mq.heard_x, mq.heard_y)
+                if hc not in self.reachable_cells:
+                    hc = mq.investigate_cell or (mq.row, mq.col)
+                if (hc != mq.investigate_cell or
+                        sim_now >= mq.hear_repath_at or not mq.path):
+                    path = self.bfs_path((mq.row, mq.col), hc)
+                    if len(path) > 1:
+                        mq.path = deque(path[1:])
+                    mq.investigate_cell = hc
+                    mq.investigating = True
+                    mq.hear_repath_at = sim_now + HEARING_REPATH_S
             if mq.down:
                 if sim_now >= mq.down_until:
                     mq.down = False
@@ -913,9 +1167,14 @@ class TrainingScenario:
                 if not mq.path:
                     self._route_to_exit(mq)
             step = mq.speed * dt
-            if self.assault:
+            if mq.investigating:
+                step *= 1.10
+            elif self.assault:
                 if self.mothership_destroyed:
                     step *= 1.35  # exfiltration after the node is destroyed
+                elif mq.is_robot and (mq.burst_left > 0 or
+                                      sim_now < mq.cover_until):
+                    step *= 0.65   # robot dog keeps advancing while firing
                 elif mq.burst_left > 0 or sim_now < mq.cover_until:
                     step *= 0.12   # crouch/aim or throw grenade
                 else:
@@ -972,7 +1231,7 @@ class TrainingScenario:
 
     def surrender_mannequin(self, mq: Mannequin, sim_now: float,
                             reason: str = "manual") -> bool:
-        if not self.is_threat(mq):
+        if mq.is_robot or not self.is_threat(mq):
             return False
         mq.surrendered = True
         mq.surrender_time = sim_now
@@ -1245,6 +1504,9 @@ class TrainingScenario:
                   f"v={speed:.1f} m/s", flush=True)
 
     def _muzzle_pos(self, mq: Mannequin) -> Tuple[float, float, float]:
+        if mq.is_robot:
+            wx, wy = self._local_to_world(mq, 0.70, 0.0)
+            return (wx, wy, 0.72)
         wx, wy = self._local_to_world(mq, 0.46, -0.16)
         return (wx, wy, 1.05)
 
@@ -1324,6 +1586,15 @@ class TrainingScenario:
                 if fn(sim_now, FLASH_DURATION_S):
                     affected += 1
         self.drone_blinds += affected
+        for other in self.mannequins:
+            if not other.is_robot or not self.is_threat(other):
+                continue
+            od = math.hypot(other.x - point[0], other.y - point[1])
+            if od <= FLASH_RADIUS_M * 1.25:
+                other.optics_blind_until = max(
+                    other.optics_blind_until,
+                    sim_now + FLASH_DURATION_S * ROBOT_DOG_BLIND_SCALE)
+                other.burst_left = 0
         mq.cover_until = sim_now + 0.55
         print(f"[FLASH] mannequin #{mq.mannequin_id} flashbang at "
               f"({point[0]:+.1f},{point[1]:+.1f}) blinds {affected} drone(s)",
@@ -1414,6 +1685,7 @@ class TrainingScenario:
             self.tracers = [t for t in self.tracers if t[2] >= sim_now]
         drones = list(drones)
         self._update_grenades(sim_now, drones)
+        self.update_hearing(sim_now, drones)
         if not self.enemy_fire_enabled:
             return
         drones = [d for d in drones if not getattr(d, "shot_down", False)]
@@ -1424,6 +1696,9 @@ class TrainingScenario:
                 mq.burst_left = 0
                 mq.track_id = 0
                 mq.track_hist.clear()
+                continue
+            if mq.is_robot and sim_now < mq.optics_blind_until:
+                mq.burst_left = 0
                 continue
             # Continuous target tracking (also between bursts) so the gunner
             # has a full delayed-observation history when it fires.
@@ -1470,18 +1745,26 @@ class TrainingScenario:
                     mq.burst_left -= 1
                     mq.burst_next = sim_now + GUN_SHOT_INTERVAL_S
                     if mq.burst_left <= 0:
-                        mq.fire_cooldown = sim_now + GUN_BURST_COOLDOWN_S
+                        cooldown = (ROBOT_DOG_BURST_COOLDOWN_S
+                                    if mq.rifle_auto else
+                                    GUN_BURST_COOLDOWN_S)
+                        mq.fire_cooldown = sim_now + cooldown
                 continue
             if sim_now < mq.fire_cooldown:
                 continue
             mq.yaw_rad = math.atan2(target.position[1] - mq.y,
                                     target.position[0] - mq.x)
             self._sync_accessories(mq)
-            mq.burst_left = GUN_BURST_SHOTS
+            burst = (ROBOT_DOG_BURST_SHOTS if mq.rifle_auto
+                     else GUN_BURST_SHOTS)
+            cooldown = (ROBOT_DOG_BURST_COOLDOWN_S if mq.rifle_auto
+                        else GUN_BURST_COOLDOWN_S)
+            mq.burst_left = burst
             mq.burst_next = sim_now
-            mq.fire_cooldown = (sim_now + GUN_BURST_SHOTS * GUN_SHOT_INTERVAL_S
-                                + GUN_BURST_COOLDOWN_S)
-            print(f"[FIRE] mannequin #{mq.mannequin_id} opens fire on "
+            mq.fire_cooldown = (sim_now + burst * GUN_SHOT_INTERVAL_S
+                                + cooldown)
+            who = "robot-dog" if mq.is_robot else "mannequin"
+            print(f"[FIRE] {who} #{mq.mannequin_id} opens fire on "
                   f"d{target.drone_id} at {best_dist:.1f} m", flush=True)
 
     def _fire_shot(self, mq: Mannequin, sim_now: float, drones) -> None:
@@ -1511,7 +1794,8 @@ class TrainingScenario:
         px = sample_pos[0] + sample_vel[0] * horizon
         py = sample_pos[1] + sample_vel[1] * horizon
         pz = sample_pos[2] + sample_vel[2] * horizon
-        sigma = GUN_DISPERSION_M * (1.0 + dist / 30.0)
+        sigma = GUN_DISPERSION_M * (1.10 if mq.is_robot else 1.0) * (
+            1.0 + dist / 30.0)
         px += self.rng.gauss(0.0, sigma)
         py += self.rng.gauss(0.0, sigma)
         pz += self.rng.gauss(0.0, sigma * 0.7)
@@ -1548,15 +1832,18 @@ class TrainingScenario:
                 downed = False
                 fn = getattr(d, "apply_damage", None)
                 if fn is not None:
-                    downed = bool(fn(DRONE_GUN_DAMAGE, sim_now))
+                    dmg = (ROBOT_DOG_DAMAGE if mq.is_robot
+                           else DRONE_GUN_DAMAGE)
+                    downed = bool(fn(dmg, sim_now))
+                who = "robot-dog" if mq.is_robot else "mannequin"
                 if downed:
                     self.drone_losses += 1
-                    print(f"[FIRE] mannequin #{mq.mannequin_id} HIT "
+                    print(f"[FIRE] {who} #{mq.mannequin_id} HIT "
                           f"d{d.drone_id} (miss={miss:.2f} m) -> DRONE DOWN "
                           f"losses={self.drone_losses}", flush=True)
                 else:
                     hull = int(round(float(getattr(d, "hull_hp", 0.0))))
-                    print(f"[FIRE] mannequin #{mq.mannequin_id} HIT "
+                    print(f"[FIRE] {who} #{mq.mannequin_id} HIT "
                           f"d{d.drone_id} (miss={miss:.2f} m) hull={hull} "
                           f"total={self.gun_hits}", flush=True)
             if miss <= GUN_SUPPRESS_NEAR_M:
@@ -1968,13 +2255,16 @@ class TrainingScenario:
         dnorm = math.hypot(dx, dy) or 1.0
         ux, uy = dx / dnorm, dy / dnorm
         push_speed = min(3.2, max(0.9, 0.55 * hit_speed + 0.35))
+        if mq.is_robot:
+            push_speed *= 0.55  # heavy quadruped resists being knocked back
+        tag = "robot-dog" if mq.is_robot else "mannequin"
         if source == "PYRO":
             self.pyro_hits += 1
             push_speed = min(4.0, push_speed * 1.4)
             mq.down = True
-            mq.down_until = sim_now + 2.0
+            mq.down_until = sim_now + (3.0 if mq.is_robot else 2.0)
             self.last_hit_text = (
-                f"PYRO-STAGGERED mannequin #{mq.mannequin_id} "
+                f"PYRO-STAGGERED {tag} #{mq.mannequin_id} "
                 f"d{drone.drone_id} total={self.pyro_hits}")
         elif self.assault:
             self.intercepted += 1
@@ -1984,7 +2274,7 @@ class TrainingScenario:
                 f"E={hit_energy:.1f}J total={self.intercepted}")
         else:
             self.last_hit_text = (
-                f"STAGGERED mannequin #{mq.mannequin_id} "
+                f"STAGGERED {tag} #{mq.mannequin_id} "
                 f"d{drone.drone_id} v={hit_speed:.1f}m/s "
                 f"E={hit_energy:.1f}J total={self.armed_hits}")
         self.stagger_events += 1
@@ -2048,4 +2338,7 @@ class TrainingScenario:
         if self.flashbangs or self.smokes or self.shock_zaps:
             text += (f" flash={self.flashbangs} smoke={self.smokes} "
                      f"blinded={self.drone_blinds} shock={self.shock_zaps}")
+        if self.hearing_contacts:
+            heard = sum(1 for m in self.mannequins if m.investigating)
+            text += f" heard={self.hearing_contacts} investigating={heard}"
         return text

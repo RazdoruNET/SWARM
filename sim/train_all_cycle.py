@@ -114,6 +114,7 @@ class ScenarioSpec:
     policy_profile: str = "combat"    # combat/racing/evasion/none
     attackers: int = 0
     detection_mode: str = "onboard"
+    robot_dogs: Optional[int] = None
 
 
 SCENARIOS: List[ScenarioSpec] = [
@@ -154,26 +155,30 @@ SCENARIOS: List[ScenarioSpec] = [
     ScenarioSpec("race_maze", "race", kind="race",
                  policy_profile="racing",
                  description="high-speed weighted maze racing with outdoor weather"),
+    ScenarioSpec("dog_assault", "guided", shooters=2, mannequins=3,
+                 robot_dogs=4,
+                 description="assault vs robot-dog squad with automatic back rifles"),
 ]
 
 LOCATIONS: List[dict] = [
     {"name": "apartment", "scene": "apartment", "seed": 11, "scale": 1.5,
-     "mannequins": 8, "speed": 1.05, "headstart": 0.35},
+     "mannequins": 8, "robot_dogs": 2, "speed": 1.05, "headstart": 0.35},
     {"name": "stairwell", "scene": "stairwell", "seed": 22, "scale": 1.5,
-     "mannequins": 7, "speed": 1.15, "headstart": 0.30},
+     "mannequins": 7, "robot_dogs": 1, "speed": 1.15, "headstart": 0.30},
     {"name": "entrance", "scene": "entrance", "seed": 33, "scale": 1.5,
-     "mannequins": 8, "speed": 1.20, "headstart": 0.35},
+     "mannequins": 8, "robot_dogs": 2, "speed": 1.20, "headstart": 0.35},
     {"name": "outdoor", "scene": "outdoor", "seed": 44, "scale": 1.5,
-     "mannequins": 9, "speed": 1.05, "headstart": 0.35},
+     "mannequins": 9, "robot_dogs": 2, "speed": 1.05, "headstart": 0.35},
     {"name": "parking", "scene": "parking", "seed": 55, "scale": 1.5,
-     "mannequins": 8, "speed": 1.25, "headstart": 0.30},
+     "mannequins": 8, "robot_dogs": 2, "speed": 1.25, "headstart": 0.30},
     {"name": "labyrinth_1", "scene": "labyrinth_1", "seed": 7, "scale": 1.6,
-     "mannequins": 8, "speed": 1.05, "headstart": 0.35},
+     "mannequins": 8, "robot_dogs": 1, "speed": 1.05, "headstart": 0.35},
     {"name": "labyrinth_2", "scene": "labyrinth_2", "seed": 23, "scale": 1.6,
-     "mannequins": 8, "speed": 1.05, "headstart": 0.35},
+     "mannequins": 8, "robot_dogs": 1, "speed": 1.05, "headstart": 0.35},
     {"name": "underground_parking", "scene": "underground_parking", "seed": 7,
-     "scale": 1.1, "mannequins": 12, "speed": 1.8, "headstart": 0.82,
-     "pvo_seconds": 70.0, "hunt_spawn_m": 8.0, "hunt_speed": 0.85},
+     "scale": 1.1, "mannequins": 12, "robot_dogs": 3, "speed": 1.8,
+     "headstart": 0.82, "pvo_seconds": 70.0, "hunt_spawn_m": 8.0,
+     "hunt_speed": 0.85},
 ]
 HISTORY_FIELDS = [
     "timestamp", "elapsed_s", "step", "scenario", "regime", "location",
@@ -473,6 +478,8 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
         count = int(spec.mannequins or cond["mannequins"])
         mannequin_speed = (float(cond["speed"]) if spec.assault
                            else float(cond.get("hunt_speed", cond["speed"])))
+        n_dogs = int(spec.robot_dogs if spec.robot_dogs is not None
+                     else cond.get("robot_dogs", 0))
         sc = TrainingScenario(
             client, maze, rng=random.Random(seed * 13 + 5),
             count=count, armed_ratio=spec.armed_ratio,
@@ -482,7 +489,8 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
             assault_headstart=float(cond["headstart"]),
             ram_sprint=True, shooters=spec.shooters, evade=True,
             spawn_radius_m=(0.0 if spec.assault
-                            else float(cond.get("hunt_spawn_m", 0.0))))
+                            else float(cond.get("hunt_spawn_m", 0.0))),
+            robot_dogs=n_dogs)
         maze.set_target_position((0.0, 0.0, -10.0))
         weather = weather_for_scene(scene, seed)
         spawn = maze.spawn_positions(drones)

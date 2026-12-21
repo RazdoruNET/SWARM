@@ -211,6 +211,8 @@ def parse_args(argv=None) -> argparse.Namespace:
                     help="number of pyro/firecracker drones in the mixed-role swarm")
     ap.add_argument("--scout-drones", type=int, default=None,
                     help="number of scout drones in the mixed-role swarm")
+    ap.add_argument("--robot-dogs", type=int, default=0,
+                    help="quadruped robots with back-mounted automatic rifles")
     ap.add_argument("--shooters", type=int, default=2,
                     help="number of armed special-forces mannequins that open "
                          "gunfire bursts on the drones (0 = no enemy fire)")
@@ -541,6 +543,7 @@ def run_simulation(args: argparse.Namespace) -> int:
             assault_headstart=args.assault_headstart,
             ram_sprint=not args.no_ram_sprint,
             shooters=args.shooters,
+            robot_dogs=args.robot_dogs,
             evade=not args.no_evade,
             endless=args.endless_enemies,
         )

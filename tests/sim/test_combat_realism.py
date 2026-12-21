@@ -204,6 +204,36 @@ class CombatRealismTests(unittest.TestCase):
         self.assertTrue(all(w.hold_s == 0.0 for w in wps))
         self.assertTrue(all(w.speed_mps >= 1.5 for w in wps))
 
+    def test_robot_dogs_are_armed_automatic_and_never_surrender(self):
+        sc = self._scenario(robot_dogs=2)
+        dogs = [m for m in sc.mannequins if m.is_robot]
+        self.assertEqual(len(dogs), 2)
+        self.assertTrue(sc.enemy_fire_enabled)
+        human_speed = sc.mannequins[0].speed
+        for dog in dogs:
+            self.assertTrue(dog.armed)
+            self.assertTrue(dog.shooter)
+            self.assertTrue(dog.rifle_auto)
+            self.assertFalse(dog.can_surrender)
+            self.assertGreater(dog.speed, human_speed)
+            self.assertFalse(sc.surrender_mannequin(dog, 1.0))
+            self.assertTrue(sc.is_threat(dog))
+        dog = dogs[0]
+        # Flashbang temporarily blinds the robot dog's optical rifle sight.
+        sc._throw_flash(sc.mannequins[0],
+                        SimpleNamespace(position=(dog.x, dog.y, 0.6)),
+                        [], 1.0)
+        self.assertGreater(dog.optics_blind_until, 1.0)
+        # A ram staggers the heavy quadruped without destroying it.
+        drone = _ImpactDrone()
+        drone.position = (dog.x - 0.4, dog.y, 0.55)
+        sc._register_hit(drone, dog, 2.0, 1.5, 0.5, source="RAM")
+        self.assertTrue(sc.is_threat(dog))
+        self.assertFalse(dog.down)
+        self.assertEqual(drone.collisions, 1)
+        # Muzzle sits at the back-mounted rifle height, not human chest height.
+        self.assertLess(sc._muzzle_pos(dog)[2], 0.9)
+
 
 if __name__ == "__main__":
     unittest.main()

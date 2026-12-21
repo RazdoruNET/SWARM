@@ -223,7 +223,8 @@ def record_location(scene: str, cond: dict, *, width: int, height: int,
             count=int(cond["mannequins"]), armed_ratio=1.0,
             mannequin_speed=float(cond["speed"]), surrender_distance=2.0,
             assault=True, assault_headstart=float(cond["headstart"]),
-            ram_sprint=True, shooters=2, evade=True)
+            ram_sprint=True, shooters=2, evade=True,
+            robot_dogs=int(cond.get("robot_dogs", 0)))
         spawn = maze.spawn_positions(drones)
         drone_list: List[VirtualDrone] = []
         for i in range(drones):
