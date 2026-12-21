@@ -1094,8 +1094,7 @@ class TrainingScenario:
             if best is None:
                 continue
             d, dist, noise, clear = best
-            first = (not mq.investigating or
-                     mq.hear_target_id != int(d.drone_id) or
+            first = (mq.hear_target_id != int(d.drone_id) or
                      sim_now >= mq.heard_until)
             mq.heard_x = float(d.position[0])
             mq.heard_y = float(d.position[1])

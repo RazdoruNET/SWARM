@@ -234,6 +234,43 @@ class CombatRealismTests(unittest.TestCase):
         # Muzzle sits at the back-mounted rifle height, not human chest height.
         self.assertLess(sc._muzzle_pos(dog)[2], 0.9)
 
+    def test_enemies_hear_noisy_drone_and_move_toward_sound(self):
+        sc = self._scenario(shooters=0)
+        mq = sc.mannequins[0]
+        cand = []
+        for cell in sc.reachable_cells:
+            x, y = sc.maze.cell_center(*cell)
+            d = math.hypot(x - mq.x, y - mq.y)
+            if 4.0 <= d <= 8.0:
+                cand.append((d, x, y))
+        self.assertTrue(cand)
+        _d, x, y = min(cand)
+        fake = SimpleNamespace(
+            drone_id=1, body_id=-1, position=(x, y, 0.55),
+            velocity=(0.0, 0.0, 0.0), motors_actual=[1900, 1900, 1900, 1900],
+            shot_down=False)
+        before = math.hypot(mq.x - x, mq.y - y)
+        sc.update_fire(1.0, [fake])
+        self.assertGreater(mq.heard_until, 1.0)
+        self.assertGreater(sc.hearing_contacts, 0)
+        for i in range(60):
+            now = 1.0 + i * 0.01
+            sc.update_fire(now, [fake])
+            sc.update_motion(now, 0.01)
+        after = math.hypot(mq.x - x, mq.y - y)
+        self.assertTrue(mq.investigating)
+        self.assertLess(after, before - 0.05)
+        # Silent or shot-down drones are not heard.
+        sc2 = self._scenario(shooters=0)
+        fake.motors_actual = [0, 0, 0, 0]
+        sc2.update_fire(1.0, [fake])
+        self.assertEqual(sc2.hearing_contacts, 0)
+        self.assertFalse(sc2.mannequins[0].investigating)
+        fake.motors_actual = [1900, 1900, 1900, 1900]
+        fake.shot_down = True
+        sc2.update_fire(1.0, [fake])
+        self.assertEqual(sc2.hearing_contacts, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
