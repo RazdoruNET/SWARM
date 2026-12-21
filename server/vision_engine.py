@@ -160,10 +160,11 @@ class VisionEngine:
                              m, label: str) -> TargetDetection:
         """Colour-invariant sliding-window CNN detector.
 
-        The frame is reduced to grayscale, resized to two working scales and
-        scanned with 16x16 sliding windows.  Each window is zero-mean /
-        unit-variance normalized before the tiny CNN, so paint colour and
-        lighting brightness do not affect the prediction.
+        The frame is reduced to grayscale, resized to several working scales
+        (the 16x16 level is the whole-frame threat view, the finer scales
+        localize a weapon) and scanned with 16x16 windows.  Each window is
+        zero-mean / unit-variance normalized before the tiny CNN, so paint
+        colour and lighting brightness do not affect the prediction.
         """
         if m is None or frame is None:
             return TargetDetection(frame_width=width, frame_height=height)
@@ -172,9 +173,12 @@ class VisionEngine:
                   min(0.95, float(self.cfg.target_min_confidence) / 100.0))
 
         best = None  # (prob, bx, by, bw, bh)
-        for target_w in (64, 96):
-            scale = float(target_w) / float(max(1, width))
-            target_h = max(16, int(round(height * scale)))
+        for target_w in (16, 32, 64, 96):
+            if target_w == 16:
+                target_h = 16
+            else:
+                scale = float(target_w) / float(max(1, width))
+                target_h = max(16, int(round(height * scale)))
             resized = cv2.resize(gray, (target_w, target_h),
                                  interpolation=cv2.INTER_AREA)
             stride = max(2, target_w // 16)

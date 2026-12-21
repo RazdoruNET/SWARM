@@ -23,9 +23,11 @@ struct WeaponLevel {
 };
 
 /* Window is 16 px, so the scanned weapon size is 16/w .. 16/w * 0.8 of the
- * frame width.  Three scales cover a weapon held close (32) up to one at
- * several metres (96), the same spread the server scans with 64/96. */
+ * frame width.  The 16x16 level classifies the whole-frame scene for the
+ * armed/non-threat decision; the finer scales localize a weapon held close
+ * (32) up to one at several metres (96). */
 constexpr WeaponLevel kWeaponLevels[] = {
+    {16, 16, 16},
     {32, 24, 8},
     {64, 48, 16},
     {96, 72, 24},

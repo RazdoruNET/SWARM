@@ -88,7 +88,7 @@ private:
 
     /* Weapon sliding-window scan state. */
     uint8_t *weapon_gray_ = nullptr;  /* 160x120 base + scaled copies */
-    uint8_t *weapon_scaled_[3] = {nullptr, nullptr, nullptr};
+    uint8_t *weapon_scaled_[4] = {nullptr, nullptr, nullptr, nullptr};
     uint8_t weapon_level_ = 0;
     uint16_t weapon_wx_ = 0;
     uint16_t weapon_wy_ = 0;
