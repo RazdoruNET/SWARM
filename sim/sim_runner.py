@@ -86,6 +86,7 @@ from virtual_drone import (
     TargetDetection,
     VirtualDrone,
     _clamp,
+    assign_mixed_roles,
     load_white_flag_classifier,
     white_flag_model_loaded,
 )
@@ -210,9 +211,9 @@ def parse_args(argv=None) -> argparse.Namespace:
                     help="number of pyro/firecracker drones in the mixed-role swarm")
     ap.add_argument("--scout-drones", type=int, default=None,
                     help="number of scout drones in the mixed-role swarm")
-    ap.add_argument("--shooters", type=int, default=0,
-                    help="number of armed mannequins that open gunfire bursts "
-                         "on the drones (enables fire-suppression evasion)")
+    ap.add_argument("--shooters", type=int, default=2,
+                    help="number of armed special-forces mannequins that open "
+                         "gunfire bursts on the drones (0 = no enemy fire)")
     ap.add_argument("--no-evade", action="store_true",
                     help="disable evasive manoeuvres under fire (comparison)")
     ap.add_argument("--pvo", action="store_true",
@@ -553,23 +554,23 @@ def run_simulation(args: argparse.Namespace) -> int:
         total = len(drone_ids)
         n_ram, n_pyro, n_scout = args.ram_drones, args.pyro_drones, args.scout_drones
         if n_ram is None and n_pyro is None and n_scout is None:
-            n_pyro = max(1, int(round(total * 0.32))) if total >= 3 else 0
-            n_ram = max(1, int(round(total * 0.40))) if total >= 2 else total
-            n_scout = max(0, total - n_ram - n_pyro)
+            assign_mixed_roles(list(drones.values()), pyro_count=1)
+            roles = [drones[did].swarm_role for did in drone_ids]
         else:
             n_ram = max(0, int(n_ram or 0))
             n_pyro = max(0, int(n_pyro or 0))
             n_scout = max(0, int(n_scout or 0))
             while n_ram + n_pyro + n_scout < total:
                 n_scout += 1
-        roles = (["ram"] * n_ram + ["pyro"] * n_pyro + ["scout"] * n_scout)
-        roles = (roles + ["ram"] * total)[:total]
-        for did, role in zip(drone_ids, roles):
-            drones[did].swarm_role = role
-            if role == "pyro":
-                drones[did].install_pyro_payload()
+            roles = (["ram"] * n_ram + ["pyro"] * n_pyro +
+                     ["scout"] * n_scout)
+            roles = (roles + ["ram"] * total)[:total]
+            for did, role in zip(drone_ids, roles):
+                drones[did].swarm_role = role
+                if role == "pyro":
+                    drones[did].install_pyro_payload()
         print(f"[roles] ram={roles.count('ram')} pyro={roles.count('pyro')} "
-              f"scout={roles.count('scout')} -> "
+              f"scout={roles.count('scout')} shock={roles.count('shock')} -> "
               + " ".join(f"d{d}:{r}" for d, r in zip(drone_ids, roles)),
               flush=True)
         if args.payload == "pyro":
@@ -953,9 +954,13 @@ def run_simulation(args: argparse.Namespace) -> int:
                     if training is not None:
                         training.update_motion(sim_now, PHYSICS_DT)
                         training.update_fire(sim_now, drones.values())
-                        if mothership_online:
+                        training.update_role_actions(sim_now, drones.values())
+                        if mothership_online and training.mothership_destroyed:
+                            set_mothership(False, sim_now)
+                        if mothership_online and not training.mothership_destroyed:
                             for did, drone in drones.items():
-                                training.guide_drone(drone, sim_now)
+                                if not getattr(drone, "shot_down", False):
+                                    training.guide_drone(drone, sim_now)
                         else:
                             training.update_surrender(sim_now, drones.values())
                             if swarm_mind is not None:
@@ -989,11 +994,13 @@ def run_simulation(args: argparse.Namespace) -> int:
                     p.stepSimulation(physicsClientId=client)
                     if training is not None:
                         for did, drone in drones.items():
-                            training.check_hits(drone, sim_now)
+                            if not getattr(drone, "shot_down", False):
+                                training.check_hits(drone, sim_now)
                         training.update_pyro(sim_now, drones.values())
                     radio.update(sim_now, drones, target_pos)
                     for did, drone in drones.items():
-                        drone.update_contacts(maze, sim_now)
+                        if not getattr(drone, "shot_down", False):
+                            drone.update_contacts(maze, sim_now)
                         if sim_now >= next_telemetry_sim[did]:
                             next_telemetry_sim[did] = sim_now + 0.02
                             pkt, raw = drone.make_telemetry(sim_now)

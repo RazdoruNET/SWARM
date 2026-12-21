@@ -37,9 +37,15 @@ for _p in (str(_SIM), str(_SHARED)):
 
 from maze_builder import MazeBuilder  # noqa: E402
 from racing import _ensure_scene  # noqa: E402
+from swarm_intellect import SwarmConfig, SwarmMind  # noqa: E402
+from swarm_radio import SwarmRadio  # noqa: E402
 from train_all_cycle import LOCATIONS  # noqa: E402
 from training_scenario import TrainingScenario  # noqa: E402
-from virtual_drone import VirtualDrone, load_white_flag_classifier  # noqa: E402
+from virtual_drone import (  # noqa: E402
+    VirtualDrone,
+    assign_mixed_roles,
+    load_white_flag_classifier,
+)
 from weather import weather_for_scene  # noqa: E402
 
 PHYSICS_DT = 0.01
@@ -101,10 +107,14 @@ def _annotate(frame: np.ndarray, scene: str, seed: int, t: float,
     cv2.rectangle(overlay, (0, 0), (w, bar), (12, 14, 18), -1)
     frame = cv2.addWeighted(overlay, 0.72, frame, 0.28, 0.0)
     title = f"SWARM TRAINING  |  {scene}  |  seed={seed}  |  {w}x{h}@{camera_mode} full-map"
-    line2 = (f"t={t:4.1f}s   drones={len(drones)}   threats={threats}   "
-             f"surrendered={surrendered}   intercepted={sc.intercepted}   "
-             f"breached={sc.breaches}   hits={sc.armed_hits}   weather={weather_name}")
-    line3 = "markers: green=D1..D5 drones, red=T armed threat, yellow=FLAG surrendered"
+    line2 = (f"t={t:4.1f}s  drones={len(drones)}  threats={threats}  "
+             f"surrendered={surrendered}  staggered={sc.stagger_events}  "
+             f"losses={sc.drone_losses}  mothership="
+             f"{'OFFLINE' if sc.mothership_destroyed else 'ON'}  "
+             f"weather={weather_name}")
+    line3 = ("markers: green=D1..D5 (RAM/PYR/SCT/SHK)  red=T armed  "
+             f"yellow=FLAG  flashes={sc.flashbangs} smokes={sc.smokes} "
+             f"shock={sc.shock_zaps}")
     _label(frame, title, (18, 32), (255, 255, 255), 0.82 if h >= 800 else 0.64)
     _label(frame, line2, (18, 68), (190, 225, 255), 0.62 if h >= 800 else 0.50)
     _label(frame, line3, (18, 101 if h >= 800 else 86),
@@ -118,7 +128,10 @@ def _record_frame_markers(frame: np.ndarray, drones: List[VirtualDrone],
     for d in drones:
         xy = _project(d.position, vm, pm, width, height)
         if xy is not None:
-            _draw_marker(frame, xy, f"D{d.drone_id}", (80, 255, 120), 15)
+            role = str(getattr(d, "swarm_role", "ram")).upper()[:3]
+            down = bool(getattr(d, "shot_down", False))
+            color = (90, 90, 90) if down else (80, 255, 120)
+            _draw_marker(frame, xy, f"D{d.drone_id} {role}", color, 15)
     for m in sc.mannequins:
         if getattr(m, "down", False):
             continue
@@ -191,14 +204,15 @@ def record_location(scene: str, cond: dict, *, width: int, height: int,
         except Exception:
             pass
     try:
-        maze = _ensure_scene(client, scene, seed)
+        maze = _ensure_scene(client, scene, seed,
+                             scale=float(cond.get("scale", 1.0)))
         weather = weather_for_scene(scene, seed)
         sc = TrainingScenario(
             client, maze, rng=random.Random(seed * 13 + 5),
             count=int(cond["mannequins"]), armed_ratio=1.0,
             mannequin_speed=float(cond["speed"]), surrender_distance=2.0,
             assault=True, assault_headstart=float(cond["headstart"]),
-            ram_sprint=True, shooters=0, evade=True)
+            ram_sprint=True, shooters=2, evade=True)
         spawn = maze.spawn_positions(drones)
         drone_list: List[VirtualDrone] = []
         for i in range(drones):
@@ -209,6 +223,11 @@ def record_location(scene: str, cond: dict, *, width: int, height: int,
                 d.policy_weights = policy.copy()
             d.force_autonomous(0.0)
             drone_list.append(d)
+        assign_mixed_roles(drone_list, pyro_count=1)
+        swarm_cfg = SwarmConfig.load(str(_SIM / "models" / "swarm_mind.npz"))
+        radio = SwarmRadio(range_m=8.0)
+        mind = None
+        fallback_engaged = False
 
         n_frames = int(round(duration * fps))
         frame_dt = 1.0 / float(fps)
@@ -216,6 +235,7 @@ def record_location(scene: str, cond: dict, *, width: int, height: int,
         state = {"t": 0.0, "next_fpv": 0.0}
 
         def frames():
+            nonlocal fallback_engaged, mind
             rng = random.Random(seed * 17 + 3)
             for idx in range(n_frames):
                 target_t = idx * frame_dt
@@ -224,18 +244,40 @@ def record_location(scene: str, cond: dict, *, width: int, height: int,
                     sim_now = state["t"]
                     sc.update_motion(sim_now, PHYSICS_DT)
                     sc.update_fire(sim_now, drone_list)
-                    for d in drone_list:
-                        sc.guide_drone(d, sim_now)
+                    sc.update_role_actions(sim_now, drone_list)
+                    if not fallback_engaged and not sc.mothership_destroyed:
+                        for d in drone_list:
+                            if not getattr(d, "shot_down", False):
+                                sc.guide_drone(d, sim_now)
+                    else:
+                        if not fallback_engaged:
+                            fallback_engaged = True
+                            sc.mothership_online = False
+                            for d in drone_list:
+                                if not getattr(d, "shot_down", False):
+                                    d.force_dead_hand(sim_now)
+                            mind = SwarmMind(
+                                maze, sc, [d.drone_id for d in drone_list],
+                                launch_xy=maze.start_center, config=swarm_cfg)
+                        sc.update_surrender(sim_now, drone_list)
+                        if mind is not None:
+                            mind.update(sim_now, PHYSICS_DT,
+                                        {d.drone_id: d for d in drone_list},
+                                        radio)
                     for d in drone_list:
                         d.step_control(sim_now, PHYSICS_DT, None, (0.0, 0.0, -10.0))
                     p.stepSimulation(physicsClientId=client)
                     for d in drone_list:
-                        sc.check_hits(d, sim_now)
-                        sc.update_pyro(sim_now, drone_list)
-                        d.update_contacts(maze, sim_now)
+                        if not getattr(d, "shot_down", False):
+                            sc.check_hits(d, sim_now)
+                            d.update_contacts(maze, sim_now)
+                    sc.update_pyro(sim_now, drone_list)
                     if sim_now >= state["next_fpv"]:
                         state["next_fpv"] = sim_now + 0.10
                         for d in drone_list:
+                            if (getattr(d, "shot_down", False) or
+                                    not d.optics_available(sim_now)):
+                                continue
                             if d.training_assess and not d.white_flag.found:
                                 f = d.render_fpv(320, 240, renderer=p.ER_TINY_RENDERER)
                                 if f is not None:

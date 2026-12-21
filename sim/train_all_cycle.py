@@ -62,7 +62,8 @@ from swarm_intellect import SwarmConfig, SwarmMind
 from swarm_radio import SwarmRadio
 from train_policy import default_policy_weights
 from training_scenario import TrainingScenario
-from virtual_drone import VirtualDrone, load_white_flag_classifier
+from virtual_drone import (VirtualDrone, assign_mixed_roles,
+                           load_white_flag_classifier)
 from evasion_policy import (
     EVASION_SHAPE,
     clip_evasion_weights,
@@ -117,17 +118,19 @@ class ScenarioSpec:
 
 SCENARIOS: List[ScenarioSpec] = [
     ScenarioSpec("assault_guided", "guided", canonical="policy_guided.npz",
-                 description="guided building-defence assault"),
+                 shooters=2, description="guided building-defence assault"),
     ScenarioSpec("assault_autonomous", "autonomous", canonical="policy_autonomous.npz",
-                 description="dead-hand autonomous assault"),
-    ScenarioSpec("assault_fire", "guided", shooters=2,
+                 shooters=2, description="dead-hand autonomous assault"),
+    ScenarioSpec("assault_fire", "guided", shooters=3,
                  description="assault under gunfire (evasion active)"),
-    ScenarioSpec("assault_payload", "guided", payload_drones=1,
+    ScenarioSpec("assault_payload", "guided", shooters=2, payload_drones=1,
                  description="assault with pyrotechnic toss payload"),
     ScenarioSpec("hunt_guided", "guided", assault=False, mannequins=4,
-                 armed_ratio=0.75, description="hunt armed mannequins (guided)"),
+                 armed_ratio=0.75, shooters=1,
+                 description="hunt armed mannequins (guided)"),
     ScenarioSpec("hunt_autonomous", "autonomous", assault=False, mannequins=4,
-                 armed_ratio=0.75, description="hunt armed mannequins (dead-hand)"),
+                 armed_ratio=0.75, shooters=1,
+                 description="hunt armed mannequins (dead-hand)"),
     ScenarioSpec("pvo", "pvo", description="PVO air-defence benchmark",
                  kind="pvo_turret", policy_profile="none"),
     ScenarioSpec("solo_pvo_onboard", "autonomous", kind="solo_pvo",
@@ -154,18 +157,24 @@ SCENARIOS: List[ScenarioSpec] = [
 ]
 
 LOCATIONS: List[dict] = [
-    {"name": "apartment",   "scene": "apartment",   "seed": 11, "mannequins": 5, "speed": 0.70, "headstart": 0.35},
-    {"name": "stairwell",   "scene": "stairwell",   "seed": 22, "mannequins": 4, "speed": 0.80, "headstart": 0.30},
-    {"name": "entrance",    "scene": "entrance",    "seed": 33, "mannequins": 5, "speed": 0.85, "headstart": 0.35},
-    {"name": "outdoor",     "scene": "outdoor",     "seed": 44, "mannequins": 6, "speed": 0.75, "headstart": 0.35},
-    {"name": "parking",     "scene": "parking",     "seed": 55, "mannequins": 5, "speed": 0.90, "headstart": 0.30},
-    {"name": "labyrinth_1", "scene": "labyrinth_1", "seed": 7,  "mannequins": 5, "speed": 0.75, "headstart": 0.35},
-    {"name": "labyrinth_2", "scene": "labyrinth_2", "seed": 23, "mannequins": 5, "speed": 0.75, "headstart": 0.35},
+    {"name": "apartment", "scene": "apartment", "seed": 11, "scale": 1.5,
+     "mannequins": 8, "speed": 1.05, "headstart": 0.35},
+    {"name": "stairwell", "scene": "stairwell", "seed": 22, "scale": 1.5,
+     "mannequins": 7, "speed": 1.15, "headstart": 0.30},
+    {"name": "entrance", "scene": "entrance", "seed": 33, "scale": 1.5,
+     "mannequins": 8, "speed": 1.20, "headstart": 0.35},
+    {"name": "outdoor", "scene": "outdoor", "seed": 44, "scale": 1.5,
+     "mannequins": 9, "speed": 1.05, "headstart": 0.35},
+    {"name": "parking", "scene": "parking", "seed": 55, "scale": 1.5,
+     "mannequins": 8, "speed": 1.25, "headstart": 0.30},
+    {"name": "labyrinth_1", "scene": "labyrinth_1", "seed": 7, "scale": 1.6,
+     "mannequins": 8, "speed": 1.05, "headstart": 0.35},
+    {"name": "labyrinth_2", "scene": "labyrinth_2", "seed": 23, "scale": 1.6,
+     "mannequins": 8, "speed": 1.05, "headstart": 0.35},
     {"name": "underground_parking", "scene": "underground_parking", "seed": 7,
-     "mannequins": 9, "speed": 1.6, "headstart": 0.82, "pvo_seconds": 70.0,
-     "hunt_spawn_m": 8.0, "hunt_speed": 0.65},
+     "scale": 1.1, "mannequins": 12, "speed": 1.8, "headstart": 0.82,
+     "pvo_seconds": 70.0, "hunt_spawn_m": 8.0, "hunt_speed": 0.85},
 ]
-
 HISTORY_FIELDS = [
     "timestamp", "elapsed_s", "step", "scenario", "regime", "location",
     "generation", "train_best", "train_mean", "val_candidate", "val_current",
@@ -183,6 +192,7 @@ HISTORY_FIELDS = [
     "race_mass_kg", "race_crashes",
     "mag_score", "mag_threshold_onboard", "mag_conf_onboard",
     "mag_threshold_perimeter", "mag_conf_perimeter",
+    "drone_losses", "flashbangs", "smokes", "staggered", "shock_zaps",
     "weather",
 ]
 
@@ -433,7 +443,8 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
     try:
         _prepare_client(client)
         _viewer_rendering(client, hud, False)
-        maze = MazeBuilder(client).build(scene, seed=seed)
+        maze = MazeBuilder(client).build(
+            scene, seed=seed, scale=float(cond.get("scale", 1.0)))
         for bid in (maze.wall_ids | maze.obstacle_ids):
             try:
                 p.changeDynamics(bid, -1, restitution=0.45,
@@ -484,9 +495,8 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
                 d.policy_weights = np.asarray(weights, dtype=np.float64).copy()
             d.force_autonomous(0.0)
             drone_list.append(d)
-        if spec.payload_drones > 0:
-            for d in drone_list[:max(0, spec.payload_drones)]:
-                d.install_pyro_payload()
+        assign_mixed_roles(
+            drone_list, pyro_count=max(1, int(spec.payload_drones or 1)))
         drones_map = {d.drone_id: d for d in drone_list}
 
         mind: Optional[SwarmMind] = None
@@ -503,16 +513,31 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
         t = 0.0
         next_fpv = 0.0
         frame_i = 0
+        fallback_engaged = (spec.regime != "guided")
         while t < duration:
             if stop_check is not None and stop_check():
                 return None
             t += PHYSICS_DT
             sc.update_motion(t, PHYSICS_DT)
             sc.update_fire(t, drone_list)
-            if spec.regime == "guided":
+            sc.update_role_actions(t, drone_list)
+            if not fallback_engaged and not sc.mothership_destroyed:
                 for d in drone_list:
-                    sc.guide_drone(d, t)
+                    if not getattr(d, "shot_down", False):
+                        sc.guide_drone(d, t)
             else:
+                if not fallback_engaged:
+                    # Mothership destroyed: the whole swarm switches to
+                    # dead-hand autonomy immediately.
+                    fallback_engaged = True
+                    sc.mothership_online = False
+                    for d in drone_list:
+                        if not getattr(d, "shot_down", False):
+                            d.force_dead_hand(t)
+                    if mind is None:
+                        mind = SwarmMind(
+                            maze, sc, list(drones_map.keys()),
+                            launch_xy=maze.start_center, config=swarm_cfg)
                 sc.update_surrender(t, drone_list)
                 if mind is not None:
                     mind.update(t, PHYSICS_DT, drones_map, radio)
@@ -528,11 +553,15 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
             if not own_client and not p.isConnected(physicsClientId=client):
                 return None
             for d in drone_list:
-                sc.check_hits(d, t)
-                d.update_contacts(maze, t)
+                if not getattr(d, "shot_down", False):
+                    sc.check_hits(d, t)
+                    d.update_contacts(maze, t)
             sc.update_pyro(t, drone_list)
             if render_fpv and t >= next_fpv:
                 for d in drone_list:
+                    if (getattr(d, "shot_down", False) or
+                            not d.optics_available(t)):
+                        continue
                     if d.training_assess and not d.white_flag.found:
                         frame = d.render_fpv(320, 240, renderer=renderer)
                         if frame is not None:
@@ -545,23 +574,26 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
                 live_hits = sc.intercepted if spec.assault else sc.armed_hits
                 hud.update(drone_list, [
                     (hud_ctx or {}).get("title", f"TRAIN CYCLE | {spec.key}"),
-                    (f"t={t:4.1f}/{duration:.1f}s | reward "
-                     f"{15.0 * live_hits - 25.0 * sc.breaches - 0.3 * live_walls + 20.0 * sc.white_flag_recognitions - 0.8 * sc.gun_hits + 4.0 * sc.pyro_hits:+6.1f} | "
-                     f"hits {live_hits} breach {sc.breaches} "
-                     f"flags {sc.white_flag_recognitions} walls {live_walls} | "
-                     f"fire {sc.gun_hits} pyro {sc.pyro_hits}"),
+                    (f"t={t:4.1f}/{duration:.1f}s | hits {live_hits} "
+                     f"staggered {sc.stagger_events} mothership "
+                     f"{'OFFLINE' if sc.mothership_destroyed else 'ON'} "
+                     f"losses {sc.drone_losses} walls {live_walls} | "
+                     f"fire {sc.gun_hits} flash {sc.flashbangs} "
+                     f"smoke {sc.smokes} shock {sc.shock_zaps}"),
                     (hud_ctx or {}).get("line3", ""),
                     (hud_ctx or {}).get("line4", ""),
                 ])
-            if sc.breaches >= 4:
+            if all(getattr(d, "shot_down", False) for d in drone_list):
                 break
 
         walls = float(sum(d.wall_touches for d in drone_list))
         flags = float(sc.white_flag_recognitions)
         hits = float(sc.intercepted if spec.assault else sc.armed_hits)
         breaches = float(sc.breaches if spec.assault else 0.0)
-        reward = (15.0 * hits - 25.0 * breaches - 0.3 * walls + 20.0 * flags
-                  - 0.8 * float(sc.gun_hits) + 4.0 * float(sc.pyro_hits))
+        reward = (12.0 * hits - 50.0 * breaches - 30.0 * float(sc.drone_losses)
+                  - 0.3 * walls + 15.0 * flags
+                  - 1.0 * float(sc.gun_hits) + 5.0 * float(sc.pyro_hits)
+                  + 2.0 * float(sc.shock_zaps))
         return {
             "reward": float(reward),
             "intercepted": hits,
@@ -574,6 +606,11 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
             "pyro_launches": float(sc.pyro_launches),
             "pyro_detonations": float(sc.pyro_detonations),
             "pyro_hits": float(sc.pyro_hits),
+            "drone_losses": float(sc.drone_losses),
+            "flashbangs": float(sc.flashbangs),
+            "smokes": float(sc.smokes),
+            "staggered": float(sc.stagger_events),
+            "shock_zaps": float(sc.shock_zaps),
             "cqb": dict(sc.cqb.stats),
             "weather": weather.name,
             "time": float(t),
@@ -600,7 +637,8 @@ def run_pvo_episode(cond: dict, enemies: int, duration: float = 25.0,
     try:
         _prepare_client(client)
         _viewer_rendering(client, hud, False)
-        maze = MazeBuilder(client).build(cond["scene"], seed=seed)
+        maze = MazeBuilder(client).build(
+            cond["scene"], seed=seed, scale=float(cond.get("scale", 1.0)))
         if hud is not None:
             hud.begin(maze)
         pvo = PvoScenario(client, maze, rng=random.Random(seed * 3 + 1),
@@ -950,6 +988,11 @@ def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
                 if "race_top_speed" in best_stats else ""),
             "race_mass_kg": best_stats.get("race_mass_kg", ""),
             "race_crashes": best_stats.get("race_crashes", ""),
+            "drone_losses": best_stats.get("drone_losses", ""),
+            "flashbangs": best_stats.get("flashbangs", ""),
+            "smokes": best_stats.get("smokes", ""),
+            "staggered": best_stats.get("staggered", ""),
+            "shock_zaps": best_stats.get("shock_zaps", ""),
             "weather": best_stats.get("weather", ""),
             "episode_seconds": round(args.episode_seconds, 1),
             "wall_s": round(wall_s, 1),

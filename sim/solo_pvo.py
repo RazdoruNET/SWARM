@@ -164,7 +164,8 @@ def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
     if own_client:
         client = p.connect(p.DIRECT)
     try:
-        maze = _ensure_scene(client, scene, seed)
+        maze = _ensure_scene(client, scene, seed,
+                             scale=float(cond.get("scale", 1.0)))
         weather = weather_for_scene(scene, seed)
         rng = random.Random(seed * 41 + 13)
         asset_xy = maze.start_center

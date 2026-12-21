@@ -66,8 +66,8 @@ GUN_BURST_SHOTS = 4
 GUN_SHOT_INTERVAL_S = 0.11
 GUN_BURST_COOLDOWN_S = 1.5
 GUN_ROUND_SPEED_MPS = 180.0
-GUN_DISPERSION_M = 0.18
-GUN_HIT_RADIUS_M = 0.18
+GUN_DISPERSION_M = 0.24
+GUN_HIT_RADIUS_M = 0.17
 GUN_SUPPRESS_NEAR_M = 1.6
 GUN_TRACK_TAU_S = 0.42
 GUN_OBS_DELAY_S = 0.65
@@ -88,6 +88,7 @@ SMOKE_RANGE_M = 9.5
 SMOKE_RADIUS_M = 3.8
 SMOKE_DURATION_S = 6.0
 SMOKE_COOLDOWN_S = 10.0
+DRONE_GUN_DAMAGE = 25.0
 TACTIC_BOUND_PERIOD_S = 1.6
 TACTIC_HOLD_FRACTION = 0.22
 
@@ -282,8 +283,9 @@ class TrainingScenario:
             )
             if armed_flags[i]:
                 mq.weapon_body_id = self._create_weapon_body(cx, cy, 0.0)
-                mq.flash_left = 1
-                mq.smoke_left = 1
+                # Only a couple of squad members carry each grenade type.
+                mq.flash_left = 1 if (i % 3 == 0) else 0
+                mq.smoke_left = 1 if (i % 4 == 0) else 0
                 mq.flash_cooldown = 1.0 + 0.55 * i
                 mq.smoke_cooldown = 2.5 + 0.7 * i
                 mq.bound_offset = (i * 0.37) % TACTIC_BOUND_PERIOD_S
@@ -1156,6 +1158,9 @@ class TrainingScenario:
 
     def update_attack_sprint(self, drone, mq: Optional[Mannequin]) -> None:
         """Arm the one-way ram sprint only on an aimed, unobstructed leg."""
+        if getattr(drone, "swarm_role", "ram") in ("pyro", "scout", "shock"):
+            drone.training_sprint = False
+            return
         if getattr(drone, "payload_installed", False):
             # A drone carrying the pyrotechnic load uses the toss attack only,
             # never the ram sprint (the charge is its one-way weapon).
@@ -1195,7 +1200,8 @@ class TrainingScenario:
     def update_payload_attack(self, drone, mq: Optional[Mannequin],
                               sim_now: float) -> None:
         """Guided delivery run for drones carrying the pyrotechnic payload."""
-        if not getattr(drone, "payload_installed", False):
+        if (not getattr(drone, "payload_installed", False) or
+                getattr(drone, "swarm_role", "pyro") != "pyro"):
             drone.payload_run = False
             return
         if drone.payload_released or drone.payload_detonated:
@@ -1542,7 +1548,7 @@ class TrainingScenario:
                 downed = False
                 fn = getattr(d, "apply_damage", None)
                 if fn is not None:
-                    downed = bool(fn(34.0, sim_now))
+                    downed = bool(fn(DRONE_GUN_DAMAGE, sim_now))
                 if downed:
                     self.drone_losses += 1
                     print(f"[FIRE] mannequin #{mq.mannequin_id} HIT "
@@ -1644,9 +1650,82 @@ class TrainingScenario:
     def _cqb_contacts(self) -> List[Tuple[float, float]]:
         return [(m.x, m.y) for m in self.mannequins if self.is_threat(m)]
 
+    def fast_intercept_waypoints(self, drone,
+                                 goal_cell: Tuple[int, int],
+                                 speed_mps: float = 1.8) -> List[CqbWaypoint]:
+        """Direct full-speed route to meet an attacker; no room-clearing
+        holds, so defending drones counter-attack instead of waiting."""
+        start = self.maze.point_to_cell(drone.position[0], drone.position[1])
+        start = (max(0, min(self.maze.rows - 1, start[0])),
+                 max(0, min(self.maze.cols - 1, start[1])))
+        goal = (max(0, min(self.maze.rows - 1, goal_cell[0])),
+                max(0, min(self.maze.cols - 1, goal_cell[1])))
+        path = self.bfs_path(start, goal)
+        if len(path) <= 1:
+            return []
+        out: List[CqbWaypoint] = []
+        for cell in path[1:]:
+            cx, cy = self.maze.cell_center(*cell)
+            out.append(CqbWaypoint(x=cx, y=cy, tactic="intercept",
+                                   speed_mps=speed_mps, radius=0.36,
+                                   hold_s=0.0))
+        return out
+
+    def update_role_actions(self, sim_now: float, drones) -> None:
+        """Per-role effects not tied to movement: electroshock zap, etc."""
+        for drone in drones:
+            if getattr(drone, "shot_down", False):
+                continue
+            if getattr(drone, "swarm_role", "ram") != "shock":
+                continue
+            if sim_now < getattr(drone, "shock_cooldown_until", -1e9):
+                continue
+            best = None
+            best_d = SHOCK_RANGE_M
+            for mq in self.mannequins:
+                if not self.is_threat(mq):
+                    continue
+                dist = math.hypot(drone.position[0] - mq.x,
+                                  drone.position[1] - mq.y)
+                if dist > best_d or not (0.05 < drone.position[2] < 1.9):
+                    continue
+                if self._clear_line(drone, mq):
+                    best, best_d = mq, dist
+            if best is None:
+                continue
+            best.shock_until = max(best.shock_until, sim_now + SHOCK_STUN_S)
+            best.cover_until = sim_now + SHOCK_STUN_S
+            self.shock_zaps += 1
+            drone.shock_cooldown_until = sim_now + SHOCK_COOLDOWN_S
+            self._spawn_effect((best.x, best.y, 1.0), 0.35,
+                               (0.35, 0.75, 1.0, 0.65), sim_now + 0.22)
+            print(f"[SHOCK] d{drone.drone_id} stuns attacker "
+                  f"#{best.mannequin_id} for {SHOCK_STUN_S:.1f}s", flush=True)
+
+    def _apply_role_attack(self, drone, mq: Optional[Mannequin],
+                           sim_now: float, intercepting: bool) -> None:
+        role = getattr(drone, "swarm_role", "ram")
+        drone.training_intercept = bool(intercepting and role in
+                                        ("ram", "shock", "scout"))
+        if role == "pyro":
+            drone.training_sprint = False
+            self.update_payload_attack(drone, mq, sim_now)
+            return
+        if role in ("scout", "shock"):
+            drone.training_sprint = False
+            drone.payload_run = False
+            if role == "shock":
+                self.update_attack_sprint(drone, None)
+            return
+        self.update_payload_attack(drone, mq, sim_now)
+        self.update_attack_sprint(drone, mq)
+
     def guide_drone(self, drone, sim_now: float) -> None:
         """Set ``drone.training_target`` to the next waypoint / mannequin."""
+        if getattr(drone, "shot_down", False):
+            return
         did = drone.drone_id
+        role = getattr(drone, "swarm_role", "ram")
         self.cqb.register_drone(did)
         state = self._guidance.get(did)
         if state is None:
@@ -1715,8 +1794,15 @@ class TrainingScenario:
                 if cand.mannequin_id == current_tid:
                     score -= 300.0
                 if self.assault:
-                    # Attackers closest to the building core are most urgent.
-                    score += 18.0 * self._dist_to_objective(cand.x, cand.y)
+                    dist_obj = self._dist_to_objective(cand.x, cand.y)
+                    if role == "scout":
+                        # Scouts rush out to make early contact with the
+                        # most distant (outer) attackers instead of waiting.
+                        score -= 18.0 * dist_obj
+                    else:
+                        # Defenders counter-attack the most urgent threats,
+                        # meeting them well before the mothership.
+                        score += 18.0 * dist_obj
                 owners = claimed.get(cand.mannequin_id, 0)
                 if owners > 0:
                     score += 2200.0 * owners
@@ -1765,14 +1851,21 @@ class TrainingScenario:
                     target_cell != state.get("target_cell")):
                 state["target_id"] = mq.mannequin_id
                 state["target_cell"] = target_cell
-                order = self.cqb.route_order(
-                    did, drone, target_cell, sim_now,
-                    contacts=self._cqb_contacts(), goal_xy=(mq.x, mq.y))
-                state["waypoints"] = order.waypoints
-                state["wp_index"] = 0
-                state["hold_until"] = 0.0
-                state["cqb_tactic"] = order.tactic
-            state["replan_at"] = sim_now + 0.5
+                if self.assault:
+                    wps = self.fast_intercept_waypoints(drone, target_cell)
+                    state["waypoints"] = wps
+                    state["wp_index"] = 0
+                    state["hold_until"] = 0.0
+                    state["cqb_tactic"] = "intercept"
+                else:
+                    order = self.cqb.route_order(
+                        did, drone, target_cell, sim_now,
+                        contacts=self._cqb_contacts(), goal_xy=(mq.x, mq.y))
+                    state["waypoints"] = order.waypoints
+                    state["wp_index"] = 0
+                    state["hold_until"] = 0.0
+                    state["cqb_tactic"] = order.tactic
+            state["replan_at"] = sim_now + (0.2 if self.assault else 0.5)
 
         target_mq = next((m for m in self.mannequins
                           if m.mannequin_id == state.get("target_id")), None)
@@ -1792,21 +1885,36 @@ class TrainingScenario:
         state["hold_until"] = hold_until
         if wp is not None:
             apply_waypoint(drone, wp, state.get("cqb_tactic", ""))
-            # The sprint may fire from the corridor approach as soon as the
-            # mannequin is close and in clear view.
-            self.update_payload_attack(drone, target_mq, sim_now)
-            self.update_attack_sprint(drone, target_mq)
+            if role == "scout" and target_mq is not None:
+                dx = drone.position[0] - target_mq.x
+                dy = drone.position[1] - target_mq.y
+                n = math.hypot(dx, dy) or 1.0
+                drone.training_target = (
+                    target_mq.x + dx / n * 2.2,
+                    target_mq.y + dy / n * 2.2, 0.65)
+                drone.training_chase = False
+            self._apply_role_attack(drone, target_mq, sim_now,
+                                    state.get("cqb_tactic") == "intercept")
         else:
-            # Final leg: chase the moving armed mannequin and ram it.
-            drone.training_target = (target_mq.x, target_mq.y, 0.55)
-            drone.training_chase = True
+            # Final leg: chase the moving armed mannequin.  The physical
+            # collision staggers the human; it does not remove them.
+            if role == "scout" and target_mq is not None:
+                dx = drone.position[0] - target_mq.x
+                dy = drone.position[1] - target_mq.y
+                n = math.hypot(dx, dy) or 1.0
+                drone.training_target = (
+                    target_mq.x + dx / n * 2.2,
+                    target_mq.y + dy / n * 2.2, 0.65)
+                drone.training_chase = False
+            else:
+                drone.training_target = (target_mq.x, target_mq.y, 0.55)
+                drone.training_chase = True
             try:
                 drone.training_face = None
                 drone.cqb_speed_mps = None
             except Exception:
                 pass
-            self.update_payload_attack(drone, target_mq, sim_now)
-            self.update_attack_sprint(drone, target_mq)
+            self._apply_role_attack(drone, target_mq, sim_now, False)
 
     # ------------------------------------------------------------ hits/score
     def check_hits(self, drone, sim_now: float) -> None:

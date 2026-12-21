@@ -438,6 +438,11 @@ class SwarmMind:
     def _can_see(self, drone, x: float, y: float, z: float = 1.0,
                  ignore_body_id: int = -1) -> bool:
         """Limited-FOV, occlusion-aware visibility (shared swarm vision)."""
+        optics = getattr(drone, "optics_available", None)
+        if optics is not None:
+            now = float(getattr(drone, "_now", getattr(self, "_last_now", 0.0)))
+            if not optics(now):
+                return False
         fn = getattr(self.scenario, "can_see_point", None)
         if fn is not None:
             try:
@@ -621,6 +626,7 @@ class SwarmMind:
         assignment: Dict[int, Optional[int]] = {d: None for d in self.drone_ids}
         active_ids = [d for d in self.drone_ids
                       if d in drones and d not in self._recon_by_drone
+                      and not getattr(drones[d], "shot_down", False)
                       and getattr(drones[d], "swarm_role", "") != "scout"]
         free = set(active_ids)
         drone_cells = {
@@ -670,13 +676,21 @@ class SwarmMind:
             drone.position[0], drone.position[1]))
         key = (goal_cell, mq.mannequin_id if mq is not None else None)
         if st.get("key") != key or now >= st.get("replan_at", 0.0):
-            order = self.cqb.route_order(
-                did, drone, goal_cell, now,
-                contacts=self._cqb_contacts(now),
-                goal_xy=((mq.x, mq.y) if mq is not None else None))
-            st.update(key=key, waypoints=order.waypoints, wp_index=0,
-                      hold_until=0.0, cqb_tactic=order.tactic,
-                      replan_at=now + 0.6)
+            if (getattr(self.scenario, "assault", False) and
+                    mq is not None and allow_chase and
+                    hasattr(self.scenario, "fast_intercept_waypoints")):
+                wps = self.scenario.fast_intercept_waypoints(drone, goal_cell)
+                st.update(key=key, waypoints=wps, wp_index=0,
+                          hold_until=0.0, cqb_tactic="intercept",
+                          replan_at=now + 0.2)
+            else:
+                order = self.cqb.route_order(
+                    did, drone, goal_cell, now,
+                    contacts=self._cqb_contacts(now),
+                    goal_xy=((mq.x, mq.y) if mq is not None else None))
+                st.update(key=key, waypoints=order.waypoints, wp_index=0,
+                          hold_until=0.0, cqb_tactic=order.tactic,
+                          replan_at=now + 0.6)
         wps = st.get("waypoints", [])
         idx, hold_until, wp = advance_waypoints(
             wps, int(st.get("wp_index", 0)), drone.position, now,
@@ -686,8 +700,8 @@ class SwarmMind:
         if wp is not None:
             apply_waypoint(drone, wp, st.get("cqb_tactic", ""))
             target_mq = mq if allow_chase else None
-            self.scenario.update_payload_attack(drone, target_mq, now)
-            self.scenario.update_attack_sprint(drone, target_mq)
+            intercept = st.get("cqb_tactic") == "intercept"
+            self.scenario._apply_role_attack(drone, target_mq, now, intercept)
             return False
         if mq is not None and allow_chase:
             drone.training_target = (mq.x, mq.y, 0.55)
@@ -697,13 +711,13 @@ class SwarmMind:
                 drone.cqb_speed_mps = None
             except Exception:
                 pass
-            self.scenario.update_payload_attack(drone, mq, now)
-            self.scenario.update_attack_sprint(drone, mq)
+            self.scenario._apply_role_attack(drone, mq, now, False)
         else:
             gx, gy = self.maze.cell_center(*goal_cell)
             drone.training_target = (gx, gy, 0.55)
             drone.training_chase = False
             drone.training_sprint = False
+            drone.training_intercept = False
             self.scenario.update_payload_attack(drone, None, now)
         return True
 
@@ -732,7 +746,8 @@ class SwarmMind:
         if wp is not None:
             apply_waypoint(drone, wp, st.get("cqb_tactic", ""))
             drone.training_sprint = False
-            self.scenario.update_payload_attack(drone, None, now)
+            drone.training_intercept = False
+            self.scenario._apply_role_attack(drone, None, now, False)
         else:
             # Fallback for degenerate maps: no navigation target
             drone.training_target = None
@@ -981,6 +996,12 @@ class SwarmMind:
                     sensors_ok["tof"] = any(v != SWARM_TOF_NONE for v in tof)
                 except TypeError:
                     sensors_ok["tof"] = True
+            optics_fn = getattr(drone, "optics_available", None)
+            if optics_fn is not None:
+                try:
+                    sensors_ok["optical"] = bool(optics_fn(now))
+                except Exception:
+                    pass
             self.resilience.evaluate(
                 did, now,
                 mothership_online=mothership_online,

@@ -166,14 +166,14 @@ class RaceCourse:
                 self._lap_start = now
 
 
-def _ensure_scene(client: int, scene: str, seed: int):
+def _ensure_scene(client: int, scene: str, seed: int, scale: float = 1.0):
     p.resetSimulation(physicsClientId=client)
     p.setGravity(0.0, 0.0, -9.81, physicsClientId=client)
     p.setTimeStep(PHYSICS_DT, physicsClientId=client)
     p.setPhysicsEngineParameter(
         fixedTimeStep=PHYSICS_DT, numSolverIterations=50, numSubSteps=1,
         physicsClientId=client)
-    maze = MazeBuilder(client).build(scene, seed=seed)
+    maze = MazeBuilder(client).build(scene, seed=seed, scale=float(scale))
     for bid in (maze.wall_ids | maze.obstacle_ids):
         try:
             p.changeDynamics(bid, -1, restitution=0.45,
@@ -215,7 +215,8 @@ def run_race_episode(weights, cond: dict, *, duration: float = 12.0,
     if own_client:
         client = p.connect(p.DIRECT)
     try:
-        maze = _ensure_scene(client, scene, seed)
+        maze = _ensure_scene(client, scene, seed,
+                             scale=float(cond.get("scale", 1.0)))
         weather = weather_for_scene(scene, seed)
         rng = random.Random(seed * 19 + 7)
         mass = RACE_MASSES[rng.randrange(len(RACE_MASSES))]

@@ -273,7 +273,8 @@ def run_evasion_drone_episode(spec, weights, cond: dict, swarm_cfg=None, *,
     if own_client:
         client = p.connect(p.DIRECT)
     try:
-        maze = _ensure_scene(client, scene, seed)
+        maze = _ensure_scene(client, scene, seed,
+                             scale=float(cond.get("scale", 1.0)))
         weather = weather_for_scene(scene, seed)
         rng = random.Random(seed * 29 + 3)
         start_xy = maze.start_center
@@ -540,7 +541,8 @@ def run_evasion_melee_episode(spec, weights, cond: dict, swarm_cfg=None, *,
     if own_client:
         client = p.connect(p.DIRECT)
     try:
-        maze = _ensure_scene(client, scene, seed)
+        maze = _ensure_scene(client, scene, seed,
+                             scale=float(cond.get("scale", 1.0)))
         weather = weather_for_scene(scene, seed)
         rng = random.Random(seed * 37 + 9)
         cx, cy = maze.start_center
