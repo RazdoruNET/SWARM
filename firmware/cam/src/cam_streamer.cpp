@@ -281,6 +281,20 @@ bool CamStreamer::captureRgb565(camera_fb_t **fb_out) {
     return true;
 }
 
+void CamStreamer::setAntiFlash(bool active) {
+    sensor_t *sensor = esp_camera_sensor_get();
+    if (sensor == nullptr) {
+        return;
+    }
+    if (active) {
+        sensor->set_exposure_ctrl(sensor, 0);
+        sensor->set_gain_ctrl(sensor, 0);
+    } else {
+        sensor->set_exposure_ctrl(sensor, 1);
+        sensor->set_gain_ctrl(sensor, 1);
+    }
+}
+
 bool CamStreamer::applyServerConfig(const CamConfigPacket &cfg) {
     if (!begun_ || mode_ != CAM_MODE_SERVER_GUIDED) {
         return false;

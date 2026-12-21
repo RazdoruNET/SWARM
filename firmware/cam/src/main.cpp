@@ -55,6 +55,12 @@ static volatile uint32_t g_dbg_tx_csi_ok = 0;
 static volatile uint32_t g_dbg_tx_csi_fail = 0;
 static volatile uint32_t g_dbg_video_len = 0;
 static volatile uint32_t g_dbg_video_gap_ms = 0;
+/* Optical flash countermeasure / EM+swarm attack continuation state. */
+static volatile uint32_t g_optical_blind_until_ms = 0;
+static volatile uint32_t g_flash_cm_next_ms = 0;
+static volatile uint32_t g_flash_cm_count = 0;
+static volatile uint32_t g_optical_blind_events = 0;
+static volatile bool g_anti_flash_active = false;
 
 static CamConfigPacket g_cam_cfg;
 static volatile uint32_t g_config_version = 1;
@@ -657,6 +663,57 @@ static void buildLocalGuideControl(const EdgeDetection &det, uint16_t seq,
     ctrl.throttle = 500;
 }
 
+/* RGB565 overexposure detector for a flashbang detonation.  A real flash
+ * saturates most pixels to white; without the countermeasure the optical
+ * channel is treated as unavailable for up to 2.8 s. */
+static bool frameIsFlashBlinded(const uint8_t *buf, size_t len) {
+    if (buf == nullptr || len < 4) {
+        return false;
+    }
+    const size_t pixels = len / 2u;
+    const size_t step = pixels > 4096u ? (pixels / 4096u) : 1u;
+    uint32_t sum = 0u;
+    uint32_t white = 0u;
+    uint32_t n = 0u;
+    for (size_t i = 0; i < pixels; i += step) {
+        const uint16_t px = (uint16_t)(((uint16_t)buf[2 * i] << 8) |
+                                       (uint16_t)buf[2 * i + 1]);
+        const uint32_t r = (uint32_t)((px >> 11) & 0x1Fu);
+        const uint32_t g = (uint32_t)((px >> 5) & 0x3Fu);
+        const uint32_t b = (uint32_t)(px & 0x1Fu);
+        const uint32_t r8 = r * 255u / 31u;
+        const uint32_t g8 = g * 255u / 63u;
+        const uint32_t b8 = b * 255u / 31u;
+        const uint32_t luma = (r8 * 77u + g8 * 150u + b8 * 29u) >> 8;
+        sum += luma;
+        if (luma > 245u) {
+            ++white;
+        }
+        ++n;
+    }
+    if (n == 0u) {
+        return false;
+    }
+    const float mean = (float)sum / (float)n;
+    const float white_frac = (float)white / (float)n;
+    return (mean > 205.0f && white_frac > 0.70f) || white_frac > 0.90f;
+}
+
+static void buildOpticalBlindControl(uint16_t seq, ControlPacket &ctrl) {
+    memset(&ctrl, 0, sizeof(ctrl));
+    ctrl.magic = SWARM_MAGIC_CTRL;
+    ctrl.version = SWARM_VERSION;
+    ctrl.drone_id = g_drone_id;
+    ctrl.flags = (uint8_t)(CTRL_FLAG_LOCAL_GUIDE | CTRL_FLAG_OPTICAL_BLIND |
+                           CTRL_FLAG_ANGLE_MODE);
+    ctrl.seq = seq;
+    ctrl.timestamp_ms = millis();
+    ctrl.roll = 0;
+    ctrl.pitch = 0;
+    ctrl.yaw_rate = 0;
+    ctrl.throttle = 500;
+}
+
 static void buildNoTargetLocalGuide(uint16_t seq, ControlPacket &ctrl) {
     memset(&ctrl, 0, sizeof(ctrl));
     ctrl.magic = SWARM_MAGIC_CTRL;
@@ -773,6 +830,55 @@ static void cameraTaskLoop(void *arg) {
             camera_fb_t *fb = nullptr;
             if (!cam.captureRgb565(&fb)) {
                 vTaskDelay(5);
+                continue;
+            }
+            const uint32_t frame_now = millis();
+            if (g_anti_flash_active &&
+                (int32_t)(frame_now - g_optical_blind_until_ms) >= 0) {
+                cam.setAntiFlash(false);
+                g_anti_flash_active = false;
+                Serial.println("[CAM] optical recovered after anti-flash countermeasure");
+            }
+            if (frameIsFlashBlinded(fb->buf, fb->len)) {
+                if ((int32_t)(frame_now - g_optical_blind_until_ms) >= 0) {
+                    ++g_optical_blind_events;
+                    const bool use_cm = (int32_t)(frame_now - g_flash_cm_next_ms) >= 0;
+                    const uint32_t dur_ms = use_cm ? 1400u : 2800u;
+                    g_optical_blind_until_ms = frame_now + dur_ms;
+                    if (use_cm) {
+                        ++g_flash_cm_count;
+                        g_flash_cm_next_ms = frame_now + 8000u;
+                        g_anti_flash_active = true;
+                        cam.setAntiFlash(true);
+                    }
+                    Serial.printf("[CAM] optical blind -> %s (blind=%ums cm=%lu)\n",
+                                  use_cm ? "anti-flash countermeasure + EM/swarm fallback"
+                                         : "EM/swarm fallback",
+                                  (unsigned)dur_ms,
+                                  (unsigned long)g_flash_cm_count);
+                }
+            }
+            if ((int32_t)(frame_now - g_optical_blind_until_ms) < 0) {
+                /* Optics are saturated: do not feed bogus CV detections.
+                 * FC keeps attacking with electromagnetic bearing + swarm
+                 * shared vision; CAM only signals the blind state. */
+                cam.returnFrame(fb);
+                EdgeDetection empty{};
+                publishDetection(empty, frame_now);
+                SharedAssessment blind_assessment;
+                blind_assessment.valid = true;
+                blind_assessment.found = false;
+                blind_assessment.ms = frame_now;
+                publishAssessment(blind_assessment);
+                was_found = false;
+                if (!g_safety_block_controls &&
+                    (uint32_t)(millis() - last_guide_ms) >= 50u) {
+                    ControlPacket ctrl;
+                    buildOpticalBlindControl(control_seq++, ctrl);
+                    uart.sendControl(ctrl);
+                    last_guide_ms = millis();
+                }
+                vTaskDelay(1);
                 continue;
             }
             const uint32_t det_start = millis();

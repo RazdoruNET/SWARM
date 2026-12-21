@@ -17,6 +17,7 @@ for _p in (str(_ROOT / "sim"), str(_ROOT / "shared")):
 import pybullet as p  # noqa: E402
 
 from maze_builder import MazeBuilder  # noqa: E402
+from swarm_intellect import SwarmConfig, SwarmMind  # noqa: E402
 from training_scenario import TrainingScenario  # noqa: E402
 from virtual_drone import (  # noqa: E402
     DRONE_HULL_HP,
@@ -205,6 +206,73 @@ class CombatRealismTests(unittest.TestCase):
         self.assertTrue(all(w.hold_s == 0.0 for w in wps))
         self.assertTrue(all(w.speed_mps >= 1.5 for w in wps))
 
+    def test_flashbang_is_thrown_explodes_and_kicks_the_drone(self):
+        sc = self._scenario(shooters=0)
+        mq = sc.mannequins[0]
+        start = (mq.x + 2.4, mq.y + 0.4, 0.55)
+        drone = VirtualDrone(1, self.client, start)
+        drone._read_pose()
+        p.resetBaseVelocity(drone.body_id, (0.0, 0.0, 0.0),
+                            (0.0, 0.0, 0.0), physicsClientId=self.client)
+        self.assertTrue(drone.optics_available(1.0))
+        sc._throw_flash(mq, SimpleNamespace(position=drone.position,
+                                            velocity=(0.0, 0.0, 0.0)),
+                        [drone], 1.0)
+        self.assertEqual(len(sc._flash_grenades), 1)
+        g = sc._flash_grenades[0]
+        self.assertLess(math.hypot(g["x"] - mq.x, g["y"] - mq.y), 0.6)
+        self.assertEqual(sc.drone_blinds, 0)
+        self.assertTrue(drone.optics_available(1.05))
+        now = 1.0
+        for _ in range(180):
+            now += 0.01
+            sc._update_grenades(now, [drone])
+            if sc.flash_explosions:
+                break
+        self.assertEqual(sc.flash_explosions, 1)
+        self.assertGreaterEqual(sc.flash_pushes, 1)
+        self.assertFalse(drone.optics_available(now + 0.02))
+        lin, _ = p.getBaseVelocity(drone.body_id, physicsClientId=self.client)
+        self.assertGreater(math.sqrt(sum(v * v for v in lin)), 0.5)
+
+    def test_flash_countermeasure_shortens_blindness_with_cooldown(self):
+        drone = VirtualDrone(1, self.client, (0.0, 0.0, 0.55))
+        drone.apply_flash(1.0, 2.8)
+        self.assertEqual(drone.flash_countermeasures, 1)
+        self.assertAlmostEqual(drone.optics_blind_until,
+                               1.0 + 2.8 * 0.45, places=4)
+        self.assertFalse(drone.optics_available(1.5))
+        self.assertTrue(drone.optics_available(2.5))
+        drone.apply_flash(3.0, 2.8)
+        self.assertEqual(drone.flash_countermeasures, 1)  # cooldown active
+        self.assertAlmostEqual(drone.optics_blind_until, 3.0 + 2.8, places=4)
+
+    def test_blinded_drone_continues_attack_via_em_and_swarm(self):
+        sc = self._scenario(shooters=0)
+        mq = sc.mannequins[0]
+        cand = None
+        for cell in sc.reachable_cells:
+            x, y = sc.maze.cell_center(*cell)
+            d = math.hypot(x - mq.x, y - mq.y)
+            if 1.5 <= d <= 4.5:
+                cand = (x, y)
+                break
+        self.assertIsNotNone(cand)
+        drone = VirtualDrone(1, self.client, (cand[0], cand[1], 0.55))
+        drone._read_pose()
+        drone.apply_flash(0.0, 10.0)
+        self.assertFalse(drone.optics_available(1.0))
+        self.assertTrue(drone.electromagnetic_available(1.0))
+        mind = SwarmMind(sc.maze, sc, [1], launch_xy=sc.maze.start_center,
+                         config=SwarmConfig())
+        self.assertFalse(mind._can_see(drone, mq.x, mq.y, 1.0, mq.body_id))
+        self.assertTrue(mind._em_detect(drone, mq, 1.0))
+        mind._local_detect({1: drone}, 1.0)
+        self.assertIn(mq.mannequin_id, mind.contacts)
+        self.assertEqual(mind.contacts[mq.mannequin_id].get("sensor"), "em")
+        assignment = mind._assign({1: drone}, 1.0)
+        self.assertEqual(assignment.get(1), mq.mannequin_id)
+
     def test_robot_dogs_are_armed_automatic_and_never_surrender(self):
         sc = self._scenario(robot_dogs=2)
         dogs = [m for m in sc.mannequins if m.is_robot]
@@ -220,11 +288,14 @@ class CombatRealismTests(unittest.TestCase):
             self.assertFalse(sc.surrender_mannequin(dog, 1.0))
             self.assertTrue(sc.is_threat(dog))
         dog = dogs[0]
-        # Flashbang temporarily blinds the robot dog's optical rifle sight.
+        # A thrown flashbang explodes and blinds the robot dog's rifle sight.
         sc._throw_flash(sc.mannequins[0],
                         SimpleNamespace(position=(dog.x, dog.y, 0.6)),
                         [], 1.0)
-        self.assertGreater(dog.optics_blind_until, 1.0)
+        self.assertEqual(len(sc._flash_grenades), 1)
+        sc._flash_grenades[0].update(x=dog.x, y=dog.y, z=0.5)
+        sc._explode_flash(sc._flash_grenades[0], 1.2, [])
+        self.assertGreater(dog.optics_blind_until, 1.2)
         # A ram staggers the heavy quadruped without destroying it.
         drone = _ImpactDrone()
         drone.position = (dog.x - 0.4, dog.y, 0.55)

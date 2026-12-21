@@ -122,6 +122,9 @@ static volatile uint32_t g_last_swarm_ms = 0;
 static volatile uint32_t g_fc_heartbeat = 0;
 static volatile uint8_t g_initial_state = SWARM_STATE_DISARMED;
 static uint8_t g_drone_id = 1;
+static uint32_t g_last_target_ms = 0;
+static float g_last_attack_yaw_dps = 0.0f;
+static bool g_prev_optical_blind = false;
 
 /* Shared vision contact forwarded by the CAM (target vector in body frame). */
 #define SHARED_VISION_TTL_MS 600u
@@ -953,6 +956,20 @@ static void fcTaskLoop(void *arg) {
             (mag_snap.flags & (SWARM_MAG_FLAG_ALERT |
                                SWARM_MAG_FLAG_TARGET_LOCK)) != 0 &&
             (uint32_t)(now - mag_snap.rx_ms) <= MAG_ALERT_TTL_MS;
+        const bool optical_blind = local_fresh &&
+            (local_ctrl.flags & CTRL_FLAG_OPTICAL_BLIND) != 0;
+        const bool em_target_valid = mag_alert_active &&
+            (mag_snap.bearing_deg_x10 >= 0);
+        if (optical_blind != g_prev_optical_blind) {
+            g_prev_optical_blind = optical_blind;
+            if (optical_blind) {
+                Serial.printf("[FC] optical blind -> continue counterattack "
+                              "with EM bearing + swarm relay (em=%d)\n",
+                              em_target_valid ? 1 : 0);
+            } else {
+                Serial.println("[FC] optical sensor restored");
+            }
+        }
 
         const bool estop_cmd =
             (server_fresh && (server_ctrl.flags & CTRL_FLAG_ESTOP) != 0) ||
@@ -1138,6 +1155,39 @@ static void fcTaskLoop(void *arg) {
                                          throttle_cmd, angle_mode);
                 }
 
+                /* Optical flash mitigation: never stop the attack when the
+                 * camera is blinded.  Keep the swarm/radar target if one is
+                 * available; otherwise steer onto the electromagnetic bearing
+                 * (onboard magnetic detector / Perimeter) or last attack
+                 * heading until the optics recover. */
+                if (target_found_flag && !(optical_blind && !radar_fresh &&
+                                           !shared_target)) {
+                    g_last_target_ms = now;
+                    g_last_attack_yaw_dps = yaw_sp;
+                }
+                if (optical_blind && !radar_fresh && !shared_target &&
+                    !local_target) {
+                    if (em_target_valid) {
+                        const float bearing_deg =
+                            (float)mag_snap.bearing_deg_x10 * 0.1f;
+                        yaw_sp = clampT(bearing_deg * 2.2f, -120.0f, 120.0f);
+                        roll_sp = 0.0f;
+                        pitch_sp = fminf(pitch_sp, -5.0f);
+                        if (throttle_cmd < 490u) throttle_cmd = 490u;
+                        target_found_flag = true;
+                        g_target_found = true;
+                        g_last_target_ms = now;
+                        g_last_attack_yaw_dps = yaw_sp;
+                    } else if ((uint32_t)(now - g_last_target_ms) <= 3500u) {
+                        yaw_sp = g_last_attack_yaw_dps;
+                        roll_sp = 0.0f;
+                        pitch_sp = fminf(pitch_sp, -4.0f);
+                        if (throttle_cmd < 490u) throttle_cmd = 490u;
+                        target_found_flag = true;
+                        g_target_found = true;
+                    }
+                }
+
                 if (!bumper.stale) {
                     if (angle_mode) {
                         roll_sp += bumper.roll_cdeg / 100.0f;
@@ -1204,7 +1254,7 @@ static void fcTaskLoop(void *arg) {
                     break;
                 }
 
-                const bool local_target = local_fresh &&
+                const bool local_target = local_fresh && !optical_blind &&
                     (local_ctrl.flags & CTRL_FLAG_TARGET_FOUND) != 0;
                 SharedVisionState sv;
                 {

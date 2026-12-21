@@ -84,6 +84,9 @@ FLASH_RANGE_M = 7.0
 FLASH_RADIUS_M = 4.2
 FLASH_DURATION_S = 2.8
 FLASH_COOLDOWN_S = 7.5
+FLASH_FUSE_S = 1.05
+FLASH_BLAST_IMPULSE_NS = 1.65
+FLASH_BLAST_DAMAGE = 12.0
 SMOKE_RANGE_M = 9.5
 SMOKE_RADIUS_M = 3.8
 SMOKE_DURATION_S = 6.0
@@ -254,8 +257,12 @@ class TrainingScenario:
         self.drone_blinds = 0
         self.stagger_events = 0
         self.hearing_contacts = 0
+        self.flash_explosions = 0
+        self.flash_pushes = 0
+        self.flash_countermeasures = 0
         self._effects: List[Tuple[int, float]] = []
         self._smoke_clouds: List[dict] = []
+        self._flash_grenades: List[dict] = []
 
         count = max(1, min(12, int(count)))
         total_count = count + robot_dogs
@@ -634,8 +641,17 @@ class TrainingScenario:
                 p.removeBody(bid, physicsClientId=self.client)
             except Exception:
                 pass
+        for g in self._flash_grenades:
+            try:
+                p.removeBody(g["body_id"], physicsClientId=self.client)
+            except Exception:
+                pass
         self._effects = []
         self._smoke_clouds = []
+        self._flash_grenades = []
+        self.flash_explosions = 0
+        self.flash_pushes = 0
+        self.flash_countermeasures = 0
         self.sprint_launches = 0
         self.last_hit_speed = 0.0
         self.max_hit_speed = 0.0
@@ -1050,6 +1066,14 @@ class TrainingScenario:
         if avg <= 1.0:
             return 0.0
         return max(0.0, min(1.5, avg / 1000.0))
+
+    def em_signature(self, mq: Mannequin) -> float:
+        """Electromagnetic/magnetic signature used when optics are blinded."""
+        if mq.is_robot:
+            return 1.0
+        if mq.armed and not mq.surrendered:
+            return 0.55
+        return 0.0
 
     def update_hearing(self, sim_now: float, drones) -> None:
         """Enemies hear noisy drone motors, attenuate through walls, and move
@@ -1567,24 +1591,92 @@ class TrainingScenario:
 
     def _throw_flash(self, mq: Mannequin, target, drones,
                      sim_now: float) -> None:
-        point = (target.position[0], target.position[1], 1.0)
-        self._spawn_effect(point, 0.65, (1.0, 0.97, 0.75, 0.75),
-                           sim_now + 0.35)
+        """Throw a real flashbang projectile; it detonates after its fuse."""
+        yaw = mq.yaw_rad
+        sx = mq.x + math.cos(yaw) * 0.32
+        sy = mq.y + math.sin(yaw) * 0.32
+        sz = 1.15
+        tvel = getattr(target, "velocity", (0.0, 0.0, 0.0))
+        tx = float(target.position[0]) + float(tvel[0]) * 0.35
+        ty = float(target.position[1]) + float(tvel[1]) * 0.35
+        tz = max(0.25, float(target.position[2]))
+        horiz = math.hypot(tx - sx, ty - sy)
+        flight_t = max(0.55, min(1.05, horiz / 10.0 + 0.38))
+        vx = (tx - sx) / flight_t
+        vy = (ty - sy) / flight_t
+        vz = (tz - sz) / flight_t + 0.5 * 9.81 * flight_t
+        try:
+            vis = p.createVisualShape(
+                p.GEOM_SPHERE, radius=0.065,
+                rgbaColor=[0.30, 0.32, 0.16, 1.0],
+                physicsClientId=self.client)
+            bid = p.createMultiBody(
+                baseMass=0.0, baseCollisionShapeIndex=-1,
+                baseVisualShapeIndex=vis, basePosition=[sx, sy, sz],
+                physicsClientId=self.client)
+            try:
+                p.setCollisionFilterGroupMask(bid, -1, 0, 0,
+                                              physicsClientId=self.client)
+            except Exception:
+                pass
+        except Exception:
+            bid = -1
+        self._flash_grenades.append({
+            "body_id": bid, "x": sx, "y": sy, "z": sz,
+            "vx": vx, "vy": vy, "vz": vz,
+            "fuse_until": sim_now + FLASH_FUSE_S,
+            "last_t": sim_now, "owner": mq.mannequin_id, "exploded": False,
+        })
         self.flashbangs += 1
+        mq.cover_until = sim_now + 0.75
+        print(f"[FLASH] mannequin #{mq.mannequin_id} throws flashbang "
+              f"at ({tx:+.1f},{ty:+.1f}) fuse={FLASH_FUSE_S:.1f}s",
+              flush=True)
+
+    def _explode_flash(self, g: dict, sim_now: float, drones) -> None:
+        g["exploded"] = True
+        try:
+            if g["body_id"] >= 0:
+                p.removeBody(g["body_id"], physicsClientId=self.client)
+        except Exception:
+            pass
+        g["body_id"] = -1
+        self.flash_explosions += 1
+        point = (float(g["x"]), float(g["y"]), max(0.25, float(g["z"])))
+        for ok, rad, col in (
+                (0.22, 1.15, (1.0, 0.97, 0.80, 0.72)),
+                (0.12, 0.65, (1.0, 0.70, 0.25, 0.80))):
+            self._spawn_effect((point[0], point[1], point[2] + 0.25),
+                               rad, col, sim_now + ok)
         affected = 0
+        pushed = 0
+        countered = 0
         for d in drones:
             if getattr(d, "shot_down", False):
                 continue
-            dist = math.sqrt((d.position[0] - point[0]) ** 2 +
-                             (d.position[1] - point[1]) ** 2 +
-                             (d.position[2] - point[2]) ** 2)
+            dist = math.sqrt(
+                (d.position[0] - point[0]) ** 2 +
+                (d.position[1] - point[1]) ** 2 +
+                (d.position[2] - point[2]) ** 2)
             if dist > FLASH_RADIUS_M:
                 continue
+            falloff = max(0.0, 1.0 - dist / FLASH_RADIUS_M)
+            before_cm = int(getattr(d, "flash_countermeasures", 0))
             fn = getattr(d, "apply_flash", None)
             if fn is not None:
-                if fn(sim_now, FLASH_DURATION_S):
+                if fn(sim_now, FLASH_DURATION_S * (0.55 + 0.45 * falloff)):
                     affected += 1
+            countered += max(0, int(getattr(d, "flash_countermeasures", 0))
+                             - before_cm)
+            blast_fn = getattr(d, "apply_blast", None)
+            if blast_fn is not None:
+                impulse = FLASH_BLAST_IMPULSE_NS * (0.30 + 0.70 * falloff)
+                dmg = FLASH_BLAST_DAMAGE * max(0.0, 1.0 - dist / 1.8)
+                if blast_fn(point, impulse, sim_now, dmg):
+                    pushed += 1
         self.drone_blinds += affected
+        self.flash_pushes += pushed
+        self.flash_countermeasures += countered
         for other in self.mannequins:
             if not other.is_robot or not self.is_threat(other):
                 continue
@@ -1594,10 +1686,10 @@ class TrainingScenario:
                     other.optics_blind_until,
                     sim_now + FLASH_DURATION_S * ROBOT_DOG_BLIND_SCALE)
                 other.burst_left = 0
-        mq.cover_until = sim_now + 0.55
-        print(f"[FLASH] mannequin #{mq.mannequin_id} flashbang at "
-              f"({point[0]:+.1f},{point[1]:+.1f}) blinds {affected} drone(s)",
-              flush=True)
+        owner = int(g.get("owner", 0))
+        print(f"[FLASH-BOOM] #{owner} at ({point[0]:+.1f},"
+              f"{point[1]:+.1f}) blinds={affected} pushed={pushed} "
+              f"countermeasures={countered}", flush=True)
 
     def _deploy_smoke(self, mq: Mannequin, sim_now: float) -> None:
         ox, oy = self.objective_xy
@@ -1621,6 +1713,49 @@ class TrainingScenario:
               flush=True)
 
     def _update_grenades(self, sim_now: float, drones) -> None:
+        # Integrate thrown flashbangs with gravity and fuse/impact detonation.
+        for g in list(self._flash_grenades):
+            if g.get("exploded"):
+                continue
+            dt = max(0.004, min(0.05, sim_now - float(g.get("last_t", sim_now))))
+            g["last_t"] = sim_now
+            g["vz"] = float(g["vz"]) - 9.81 * dt
+            g["x"] = float(g["x"]) + float(g["vx"]) * dt
+            g["y"] = float(g["y"]) + float(g["vy"]) * dt
+            g["z"] = float(g["z"]) + float(g["vz"]) * dt
+            if g["z"] <= 0.07:
+                g["z"] = 0.07
+                if abs(float(g["vz"])) > 0.8:
+                    g["vz"] = -float(g["vz"]) * 0.32
+                    g["vx"] = float(g["vx"]) * 0.65
+                    g["vy"] = float(g["vy"]) * 0.65
+                else:
+                    g["vz"] = 0.0
+                    g["vx"] = float(g["vx"]) * 0.5
+                    g["vy"] = float(g["vy"]) * 0.5
+            if g["body_id"] >= 0:
+                try:
+                    p.resetBasePositionAndOrientation(
+                        g["body_id"], [g["x"], g["y"], g["z"]],
+                        (0.0, 0.0, 0.0, 1.0),
+                        physicsClientId=self.client)
+                except Exception:
+                    pass
+            trigger = sim_now >= float(g["fuse_until"])
+            if not trigger:
+                for d in drones:
+                    if getattr(d, "shot_down", False):
+                        continue
+                    if math.sqrt((d.position[0] - g["x"]) ** 2 +
+                                 (d.position[1] - g["y"]) ** 2 +
+                                 (d.position[2] - g["z"]) ** 2) <= 0.42:
+                        trigger = True
+                        break
+            if trigger:
+                self._explode_flash(g, sim_now, drones)
+        self._flash_grenades = [g for g in self._flash_grenades
+                                if not g.get("exploded")]
+
         # Expire old visual effects and smoke clouds, and keep drones inside
         # an active cloud on degraded optical sensors.
         for bid, expire in list(self._effects):

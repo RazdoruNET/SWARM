@@ -41,6 +41,10 @@ public:
     bool applyServerConfig(const CamConfigPacket &cfg);
     CamConfigPacket activeConfig() const;
 
+    /* Optical flash countermeasure: lock exposure/gain while a flashbang is
+     * saturating the sensor, then restore automatic exposure. */
+    void setAntiFlash(bool active);
+
     /* Stop camera DMA and flash/PSRAM traffic while an OTA update writes the
      * inactive app partition; resume restores the current mode. */
     void suspendForOta();

@@ -101,6 +101,7 @@ extern "C" {
 #define CTRL_FLAG_LOCAL_GUIDE         0x10u
 #define CTRL_FLAG_TARGET_FOUND        0x20u
 #define CTRL_FLAG_RADAR_INTERCEPT     0x40u  /* FC: steer toward fresh RadarInterceptPacket */
+#define CTRL_FLAG_OPTICAL_BLIND       0x80u  /* CAM optics blinded: use EM+swarm fallback */
 
 /* TelemetryPacket flags */
 #define TELEM_FLAG_IMU_OK             0x01u

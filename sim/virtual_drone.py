@@ -119,8 +119,11 @@ ATTACK_SPRINT_ANGLE_DEG = 60.0
 DRONE_HULL_HP = 100.0
 GUN_HIT_DAMAGE = 34.0
 FLASH_DURATION_S = 2.8
+FLASH_COUNTERMEASURE_FACTOR = 0.45
+FLASH_COUNTERMEASURE_COOLDOWN_S = 7.0
 SMOKE_DURATION_S = 6.0
 COLLISION_RECOVER_S = 0.35
+EM_DETECTION_RANGE_M = 11.0
 # Special pyrotechnic payload ("firecracker"): the toss attack pulls a fast
 # pitch loop and releases the load on the way up so the loop flings it
 # forward/up onto the target.
@@ -730,6 +733,12 @@ class VirtualDrone:
         self.collision_recover_until = -1e9
         self.training_intercept = False
         self.shock_cooldown_until = -1e9
+        self.flash_countermeasures = 0
+        self.flash_protection_ready_at = -1e9
+        self.flash_countermeasure_until = -1e9
+        self.blast_events = 0
+        self.em_sensor_enabled = True
+        self.em_detections = 0
 
         # Metrics.
         self.wall_touches = 0
@@ -880,15 +889,74 @@ class VirtualDrone:
     def backup_sensors_active(self, now: Optional[float] = None) -> bool:
         return not self.optics_available(now) and not self.shot_down
 
+    def electromagnetic_available(self, now: Optional[float] = None) -> bool:
+        """Electromagnetic/magnetic sensing stays available without optics."""
+        return bool(self.em_sensor_enabled) and not self.shot_down
+
+    def em_detection_range(self, signature: float,
+                           now: Optional[float] = None) -> float:
+        if not self.electromagnetic_available(now):
+            return 0.0
+        return EM_DETECTION_RANGE_M * max(0.0, float(signature))
+
     def apply_flash(self, now: float, duration: float = FLASH_DURATION_S) -> bool:
-        """Flashbang: temporarily disable the optical channel."""
+        """Flashbang: blind optics, unless the anti-flash countermeasure fires."""
         already = not self.optics_available(now)
+        dur = float(duration)
+        countered = False
+        if not already and now >= self.flash_protection_ready_at:
+            dur *= FLASH_COUNTERMEASURE_FACTOR
+            self.flash_protection_ready_at = (
+                float(now) + FLASH_COUNTERMEASURE_COOLDOWN_S)
+            self.flash_countermeasures += 1
+            countered = True
         self.optics_blind_until = max(self.optics_blind_until,
-                                      float(now) + float(duration))
+                                      float(now) + dur)
+        if countered:
+            self.flash_countermeasure_until = max(
+                self.flash_countermeasure_until, float(now) + dur)
         self.backup_sensor_mode = True
         if not already:
             self.sensor_failures += 1
         return not already
+
+    def apply_blast(self, origin: Sequence[float], impulse_ns: float,
+                    now: float, damage: float = 0.0) -> bool:
+        """Kinematic blast kick from a nearby flashbang explosion."""
+        if self.shot_down:
+            return False
+        dx = self.position[0] - float(origin[0])
+        dy = self.position[1] - float(origin[1])
+        dz = self.position[2] - float(origin[2])
+        dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if dist < 1e-3:
+            ux, uy, uz = 0.0, 0.0, 1.0
+        else:
+            ux, uy, uz = dx / dist, dy / dist, dz / dist
+        uz = max(uz, 0.25) + 0.28
+        n = math.sqrt(ux * ux + uy * uy + uz * uz) or 1.0
+        ux, uy, uz = ux / n, uy / n, uz / n
+        dv = float(impulse_ns) / max(0.1, self.effective_mass())
+        try:
+            lin, ang = p.getBaseVelocity(self.body_id,
+                                         physicsClientId=self.client)
+            spin = 3.5 if (self.drone_id % 2 == 0) else -3.5
+            p.resetBaseVelocity(
+                self.body_id,
+                (lin[0] + ux * dv, lin[1] + uy * dv, lin[2] + uz * dv),
+                (ang[0] + spin * 0.5, ang[1] - spin * 0.4, ang[2] + spin),
+                physicsClientId=self.client)
+        except Exception:
+            pass
+        self.velocity = (self.velocity[0] + ux * dv,
+                         self.velocity[1] + uy * dv,
+                         self.velocity[2] + uz * dv)
+        self.collision_recover_until = max(self.collision_recover_until,
+                                           float(now) + 0.22)
+        self.blast_events += 1
+        if damage > 0.0:
+            self.apply_damage(damage, now)
+        return True
 
     def apply_smoke(self, now: float, duration: float = SMOKE_DURATION_S) -> bool:
         """Smoke cloud: obscure optics and force the ToF/IMU fallback."""
@@ -2457,6 +2525,12 @@ class VirtualDrone:
         self.collision_recover_until = -1e9
         self.training_intercept = False
         self.shock_cooldown_until = -1e9
+        self.flash_countermeasures = 0
+        self.flash_protection_ready_at = -1e9
+        self.flash_countermeasure_until = -1e9
+        self.blast_events = 0
+        self.em_sensor_enabled = True
+        self.em_detections = 0
         # Keep policy_guidance_fn / weather / mass across resets: a scenario
         # may reuse one body with a new episode seed.
         self._read_pose()

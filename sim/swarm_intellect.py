@@ -460,6 +460,67 @@ class SwarmMind:
             return False
         return grid_line_of_sight(self.maze, (pos[0], pos[1]), (x, y))
 
+    def _em_detect(self, drone, mq, now: float) -> bool:
+        """Electromagnetic/magnetic backup sensing used when optics are out.
+
+        Robot dogs emit a strong motor/controller signature; armed humans a
+        weaker metal-weapon signature.  EM sensing is omnidirectional, works
+        through smoke/darkness and leaks through walls with attenuation.
+        """
+        fn = getattr(drone, "electromagnetic_available", None)
+        if fn is not None:
+            try:
+                if not fn(now):
+                    return False
+            except Exception:
+                pass
+        sig_fn = getattr(self.scenario, "em_signature", None)
+        if sig_fn is not None:
+            try:
+                signature = float(sig_fn(mq))
+            except Exception:
+                signature = 0.0
+        else:
+            signature = 1.0 if getattr(mq, "is_robot", False) else (
+                0.55 if getattr(mq, "armed", False) else 0.0)
+        if signature <= 0.0:
+            return False
+        rng_fn = getattr(drone, "em_detection_range", None)
+        if rng_fn is not None:
+            try:
+                max_range = float(rng_fn(signature, now))
+            except Exception:
+                max_range = 0.0
+        else:
+            max_range = 11.0 * signature
+        if max_range <= 0.0:
+            return False
+        dx = float(mq.x) - float(drone.position[0])
+        dy = float(mq.y) - float(drone.position[1])
+        dist = math.hypot(dx, dy)
+        if dist > max_range:
+            return False
+        blocked = False
+        try:
+            a = (float(drone.position[0]), float(drone.position[1]),
+                 float(drone.position[2]))
+            b = (float(mq.x), float(mq.y), 0.9)
+            client = getattr(self.scenario, "client", None)
+            if client is None:
+                raise RuntimeError("no physics client")
+            res = p.rayTest(list(a), list(b), physicsClientId=client)
+            if res and res[0][0] >= 0 and res[0][0] != getattr(
+                    mq, "body_id", -1):
+                if int(res[0][0]) in self.maze.wall_ids | self.maze.obstacle_ids:
+                    blocked = True
+        except Exception:
+            blocked = False
+        if blocked and dist > max_range * 0.60:
+            return False
+        self._last_em_contact = (int(getattr(drone, "drone_id", 0)),
+                                 int(getattr(mq, "mannequin_id", 0)), float(now))
+        return True
+
     def _update_visibility(self, drones: Dict[int, object], now: float) -> None:
         """Fuse every drone's camera cone + LOS into the shared coverage map."""
         if now < self._next_vision:
@@ -485,25 +546,40 @@ class SwarmMind:
             for mq in self.scenario.mannequins:
                 if not (self.scenario.is_threat(mq) or mq.surrendered):
                     continue
-                if not self._can_see(drone, mq.x, mq.y, 1.0,
-                                     getattr(mq, "body_id", -1)):
+                optical = self._can_see(drone, mq.x, mq.y, 1.0,
+                                        getattr(mq, "body_id", -1))
+                em = False
+                if not optical and self.scenario.is_threat(mq):
+                    em = self._em_detect(drone, mq, now)
+                    if em:
+                        try:
+                            drone.em_detections = int(
+                                getattr(drone, "em_detections", 0)) + 1
+                        except Exception:
+                            pass
+                if not (optical or em):
                     continue
+                sensor = "optical" if optical else "em"
                 visible_now.add(mq.mannequin_id)
                 state = "surrendered" if mq.surrendered else "armed"
                 seen[mq.mannequin_id] = {
                     "x": float(mq.x), "y": float(mq.y), "ts": now,
-                    "state": state, "witness": did,
+                    "state": state, "witness": did, "sensor": sensor,
                     "witnesses": {did: now},
                 }
                 c = self.contacts.get(mq.mannequin_id)
                 if c is None:
                     c = {"x": float(mq.x), "y": float(mq.y), "ts": now,
-                         "state": state, "witnesses": {}}
+                         "state": state, "sensor": sensor, "witnesses": {}}
                     self.contacts[mq.mannequin_id] = c
                 c["x"] = float(mq.x)
                 c["y"] = float(mq.y)
                 c["ts"] = max(float(c.get("ts", 0.0)), now)
                 c["state"] = state
+                if em and not optical:
+                    c["sensor"] = "em"
+                elif optical:
+                    c["sensor"] = "optical"
                 c.setdefault("witnesses", {})[did] = now
             for mqid in list(seen):
                 if mqid not in visible_now:
@@ -1008,6 +1084,14 @@ class SwarmMind:
                     sensors_ok["optical"] = bool(optics_fn(now))
                 except Exception:
                     pass
+            em_fn = getattr(drone, "electromagnetic_available", None)
+            if em_fn is not None:
+                try:
+                    sensors_ok["electromagnetic"] = bool(em_fn(now))
+                except Exception:
+                    pass
+            sensors_ok["swarm"] = bool(rf_link or ir_link or
+                                       len(physical_ids) > 1)
             self.resilience.evaluate(
                 did, now,
                 mothership_online=mothership_online,
