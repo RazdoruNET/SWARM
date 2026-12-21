@@ -371,19 +371,101 @@ class TrainingScenario:
         self._sync_accessories(mq)
 
     def _create_objective_marker(self) -> None:
+        """Create the defended mothership node at the objective cell."""
         cx, cy = self.objective_xy
+        self.mothership_body_ids = []
         vis = p.createVisualShape(
-            p.GEOM_CYLINDER, radius=0.28, length=0.04,
+            p.GEOM_CYLINDER, radius=0.30, length=0.04,
             rgbaColor=[0.10, 0.45, 0.95, 1.0], physicsClientId=self.client)
         self.objective_marker_id = p.createMultiBody(
             baseMass=0.0, baseCollisionShapeIndex=-1,
             baseVisualShapeIndex=vis, basePosition=[cx, cy, 0.03],
             physicsClientId=self.client)
-        try:
-            p.setCollisionFilterGroupMask(
-                self.objective_marker_id, -1, 0, 0, physicsClientId=self.client)
-        except Exception:
-            pass
+        self.mothership_body_ids.append(self.objective_marker_id)
+        # Central command node + antenna so it reads as the mothership, not a
+        # simple floor marker.
+        node = p.createVisualShape(
+            p.GEOM_BOX, halfExtents=[0.20, 0.14, 0.16],
+            rgbaColor=[0.12, 0.25, 0.62, 1.0], physicsClientId=self.client)
+        self.mothership_body_ids.append(p.createMultiBody(
+            baseMass=0.0, baseCollisionShapeIndex=-1,
+            baseVisualShapeIndex=node, basePosition=[cx, cy, 0.24],
+            physicsClientId=self.client))
+        mast = p.createVisualShape(
+            p.GEOM_CYLINDER, radius=0.025, length=0.55,
+            rgbaColor=[0.35, 0.55, 0.95, 1.0], physicsClientId=self.client)
+        self.mothership_body_ids.append(p.createMultiBody(
+            baseMass=0.0, baseCollisionShapeIndex=-1,
+            baseVisualShapeIndex=mast, basePosition=[cx, cy, 0.65],
+            physicsClientId=self.client))
+        for bid in self.mothership_body_ids:
+            try:
+                p.setCollisionFilterGroupMask(
+                    bid, -1, 0, 0, physicsClientId=self.client)
+            except Exception:
+                pass
+
+    def _route_to_exit(self, mq: Mannequin) -> None:
+        goal = mq.entry_cell
+        if goal is None or goal == self.objective_cell:
+            goal = self._assault_entry_cell(avoid_xy=(mq.x, mq.y))
+            mq.entry_cell = goal
+        path = self.bfs_path((mq.row, mq.col), goal)
+        mq.path = deque(path[1:]) if len(path) > 1 else deque()
+
+    def _destroy_mothership(self, mq: Mannequin, sim_now: float) -> None:
+        """An attacker reached the node: destroy it and switch the swarm to
+        autonomous (dead-hand) mode instead of teleporting the attacker."""
+        if self.mothership_destroyed:
+            return
+        self.mothership_alive = False
+        self.mothership_destroyed = True
+        self.mothership_online = False
+        self.mothership_destroy_time = sim_now
+        self.breaches += 1
+        self.last_breach_time = sim_now
+        cx, cy = self.objective_xy
+        for bid in self.mothership_body_ids:
+            try:
+                p.removeBody(bid, physicsClientId=self.client)
+            except Exception:
+                pass
+        self.mothership_body_ids = []
+        # Wreckage + fire/smoke visual.
+        wreck_cols = [(0.18, 0.18, 0.20, 1.0), (0.45, 0.12, 0.08, 1.0),
+                      (1.0, 0.45, 0.08, 0.45)]
+        for dx, dy, dz, rad, col in (
+                (0.0, 0.0, 0.16, 0.28, wreck_cols[0]),
+                (0.22, 0.10, 0.12, 0.18, wreck_cols[1]),
+                (-0.18, -0.12, 0.12, 0.16, wreck_cols[1]),
+                (0.0, 0.0, 0.55, 0.30, wreck_cols[2])):
+            vis = p.createVisualShape(
+                p.GEOM_SPHERE, radius=rad, rgbaColor=list(col),
+                physicsClientId=self.client)
+            bid = p.createMultiBody(
+                baseMass=0.0, baseCollisionShapeIndex=-1,
+                baseVisualShapeIndex=vis,
+                basePosition=[cx + dx, cy + dy, dz],
+                physicsClientId=self.client)
+            self.mothership_wreck_ids.append(bid)
+            try:
+                p.setCollisionFilterGroupMask(bid, -1, 0, 0,
+                                              physicsClientId=self.client)
+            except Exception:
+                pass
+        mq.mothership_kill_done = True
+        mq.path.clear()
+        for other in self.mannequins:
+            other.mothership_kill_done = True
+            other.path.clear()
+            if self.is_threat(other):
+                self._route_to_exit(other)
+        for st in self._guidance.values():
+            st["replan_at"] = -1e9
+        self.last_hit_text = (
+            f"MOTHERSHIP DESTROYED by attacker #{mq.mannequin_id} "
+            f"at t={sim_now:.1f}s -> AUTONOMOUS MODE")
+        print(f"[TRAINING] {self.last_hit_text}", flush=True)
 
     def _assault_entry_cell(self, avoid_xy: Optional[Tuple[float, float]] = None,
                             occupied: Optional[set] = None) -> Tuple[int, int]:
@@ -437,6 +519,13 @@ class TrainingScenario:
             mq.entry_cell = cell
             mq.surrendered = False
             mq.recognized = False
+            mq.stagger_until = 0.0
+            mq.stagger_vx = 0.0
+            mq.stagger_vy = 0.0
+            mq.shock_until = 0.0
+            mq.mothership_kill_done = False
+            mq.flash_cooldown = 1.0 + 0.4 * mq.mannequin_id
+            mq.smoke_cooldown = 2.5 + 0.5 * mq.mannequin_id
             try:
                 p.setCollisionFilterGroupMask(
                     mq.body_id, -1, 2, 4 if mq.armed else 0,
@@ -449,7 +538,31 @@ class TrainingScenario:
         self.breaches = 0
         self.intercepted = 0
         self.armed_hits = 0
+        self.stagger_events = 0
+        self.drone_losses = 0
+        self.shock_zaps = 0
+        self.flashbangs = 0
+        self.smokes = 0
+        self.drone_blinds = 0
         self.assault_waves = 0
+        self.mothership_alive = True
+        self.mothership_destroyed = False
+        self.mothership_destroy_time = 0.0
+        for bid in self.mothership_wreck_ids:
+            try:
+                p.removeBody(bid, physicsClientId=self.client)
+            except Exception:
+                pass
+        self.mothership_wreck_ids = []
+        if self.assault and not self.mothership_body_ids:
+            self._create_objective_marker()
+        for bid, _ in self._effects:
+            try:
+                p.removeBody(bid, physicsClientId=self.client)
+            except Exception:
+                pass
+        self._effects = []
+        self._smoke_clouds = []
         self.sprint_launches = 0
         self.last_hit_speed = 0.0
         self.max_hit_speed = 0.0
@@ -723,19 +836,95 @@ class TrainingScenario:
                 return
         mq.path.clear()
 
+    def _advance_stagger(self, mq: Mannequin, sim_now: float, dt: float) -> None:
+        """Move a struck human backwards; they stagger, never vanish."""
+        speed = math.hypot(mq.stagger_vx, mq.stagger_vy)
+        if speed > 1e-4:
+            nx = mq.x + mq.stagger_vx * dt
+            ny = mq.y + mq.stagger_vy * dt
+            cell = self.maze.point_to_cell(nx, ny)
+            if cell in self.reachable_cells:
+                mq.x, mq.y = nx, ny
+                mq.row, mq.col = cell
+            else:
+                mq.stagger_vx = 0.0
+                mq.stagger_vy = 0.0
+                speed = 0.0
+            new_speed = max(0.0, speed - STAGGER_DECEL_MPS2 * dt)
+            if speed > 1e-5 and new_speed > 0.0:
+                scale = new_speed / speed
+                mq.stagger_vx *= scale
+                mq.stagger_vy *= scale
+            else:
+                mq.stagger_vx = 0.0
+                mq.stagger_vy = 0.0
+        p.resetBasePositionAndOrientation(
+            mq.body_id, (mq.x, mq.y, 0.0),
+            p.getQuaternionFromEuler((0.0, 0.0, mq.yaw_rad)),
+            physicsClientId=self.client)
+        self._sync_accessories(mq)
+        if sim_now >= mq.stagger_until:
+            mq.stagger_until = 0.0
+            mq.stagger_vx = 0.0
+            mq.stagger_vy = 0.0
+            if mq.stagger_repath:
+                mq.stagger_repath = False
+                if self.mothership_destroyed or mq.mothership_kill_done:
+                    self._route_to_exit(mq)
+                elif self.assault:
+                    self._route_to_objective(mq)
+                else:
+                    self._choose_mannequin_destination(mq)
+
     def update_motion(self, sim_now: float, dt: float) -> None:
         if self.patrol_paused:
             return
         for mq in self.mannequins:
             if mq.surrendered:
                 continue
+            if sim_now < mq.shock_until:
+                continue
+            if sim_now < mq.stagger_until:
+                self._advance_stagger(mq, sim_now, dt)
+                continue
+            if mq.stagger_repath:
+                mq.stagger_repath = False
+                if self.mothership_destroyed or mq.mothership_kill_done:
+                    self._route_to_exit(mq)
+                elif self.assault:
+                    self._route_to_objective(mq)
+                else:
+                    self._choose_mannequin_destination(mq)
             if mq.down:
                 if sim_now >= mq.down_until:
                     mq.down = False
-                    self._route_to_objective(mq)
+                    if self.mothership_destroyed or mq.mothership_kill_done:
+                        self._route_to_exit(mq)
+                    elif self.assault:
+                        self._route_to_objective(mq)
+                    else:
+                        self._choose_mannequin_destination(mq)
                 else:
                     continue
+            if self.assault and self.mothership_destroyed:
+                mq.mothership_kill_done = True
+                if not mq.path:
+                    self._route_to_exit(mq)
             step = mq.speed * dt
+            if self.assault:
+                if self.mothership_destroyed:
+                    step *= 1.35  # exfiltration after the node is destroyed
+                elif mq.burst_left > 0 or sim_now < mq.cover_until:
+                    step *= 0.12   # crouch/aim or throw grenade
+                else:
+                    phase = ((sim_now + mq.bound_offset) %
+                             TACTIC_BOUND_PERIOD_S)
+                    if phase < TACTIC_BOUND_PERIOD_S * TACTIC_HOLD_FRACTION:
+                        step *= 0.12
+                    else:
+                        step *= 1.55
+            else:
+                step *= 1.15
             # Walk along the cached cell-centre path (max 3 cells per tick).
             for _ in range(3):
                 if not mq.path:
@@ -766,13 +955,10 @@ class TrainingScenario:
                 physicsClientId=self.client,
             )
             self._sync_accessories(mq)
-            if (self.assault and self.is_threat(mq) and
+            if (self.assault and not self.mothership_destroyed and
+                    self.is_threat(mq) and
                     (mq.row, mq.col) == self.objective_cell and not mq.path):
-                self.breaches += 1
-                self.last_breach_time = sim_now
-                print(f"[TRAINING] BREACH attacker #{mq.mannequin_id} reached "
-                      f"building core! breaches={self.breaches}", flush=True)
-                self._respawn_attacker(mq, sim_now, avoid_xy=self.objective_xy)
+                self._destroy_mothership(mq, sim_now)
 
     def teleport_mannequin(self, mq: Mannequin, cell: Tuple[int, int]) -> None:
         self._place_mannequin(mq, cell)
@@ -1073,6 +1259,8 @@ class TrainingScenario:
         best_dist = 1e18
         mx, my, mz = self._muzzle_pos(mq)
         for d in drones:
+            if getattr(d, "shot_down", False):
+                continue
             dist = math.sqrt((d.position[0] - mx) ** 2 +
                              (d.position[1] - my) ** 2 +
                              (d.position[2] - mz) ** 2)
@@ -1090,13 +1278,139 @@ class TrainingScenario:
                 best = d
         return best, best_dist
 
+    def _spawn_effect(self, pos: Sequence[float], radius: float,
+                      color: Sequence[float], life_s: float) -> None:
+        try:
+            vis = p.createVisualShape(
+                p.GEOM_SPHERE, radius=float(radius),
+                rgbaColor=[float(c) for c in color],
+                physicsClientId=self.client)
+            bid = p.createMultiBody(
+                baseMass=0.0, baseCollisionShapeIndex=-1,
+                baseVisualShapeIndex=vis, basePosition=list(pos),
+                physicsClientId=self.client)
+            try:
+                p.setCollisionFilterGroupMask(bid, -1, 0, 0,
+                                              physicsClientId=self.client)
+            except Exception:
+                pass
+            self._effects.append((bid, float(life_s)))
+        except Exception:
+            pass
+
+    def _throw_flash(self, mq: Mannequin, target, drones,
+                     sim_now: float) -> None:
+        point = (target.position[0], target.position[1], 1.0)
+        self._spawn_effect(point, 0.65, (1.0, 0.97, 0.75, 0.75),
+                           sim_now + 0.35)
+        self.flashbangs += 1
+        affected = 0
+        for d in drones:
+            if getattr(d, "shot_down", False):
+                continue
+            dist = math.sqrt((d.position[0] - point[0]) ** 2 +
+                             (d.position[1] - point[1]) ** 2 +
+                             (d.position[2] - point[2]) ** 2)
+            if dist > FLASH_RADIUS_M:
+                continue
+            fn = getattr(d, "apply_flash", None)
+            if fn is not None:
+                if fn(sim_now, FLASH_DURATION_S):
+                    affected += 1
+        self.drone_blinds += affected
+        mq.cover_until = sim_now + 0.55
+        print(f"[FLASH] mannequin #{mq.mannequin_id} flashbang at "
+              f"({point[0]:+.1f},{point[1]:+.1f}) blinds {affected} drone(s)",
+              flush=True)
+
+    def _deploy_smoke(self, mq: Mannequin, sim_now: float) -> None:
+        ox, oy = self.objective_xy
+        dx, dy = ox - mq.x, oy - mq.y
+        n = math.hypot(dx, dy)
+        px = mq.x + (dx / n) * 1.2 if n > 1e-3 else mq.x
+        py = mq.y + (dy / n) * 1.2 if n > 1e-3 else mq.y
+        self._smoke_clouds.append({
+            "x": px, "y": py, "z": 1.0, "r": SMOKE_RADIUS_M,
+            "until": sim_now + SMOKE_DURATION_S,
+        })
+        for off in ((0.0, 0.0, 1.0), (0.9, 0.4, 0.8), (-0.7, -0.5, 1.2)):
+            self._spawn_effect((px + off[0], py + off[1], off[2]),
+                               SMOKE_RADIUS_M * 0.72,
+                               (0.35, 0.36, 0.38, 0.38),
+                               sim_now + SMOKE_DURATION_S)
+        self.smokes += 1
+        mq.cover_until = sim_now + 0.7
+        print(f"[SMOKE] mannequin #{mq.mannequin_id} deploys smoke at "
+              f"({px:+.1f},{py:+.1f}) -> drones switch to backup sensors",
+              flush=True)
+
+    def _update_grenades(self, sim_now: float, drones) -> None:
+        # Expire old visual effects and smoke clouds, and keep drones inside
+        # an active cloud on degraded optical sensors.
+        for bid, expire in list(self._effects):
+            if sim_now >= expire:
+                try:
+                    p.removeBody(bid, physicsClientId=self.client)
+                except Exception:
+                    pass
+                self._effects.remove((bid, expire))
+        active_clouds = []
+        for cloud in self._smoke_clouds:
+            if sim_now >= float(cloud["until"]):
+                continue
+            active_clouds.append(cloud)
+            for d in drones:
+                if getattr(d, "shot_down", False):
+                    continue
+                dist = math.hypot(d.position[0] - cloud["x"],
+                                  d.position[1] - cloud["y"])
+                if dist <= float(cloud["r"]):
+                    fn = getattr(d, "apply_smoke", None)
+                    if fn is not None:
+                        fn(sim_now, 0.4)
+        self._smoke_clouds = active_clouds
+
+        alive = [d for d in drones if not getattr(d, "shot_down", False)]
+        if not alive:
+            return
+        for mq in self.mannequins:
+            if not self.is_threat(mq):
+                continue
+            if mq.flash_left <= 0 and mq.smoke_left <= 0:
+                continue
+            if sim_now < mq.cover_until:
+                continue
+            mx, my, mz = self._muzzle_pos(mq)
+            best, best_dist = None, 1e9
+            for d in alive:
+                dist = math.sqrt((d.position[0] - mx) ** 2 +
+                                 (d.position[1] - my) ** 2 +
+                                 (d.position[2] - mz) ** 2)
+                if dist < best_dist:
+                    best, best_dist = d, dist
+            if best is None:
+                continue
+            if (mq.smoke_left > 0 and sim_now >= mq.smoke_cooldown and
+                    best_dist <= SMOKE_RANGE_M):
+                self._deploy_smoke(mq, sim_now)
+                mq.smoke_left -= 1
+                mq.smoke_cooldown = sim_now + SMOKE_COOLDOWN_S
+                continue
+            if (mq.flash_left > 0 and sim_now >= mq.flash_cooldown and
+                    best_dist <= FLASH_RANGE_M):
+                self._throw_flash(mq, best, alive, sim_now)
+                mq.flash_left -= 1
+                mq.flash_cooldown = sim_now + FLASH_COOLDOWN_S
+
     def update_fire(self, sim_now: float, drones) -> None:
-        """Enemy gunfire bursts and suppression detection (--shooters N)."""
+        """Enemy gunfire, flashbangs, smoke and suppression detection."""
         if self.tracers:
             self.tracers = [t for t in self.tracers if t[2] >= sim_now]
+        drones = list(drones)
+        self._update_grenades(sim_now, drones)
         if not self.enemy_fire_enabled:
             return
-        drones = list(drones)
+        drones = [d for d in drones if not getattr(d, "shot_down", False)]
         if not drones:
             return
         for mq in self.mannequins:
@@ -1109,6 +1423,8 @@ class TrainingScenario:
             # has a full delayed-observation history when it fires.
             target = next((d for d in drones
                            if d.drone_id == mq.track_id), None)
+            if target is not None and getattr(target, "shot_down", False):
+                target = None
             if target is not None:
                 mx, my, mz = self._muzzle_pos(mq)
                 seen = False
@@ -1164,7 +1480,7 @@ class TrainingScenario:
 
     def _fire_shot(self, mq: Mannequin, sim_now: float, drones) -> None:
         target = next((d for d in drones if d.drone_id == mq.track_id), None)
-        if target is None:
+        if target is None or getattr(target, "shot_down", False):
             mq.burst_left = 0
             return
         # Gunner extrapolates from a delayed observation: steady flight is
@@ -1212,6 +1528,8 @@ class TrainingScenario:
         self.gun_shots += 1
         self.tracers.append(((mx, my, mz), end, sim_now + TRACER_LIFE_S))
         for d in drones:
+            if getattr(d, "shot_down", False):
+                continue
             rx = d.position[0] - mx
             ry = d.position[1] - my
             rz = d.position[2] - mz
@@ -1221,8 +1539,20 @@ class TrainingScenario:
             miss = math.sqrt(max(0.0, rx * rx + ry * ry + rz * rz - along * along))
             if miss <= GUN_HIT_RADIUS_M:
                 self.gun_hits += 1
-                print(f"[FIRE] mannequin #{mq.mannequin_id} HIT d{d.drone_id} "
-                      f"(miss={miss:.2f} m) total={self.gun_hits}", flush=True)
+                downed = False
+                fn = getattr(d, "apply_damage", None)
+                if fn is not None:
+                    downed = bool(fn(34.0, sim_now))
+                if downed:
+                    self.drone_losses += 1
+                    print(f"[FIRE] mannequin #{mq.mannequin_id} HIT "
+                          f"d{d.drone_id} (miss={miss:.2f} m) -> DRONE DOWN "
+                          f"losses={self.drone_losses}", flush=True)
+                else:
+                    hull = int(round(float(getattr(d, "hull_hp", 0.0))))
+                    print(f"[FIRE] mannequin #{mq.mannequin_id} HIT "
+                          f"d{d.drone_id} (miss={miss:.2f} m) hull={hull} "
+                          f"total={self.gun_hits}", flush=True)
             if miss <= GUN_SUPPRESS_NEAR_M:
                 self._suppress_drone(d, mq, sim_now)
 
@@ -1480,6 +1810,8 @@ class TrainingScenario:
 
     # ------------------------------------------------------------ hits/score
     def check_hits(self, drone, sim_now: float) -> None:
+        if getattr(drone, "shot_down", False):
+            return
         for mq in self.mannequins:
             if not self.is_threat(mq):
                 continue
@@ -1516,53 +1848,43 @@ class TrainingScenario:
         self.last_hit_time = sim_now
         self.last_hit_speed = hit_speed
         self.max_hit_speed = max(self.max_hit_speed, hit_speed)
+        dx = mq.x - drone.position[0]
+        dy = mq.y - drone.position[1]
+        dnorm = math.hypot(dx, dy) or 1.0
+        ux, uy = dx / dnorm, dy / dnorm
+        push_speed = min(3.2, max(0.9, 0.55 * hit_speed + 0.35))
         if source == "PYRO":
             self.pyro_hits += 1
-            if self.assault:
-                self.intercepted += 1
-                self.last_hit_text = (
-                    f"PYRO-INTERCEPTED attacker #{mq.mannequin_id} "
-                    f"d{drone.drone_id} total={self.intercepted} "
-                    f"breaches={self.breaches}")
-            else:
-                self.last_hit_text = (
-                    f"PYRO-HIT mannequin #{mq.mannequin_id} "
-                    f"total={self.armed_hits}")
+            push_speed = min(4.0, push_speed * 1.4)
+            mq.down = True
+            mq.down_until = sim_now + 2.0
+            self.last_hit_text = (
+                f"PYRO-STAGGERED mannequin #{mq.mannequin_id} "
+                f"d{drone.drone_id} total={self.pyro_hits}")
         elif self.assault:
             self.intercepted += 1
             self.last_hit_text = (
-                f"INTERCEPTED attacker #{mq.mannequin_id} "
+                f"STAGGERED attacker #{mq.mannequin_id} "
                 f"d{drone.drone_id} v={hit_speed:.1f}m/s "
-                f"E={hit_energy:.1f}J total={self.intercepted} "
-                f"breaches={self.breaches}")
+                f"E={hit_energy:.1f}J total={self.intercepted}")
         else:
             self.last_hit_text = (
-                f"HIT armed mannequin #{mq.mannequin_id} "
-                f"v={hit_speed:.1f}m/s E={hit_energy:.1f}J "
-                f"total={self.armed_hits}")
+                f"STAGGERED mannequin #{mq.mannequin_id} "
+                f"d{drone.drone_id} v={hit_speed:.1f}m/s "
+                f"E={hit_energy:.1f}J total={self.armed_hits}")
+        self.stagger_events += 1
+        mq.stagger_vx = ux * push_speed
+        mq.stagger_vy = uy * push_speed
+        mq.stagger_until = sim_now + STAGGER_TIME_S
+        mq.stagger_repath = True
+        mq.cover_until = max(mq.cover_until, sim_now + 0.25)
+        mq.cooldown_until = sim_now + 0.55
+        # Physical impact: the drone bounces/recover; the human staggers back
+        # and remains a threat instead of vanishing or collapsing.
+        reg = getattr(drone, "register_collision", None)
+        if reg is not None:
+            reg(sim_now)
         print(f"[TRAINING] {self.last_hit_text}", flush=True)
-        mq.cooldown_until = sim_now + 0.6
-        if self.assault:
-            # The neutralised attacker is replaced by a new wave from the
-            # perimeter; it re-forms there for a short delay before
-            # advancing again, so the swarms sees distinct assault waves.
-            self._respawn_attacker(
-                mq, sim_now,
-                avoid_xy=(drone.position[0], drone.position[1]))
-            mq.down = True
-            mq.down_until = sim_now + 3.0
-        else:
-            # Respawn the struck mannequin far from the drone so the next
-            # target is a new armed mannequin.
-            cell = self._pick_cell(
-                None, set(), 0,
-                avoid_xy=(drone.position[0], drone.position[1]),
-                min_dist_m=3.5,
-            )
-            self.teleport_mannequin(mq, cell)
-            # Invalidate the guidance cache so the drone picks a new target.
-            for st in self._guidance.values():
-                st["replan_at"] = -1e9
 
     def status_text(self) -> str:
         threats = sum(1 for m in self.mannequins if self.is_threat(m))
@@ -1601,10 +1923,14 @@ class TrainingScenario:
         cqb_bits = self.cqb.stats_text()
         if cqb_bits:
             text += f"cqb[{cqb_bits}] "
-        text += f"mothership={'ON' if self.mothership_online else 'OFFLINE'} "
+        text += (f"mothership="
+                 f"{'ON' if (self.mothership_alive and self.mothership_online) else 'OFFLINE'} ")
         text += f"patrol={'PAUSED' if self.patrol_paused else 'ON'}"
         if self.enemy_fire_enabled or self.gun_shots > 0:
             text += (f" fire={'ON' if self.enemy_fire_enabled else 'OFF'} "
                      f"shots={self.gun_shots} gun_hits={self.gun_hits} "
-                     f"evades={self.evasions}")
+                     f"evades={self.evasions} losses={self.drone_losses}")
+        if self.flashbangs or self.smokes or self.shock_zaps:
+            text += (f" flash={self.flashbangs} smoke={self.smokes} "
+                     f"blinded={self.drone_blinds} shock={self.shock_zaps}")
         return text
