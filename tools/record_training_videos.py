@@ -325,8 +325,8 @@ def parse_args(argv=None):
     ap.add_argument("--out-dir", default=str(_SIM / "recordings"))
     ap.add_argument("--size", default="1600x900", help="frame size WxH")
     ap.add_argument("--fps", type=int, default=20)
-    ap.add_argument("--duration", type=float, default=12.0)
-    ap.add_argument("--zoom", type=float, default=2.5,
+    ap.add_argument("--duration", type=float, default=30.0)
+    ap.add_argument("--zoom", type=float, default=2.0,
                     help="camera zoom factor relative to the full-map view")
     ap.add_argument("--drones", type=int, default=5)
     ap.add_argument("--scenes", default="",
