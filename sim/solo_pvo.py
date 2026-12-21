@@ -38,7 +38,10 @@ from weather import weather_for_scene
 
 PHYSICS_DT = 0.01
 ASSET_Z = 0.55
-INTERCEPT_RADIUS_M = 0.92
+# PVO drones use ramming only: a ram connects on physical contact, not with
+# a stand-off proximity fuse.
+RAM_INTERCEPT_RADIUS_M = 0.48
+INTERCEPT_RADIUS_M = RAM_INTERCEPT_RADIUS_M
 BREACH_RADIUS_M = 0.95
 ENEMY_TYPES = (
     # kind, speed m/s, magnetic freq Hz, moment
@@ -179,6 +182,8 @@ def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
         if weights is not None:
             friendly.policy_weights = np.asarray(weights, dtype=float).copy()
         friendly.force_autonomous(0.0)
+        friendly.swarm_role = "ram"  # PVO vs copters: ramming attacks only
+        friendly.payload_run = False
         occluders = set(maze.wall_ids) | set(maze.obstacle_ids)
         tuning = load_tuning()
         suite = ThreatSensorSuite(
@@ -296,8 +301,12 @@ def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                     (e.x - friendly.position[0]) ** 2 +
                     (e.y - friendly.position[1]) ** 2 +
                     (e.z - friendly.position[2]) ** 2)
-                if dist_friend <= INTERCEPT_RADIUS_M:
+                if dist_friend <= RAM_INTERCEPT_RADIUS_M:
                     intercepts += 1
+                    friendly.register_collision(t)
+                    print(f"[RAM] d{friendly.drone_id} rams enemy "
+                          f"{e.enemy_id} ({e.kind}) at {dist_friend:.2f} m",
+                          flush=True)
                     e.alive = False
                     e.respawn_at = t + 1.0
                     if e.body_id >= 0:

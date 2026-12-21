@@ -91,8 +91,8 @@ location every `--location-seconds` (default **1800 s = 30 min**):
 5. `hunt_guided` — patrol/hunt vs armed mannequins (guided);
 6. `hunt_autonomous` — patrol/hunt in dead-hand mode;
 7. `pvo` — PVO air-defence benchmark (turret vs kamikaze waves, no policy);
-8. `solo_pvo_onboard` — one drone PVO vs fibre-optic/short-range attackers using onboard mag + vision + acoustic;
-9. `solo_pvo_perimeter` — the same with joint Perimeter multi-post magnetic fixes;
+8. `solo_pvo_onboard` — one drone PVO vs fibre-optic/short-range attackers using onboard mag + vision + acoustic; **ramming only** (no pyro/shock), contact radius 0.48 m;
+9. `solo_pvo_perimeter` — the same with joint Perimeter multi-post magnetic fixes, ramming only;
 10. `mag_detector` — CEM training of onboard/perimeter detector thresholds (`models/mag_tuned.json`);
 11. `evade_drone` — evasion from attack drones via magnetic/visual/acoustic sensor fusion;
 12. `evade_melee` — evasion from sticks, clubs, pipes, stones/bricks, fists and legs;
@@ -102,8 +102,10 @@ Locations rotate through `apartment → stairwell → entrance → outdoor →
 parking → labyrinth_1 → labyrinth_2 → underground_parking`.  Every location is
 expanded with a per-scene `scale` (1.5× for the first five, 1.6× for the two
 labyrinths, 1.1× on top of the 200×200 m underground parking hall) and the
-cycle trains a 5-drone mixed-role swarm (`assign_mixed_roles`: 2 ram, 1 pyro,
-1 scout, 1 shock) against 7–12 attackers with 2–3 shooters.  The
+cycle trains a 5-drone mixed-role swarm (`assign_mixed_roles`: 3 pyro,
+1 ram, 1 shock) against 7–12 human attackers plus 1–3 quadruped robot dogs
+with back-mounted automatic rifles, with 2–3 human shooters.  The appended
+`dog_assault` scenario runs a dedicated squad (3 humans + 4 robot dogs).  The
 `underground_parking` entry keeps the long assault head-start, hunt spawns
 around the launch pad and 70 s PVO episodes so the radar tracks waves across
 the large hall.  Each scenario keeps its own CEM search state
@@ -135,6 +137,23 @@ python train_all_cycle.py --location underground_parking --until 10:00 \
     --location-seconds 0 --episode-seconds 20  # one scene, all 7 scenarios, stop at 10:00
 python train_all_cycle.py --fresh              # reset cycle state and start over
 # stop: Ctrl+C / SIGTERM / close the viewer window / kill -9 — state is on disk; rerun to resume
+```
+
+**All scenario × location videos (`tools/record_all_training_videos.py`).**
+Records one 30 s, 1600×900@20 fps clip for every scenario in `SCENARIOS`
+(`assault_*`, `hunt_*`, `dog_assault`, `pvo`, `solo_pvo_*`, `mag_detector`,
+`evade_*`, `race_maze`) on every location in `LOCATIONS` (14 × 8 = 112 clips
+at the time of writing). The camera keeps the full-map zoom and follows the
+active swarm/action with small hollow markers and offset captions; trained
+policies are loaded from `models/cycle/policy_<scenario>.npz`. Output goes to
+`sim/recordings/all/training_<scenario>__<location>.mp4` with
+`batch_report.json` and per-clip logs. `tools/record_all_after_cycle.sh <pid>`
+waits for a running training cycle to exit and then starts the batch.
+
+```bash
+python tools/record_all_training_videos.py --workers 4
+python tools/record_all_training_videos.py --scenarios dog_assault,race_maze \
+    --locations apartment,outdoor --duration 10 --workers 2 --force
 ```
 
 **Live visualization (`--show`).** Opens two windows:
@@ -432,6 +451,23 @@ hotkey `F` toggles enemy fire at runtime, and the status/CSV show `fire=`,
 `shots`, `gun_hits`, `evades`, `losses` (`gun_shots`, `gun_hits`,
 `evasions`, `drone_losses`).
 
+**Robot dogs with automatic back rifles (`--robot-dogs N`, `robot_dogs`).**
+Quadruped combat robots are armed threats that never surrender/raise a flag.
+Their back-mounted rifle fires 6-round automatic bursts (1.1 s cooldown, 20
+damage per hit); they move ~25 % faster than humans, can advance while firing,
+and are heavier (rams push them only ~55 % as far). A flashbang blinds their
+optical sight for ~2.1 s, electroshock stuns them, and a pyrotechnic blast can
+disable them for 3 s before they reboot. The dedicated `dog_assault` scenario
+and every cycle location include them (`robot_dogs` per location).
+
+**Enemy hearing (`[HEAR] ... -> investigating`).** Humans hear drones up to
+14 m, robot dogs up to 17 m, scaled by motor noise (`motors_actual` average)
+and attenuated ×0.45 through walls. A heard drone becomes a sound target:
+the enemy abandons its route/patrol, walks toward the last heard position
+(replanning every 0.55 s while the sound persists and holding it for 1.4 s),
+and resumes its objective when the sound disappears. Silent or shot-down
+drones are not heard. Status reports `heard=` / `investigating=`.
+
 **Enemy electronic warfare (`flashbangs`, `smokes`).** Squad members carry a
 limited number of grenades (one flashbang per three armed men, one smoke per
 four). A flashbang blinds nearby drones for 2.8 s; a smoke cloud obscures
@@ -618,7 +654,7 @@ Server HUD hotkeys (see `server/hud_dashboard.py`): `A` arm all,
 | `weather.py` | Deterministic outdoor weather (wind/gusts/rain/fog); calm indoors, applied to drone physics/sensors |
 | `mag_detector.py` | Detailed firmware-parity magnetic-inductive detector DSP/tracker, signal model and Perimeter multi-post fusion |
 | `mag_training.py` | CEM training of onboard/perimeter detector thresholds against synthetic attack runs (`models/mag_tuned.json`) |
-| `solo_pvo.py` | Single-drone PVO vs fibre-optic/short-range drones, onboard or joint Perimeter mode |
+| `solo_pvo.py` | Single-drone PVO vs fibre-optic/short-range drones (ramming only, contact 0.48 m), onboard or joint Perimeter mode |
 | `threat_senses.py` | Visual/acoustic/magnetic threat sensors + multi-modal track fusion |
 | `evasion_policy.py` | Evasion policy runtime (15 features → v_fwd/v_right/v_up/yaw) |
 | `evasion_scenarios.py` | Attack-drone and human melee/projectile evasion training scenarios |

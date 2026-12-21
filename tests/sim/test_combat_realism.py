@@ -168,7 +168,7 @@ class CombatRealismTests(unittest.TestCase):
         self.assertFalse(drone.optics_available(20.0))
         self.assertFalse(drone.backup_sensors_active(20.0))
 
-    def test_mixed_roles_cover_all_drone_types(self):
+    def test_training_role_mix_is_three_pyro_ram_shock(self):
         class FakeDrone:
             def __init__(self, i):
                 self.drone_id = i
@@ -178,13 +178,14 @@ class CombatRealismTests(unittest.TestCase):
                 self.pyro_payload = True
 
         drones = [FakeDrone(i) for i in range(1, 6)]
-        assigned = assign_mixed_roles(drones, pyro_count=1)
-        self.assertEqual(list(assigned.values()).count("ram"), 2)
-        self.assertEqual(list(assigned.values()).count("pyro"), 1)
-        self.assertEqual(list(assigned.values()).count("scout"), 1)
+        assigned = assign_mixed_roles(drones)
+        self.assertEqual(list(assigned.values()).count("ram"), 1)
+        self.assertEqual(list(assigned.values()).count("pyro"), 3)
         self.assertEqual(list(assigned.values()).count("shock"), 1)
-        pyro = [d for d in drones if d.swarm_role == "pyro"][0]
-        self.assertTrue(pyro.pyro_payload)
+        self.assertEqual(list(assigned.values()).count("scout"), 0)
+        pyros = [d for d in drones if d.swarm_role == "pyro"]
+        self.assertEqual(len(pyros), 3)
+        self.assertTrue(all(d.pyro_payload for d in pyros))
 
     def test_larger_location_scale_and_direct_intercept_route(self):
         small = self._maze(scale=1.0)

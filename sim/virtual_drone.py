@@ -2615,11 +2615,13 @@ class VirtualDrone:
         self.last_server_time = 0.0
 
 
-def assign_mixed_roles(drone_list, pyro_count: int = 1) -> Dict[int, str]:
-    """Assign all SWARM drone types: ram, pyro, scout and shock.
+def assign_mixed_roles(drone_list, pyro_count: Optional[int] = None
+                       ) -> Dict[int, str]:
+    """Assign SWARM combat roles.
 
-    With five drones the default mix is 2 ram, 1 pyro, 1 scout, 1 shock.
-    Pyro drones get the pyrotechnic payload installed automatically.
+    The five-drone training mix is 3 pyro, 1 ram and 1 shock.  Pyro drones
+    get the pyrotechnic payload installed automatically.  Scout remains
+    available for explicit sim_runner role overrides but is not auto-assigned.
     """
     drones = list(drone_list)
     n = len(drones)
@@ -2630,17 +2632,21 @@ def assign_mixed_roles(drone_list, pyro_count: int = 1) -> Dict[int, str]:
     elif n == 2:
         roles = ["ram", "pyro"]
     elif n == 3:
-        roles = ["ram", "pyro", "scout"]
+        roles = ["ram", "shock", "pyro"]
+    elif n == 4:
+        roles = ["ram", "shock", "pyro", "pyro"]
     else:
-        roles = ["ram", "pyro", "scout", "shock"] + ["ram"] * (n - 4)
-    want_pyro = max(0, min(n, int(pyro_count)))
-    have_pyro = roles.count("pyro")
-    if want_pyro > have_pyro:
-        for i in range(n):
-            if want_pyro <= roles.count("pyro"):
-                break
-            if roles[i] == "ram":
-                roles[i] = "pyro"
+        roles = (["ram", "shock", "pyro", "pyro", "pyro"] +
+                 ["pyro"] * (n - 5))
+    if pyro_count is not None:
+        want_pyro = max(0, min(n, int(pyro_count)))
+        have_pyro = roles.count("pyro")
+        if want_pyro > have_pyro:
+            for i in range(n):
+                if want_pyro <= roles.count("pyro"):
+                    break
+                if roles[i] == "ram":
+                    roles[i] = "pyro"
     assigned: Dict[int, str] = {}
     for drone, role in zip(drones, roles):
         drone.swarm_role = role
