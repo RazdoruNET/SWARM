@@ -1920,6 +1920,11 @@ class TrainingScenario:
     def check_hits(self, drone, sim_now: float) -> None:
         if getattr(drone, "shot_down", False):
             return
+        # Only RAM/PYRO airframes intentionally strike a human. Scout and shock
+        # airframes keep stand-off and still collide physically in the sim, but
+        # that contact is not scored as a ramming hit.
+        if str(getattr(drone, "swarm_role", "ram")) in ("scout", "shock"):
+            return
         for mq in self.mannequins:
             if not self.is_threat(mq):
                 continue
@@ -1944,6 +1949,8 @@ class TrainingScenario:
             if not hit:
                 continue
             hit_speed = math.sqrt(sum(v * v for v in drone.velocity))
+            if hit_speed < 0.20:
+                continue  # incidental contact while drifting, not an attack run
             hit_energy = 0.5 * float(getattr(drone, "mass", 0.42)) * hit_speed * hit_speed
             self._register_hit(drone, mq, sim_now, hit_speed, hit_energy,
                                source="RAM")

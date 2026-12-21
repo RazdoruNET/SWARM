@@ -701,7 +701,9 @@ class SwarmMind:
             apply_waypoint(drone, wp, st.get("cqb_tactic", ""))
             target_mq = mq if allow_chase else None
             intercept = st.get("cqb_tactic") == "intercept"
-            self.scenario._apply_role_attack(drone, target_mq, now, intercept)
+            role_attack = getattr(self.scenario, "_apply_role_attack", None)
+            if role_attack is not None:
+                role_attack(drone, target_mq, now, intercept)
             return False
         if mq is not None and allow_chase:
             drone.training_target = (mq.x, mq.y, 0.55)
@@ -711,7 +713,9 @@ class SwarmMind:
                 drone.cqb_speed_mps = None
             except Exception:
                 pass
-            self.scenario._apply_role_attack(drone, mq, now, False)
+            role_attack = getattr(self.scenario, "_apply_role_attack", None)
+            if role_attack is not None:
+                role_attack(drone, mq, now, False)
         else:
             gx, gy = self.maze.cell_center(*goal_cell)
             drone.training_target = (gx, gy, 0.55)
@@ -747,7 +751,9 @@ class SwarmMind:
             apply_waypoint(drone, wp, st.get("cqb_tactic", ""))
             drone.training_sprint = False
             drone.training_intercept = False
-            self.scenario._apply_role_attack(drone, None, now, False)
+            role_attack = getattr(self.scenario, "_apply_role_attack", None)
+            if role_attack is not None:
+                role_attack(drone, None, now, False)
         else:
             # Fallback for degenerate maps: no navigation target
             drone.training_target = None

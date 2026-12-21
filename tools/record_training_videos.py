@@ -85,15 +85,17 @@ def _label(frame: np.ndarray, text: str, pos: Tuple[int, int],
 
 
 def _draw_marker(frame: np.ndarray, xy: Tuple[int, int], label: str,
-                 color: Tuple[int, int, int], radius: int = 15) -> None:
+                 color: Tuple[int, int, int], radius: int = 4,
+                 label_dy: int = 0) -> None:
     x, y = xy
-    cv2.circle(frame, (x, y), radius, (0, 0, 0), 5, cv2.LINE_AA)
-    cv2.circle(frame, (x, y), radius, color, 2, cv2.LINE_AA)
-    cv2.line(frame, (x - radius - 5, y), (x + radius + 5, y),
-             color, 1, cv2.LINE_AA)
-    cv2.line(frame, (x, y - radius - 5), (x, y + radius + 5),
-             color, 1, cv2.LINE_AA)
-    _label(frame, label, (x + radius + 4, y - radius), color, 0.55)
+    # Thin hollow ring + offset caption; never paint over the drone/target.
+    cv2.circle(frame, (x, y), radius + 1, (0, 0, 0), 2, cv2.LINE_AA)
+    cv2.circle(frame, (x, y), radius, color, 1, cv2.LINE_AA)
+    tx, ty = x + radius + 3, y - radius - 4 + label_dy
+    cv2.putText(frame, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX,
+                0.38, (0, 0, 0), 2, cv2.LINE_AA)
+    cv2.putText(frame, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX,
+                0.38, color, 1, cv2.LINE_AA)
 
 
 def _annotate(frame: np.ndarray, scene: str, seed: int, t: float,
@@ -106,14 +108,15 @@ def _annotate(frame: np.ndarray, scene: str, seed: int, t: float,
     bar = 118 if h >= 800 else 96
     cv2.rectangle(overlay, (0, 0), (w, bar), (12, 14, 18), -1)
     frame = cv2.addWeighted(overlay, 0.72, frame, 0.28, 0.0)
-    title = f"SWARM TRAINING  |  {scene}  |  seed={seed}  |  {w}x{h}@{camera_mode} full-map"
+    title = f"SWARM TRAINING  |  {scene}  |  seed={seed}  |  {w}x{h}@{camera_mode} swarm-follow"
     line2 = (f"t={t:4.1f}s  drones={len(drones)}  threats={threats}  "
              f"surrendered={surrendered}  staggered={sc.stagger_events}  "
              f"losses={sc.drone_losses}  mothership="
              f"{'OFFLINE' if sc.mothership_destroyed else 'ON'}  "
              f"weather={weather_name}")
-    line3 = ("markers: green=D1..D5 (RAM/PYR/SCT/SHK)  red=T armed  "
-             f"yellow=FLAG  flashes={sc.flashbangs} smokes={sc.smokes} "
+    line3 = ("rings: green=RAM orange=PYR yellow=SCT magenta=SHK; "
+             "red=T armed; yellow=flag  "
+             f"flash={sc.flashbangs} smoke={sc.smokes} "
              f"shock={sc.shock_zaps}")
     _label(frame, title, (18, 32), (255, 255, 255), 0.82 if h >= 800 else 0.64)
     _label(frame, line2, (18, 68), (190, 225, 255), 0.62 if h >= 800 else 0.50)
@@ -125,13 +128,21 @@ def _annotate(frame: np.ndarray, scene: str, seed: int, t: float,
 def _record_frame_markers(frame: np.ndarray, drones: List[VirtualDrone],
                           sc: TrainingScenario, vm: np.ndarray,
                           pm: np.ndarray, width: int, height: int) -> None:
+    role_colors = {
+        "ram": (80, 255, 120),
+        "pyro": (0, 170, 255),
+        "scout": (0, 230, 255),
+        "shock": (255, 120, 255),
+    }
     for d in drones:
         xy = _project(d.position, vm, pm, width, height)
         if xy is not None:
-            role = str(getattr(d, "swarm_role", "ram")).upper()[:3]
+            role = str(getattr(d, "swarm_role", "ram"))
             down = bool(getattr(d, "shot_down", False))
-            color = (90, 90, 90) if down else (80, 255, 120)
-            _draw_marker(frame, xy, f"D{d.drone_id} {role}", color, 15)
+            color = (90, 90, 90) if down else role_colors.get(role,
+                                                               (80, 255, 120))
+            _draw_marker(frame, xy, f"D{d.drone_id}", color, 4,
+                         label_dy=-(int(getattr(d, "drone_id", 1)) % 3) * 9)
     for m in sc.mannequins:
         if getattr(m, "down", False):
             continue
@@ -140,9 +151,9 @@ def _record_frame_markers(frame: np.ndarray, drones: List[VirtualDrone],
         if xy is None:
             continue
         if m.surrendered:
-            _draw_marker(frame, xy, f"FLAG{m.mannequin_id}", (80, 230, 255), 16)
+            _draw_marker(frame, xy, f"F{m.mannequin_id}", (80, 230, 255), 5)
         elif sc.is_threat(m):
-            _draw_marker(frame, xy, f"T{m.mannequin_id}", (70, 70, 255), 15)
+            _draw_marker(frame, xy, f"T{m.mannequin_id}", (70, 70, 255), 5)
 
 
 def _write_video(out_path: Path, frames_iter, width: int, height: int,
@@ -232,7 +243,18 @@ def record_location(scene: str, cond: dict, *, width: int, height: int,
         n_frames = int(round(duration * fps))
         frame_dt = 1.0 / float(fps)
         out_path = out_dir / f"training_{scene}.mp4"
-        state = {"t": 0.0, "next_fpv": 0.0}
+        # Keep the original full-map zoom/distance; only the look-at point
+        # follows the live swarm centroid so the formation stays centred.
+        fov = 60.0
+        aspect = float(width) / float(height)
+        margin = max(0.8, 0.06 * max(maze.width, maze.height))
+        tan_half = math.tan(math.radians(fov * 0.5))
+        fit_w = (maze.width + 2.0 * margin) / (2.0 * tan_half * aspect)
+        fit_h = (maze.height + 2.0 * margin) / (2.0 * tan_half)
+        dist = max(fit_w, fit_h)
+        cam_x = sum(d.position[0] for d in drone_list) / len(drone_list)
+        cam_y = sum(d.position[1] for d in drone_list) / len(drone_list)
+        state = {"t": 0.0, "next_fpv": 0.0, "cam_x": cam_x, "cam_y": cam_y}
 
         def frames():
             nonlocal fallback_engaged, mind
@@ -283,17 +305,13 @@ def record_location(scene: str, cond: dict, *, width: int, height: int,
                                 if f is not None:
                                     d.process_camera_frame(f, sim_now)
                                     sc.observe_white_flag(d, sim_now)
-                # Fit the complete maze into the frame with a small margin,
-                # centred on the scene; markers keep units readable at any scale.
-                fov = 60.0
-                aspect = float(width) / float(height)
-                margin = max(0.8, 0.06 * max(maze.width, maze.height))
-                tan_half = math.tan(math.radians(fov * 0.5))
-                fit_w = (maze.width + 2.0 * margin) / (2.0 * tan_half * aspect)
-                fit_h = (maze.height + 2.0 * margin) / (2.0 * tan_half)
-                dist = max(fit_w, fit_h)
-                target = ((maze.x0 + maze.x1) * 0.5,
-                          (maze.y0 + maze.y1) * 0.5, 0.35)
+                live = [d for d in drone_list
+                        if not getattr(d, "shot_down", False)] or drone_list
+                cx = sum(d.position[0] for d in live) / len(live)
+                cy = sum(d.position[1] for d in live) / len(live)
+                state["cam_x"] += (cx - state["cam_x"]) * 0.35
+                state["cam_y"] += (cy - state["cam_y"]) * 0.35
+                target = (state["cam_x"], state["cam_y"], 0.35)
                 yaw, pitch = 0.0, -89.0
                 try:
                     maze.set_ceiling_visible(camera_mode != "top")

@@ -99,16 +99,21 @@ location every `--location-seconds` (default **1800 s = 30 min**):
 13. `race_maze` — high-speed maze racing with variable weight 420–700 g and outdoor weather.
 
 Locations rotate through `apartment → stairwell → entrance → outdoor →
-parking → labyrinth_1 → labyrinth_2 → underground_parking`.  The
-`underground_parking` entry covers the 200×200 m parking scene (9 attackers,
-long assault head-start, hunt spawns around the launch pad, 70 s PVO episodes
-so the radar tracks waves across the large hall).  Each scenario keeps its own CEM search
-state (mean/sigma/best) and a validation-protected policy; `assault_guided`
-and `assault_autonomous` also update the canonical `models/policy_guided.npz`
-/ `models/policy_autonomous.npz` when the new mean is not worse on a held-out
+parking → labyrinth_1 → labyrinth_2 → underground_parking`.  Every location is
+expanded with a per-scene `scale` (1.5× for the first five, 1.6× for the two
+labyrinths, 1.1× on top of the 200×200 m underground parking hall) and the
+cycle trains a 5-drone mixed-role swarm (`assign_mixed_roles`: 2 ram, 1 pyro,
+1 scout, 1 shock) against 7–12 attackers with 2–3 shooters.  The
+`underground_parking` entry keeps the long assault head-start, hunt spawns
+around the launch pad and 70 s PVO episodes so the radar tracks waves across
+the large hall.  Each scenario keeps its own CEM search state
+(mean/sigma/best) and a validation-protected policy; `assault_guided` and
+`assault_autonomous` also update the canonical `models/policy_guided.npz` /
+`models/policy_autonomous.npz` when the new mean is not worse on a held-out
 episode of the current location.  Every generation logs `train best/mean`,
 `val new/cur`, `ACCEPT/keep` and the episode metrics (hits, breaches, flags,
-walls, gun hits, pyro hits, PVO intercepts).
+walls, gun hits, pyro hits, PVO intercepts) plus the combat-realism counters
+`drone_losses`, `flashbangs`, `smokes`, `staggered`, `shock_zaps`.
 
 **Crash-safe persistence (survives even a hard kill / power loss):** after
 *every* single generation the script atomically replaces (write tmp → fsync →
@@ -313,16 +318,24 @@ Two behaviours are available:
 * `--assault` (building assault): mannequins emulate an assault on the
   building core (the launch room, marked with a blue disc).  Attackers spawn
   at the far perimeter cells and advance along BFS paths toward the core.
-  The swarm must stop the invasion: every ram is an `INTERCEPTED` attacker,
-  a mannequin that reaches the core is a `BREACH`.  Intercepted or breached
-  attackers are replaced by a new wave from the perimeter, so the defense
-  keeps running.  Defaults for `--assault`: `--drones 3 --mannequins 5
-  --armed-ratio 1.0 --mannequin-speed 0.7`.  Hotkey `R` restarts the waves and
-  resets the counters.  On scenes with `entry_groups` (e.g.
-  `underground_parking`) respawns rotate through the entry directions
-  round-robin (WEST/EAST/SOUTH); `--endless-enemies` disables automatic
-  white-flag surrender so every attacker must be neutralised/breached and
-  respawns indefinitely.
+  The swarm must stop the invasion and **hold the attackers back**.  A
+  RAM/PYRO impact is now a physical collision: the drone bounces and pauses
+  briefly, the human is pushed/staggered backwards along the impact vector and
+  stays a live threat (he does not collapse or teleport).  Attackers that
+  reach the core **destroy the mothership** (blue node is replaced by wreckage
+  and fire, `breaches` increments once) and the surviving swarm automatically
+  transitions to autonomous dead-hand mode (`SwarmMind`); the attacker then
+  exfiltrates instead of being deleted.  `shock` airframes stun a human for
+  1.7 s at short stand-off range, `scout` airframes stay at standoff and
+  never ram, `pyro` airframes deliver the charge and `ram` airframes perform
+  the high-speed intercept.  Defenders use direct no-hold intercept routes
+  (`fast_intercept_waypoints`, 1.8 m/s, 0.2 s replan) instead of room-clearing
+  waits, so they rush to meet attackers.  Defaults for `--assault`:
+  `--drones 3 --mannequins 5 --armed-ratio 1.0 --mannequin-speed 0.7`.  Hotkey
+  `R` restarts the waves and resets the counters.  On scenes with
+  `entry_groups` (e.g. `underground_parking`) entries rotate through the
+  directions round-robin (WEST/EAST/SOUTH); `--endless-enemies` disables
+  automatic white-flag surrender.
 
 One armed mannequin is the **white-flag** mannequin: when the drone closes
 within `--surrender-distance` (default 2.0 m) it drops its weapon onto the
@@ -400,21 +413,34 @@ python sim_runner.py --payload pyro --payload-drones 1 --dead-hand
 **Fire-suppression evasion (`--shooters N`).** With `--shooters N` the first N
 armed mannequins open 4-round gunfire bursts (tracer lines, 0.11 s between
 shots, 1.5 s cooldown) at any drone in 14 m line of sight. The gunner model
-extrapolates from a delayed observation (0.65 s reaction delay + dispersion),
-so steady flight is led correctly while sudden acceleration breaks the aim.
-Every round is checked against the actual drone position: within 0.18 m it is
-a `[FIRE] HIT` (`gun_hits`), and within 1.6 m it is detected as suppression —
-the drone immediately starts **evasive manoeuvres** for 2.4 s: square-wave
-bank reversals ±34°, pitch/altitude jinks (0.2–0.9 m vertical swings) and
-heading whip (±140 °/s), while the ToF virtual bumper still keeps it off the
-walls. While evading the drone abandons its attack run (a deliberate
-speed/survival trade-off) and resumes after 2.4 s without fresh fire. In a
-controlled test the hit rate dropped from 36.7 % (steady flight) to 3.1 %
-(jinking target); in live assault runs the gunner's aim error doubles
-(0.09 → 0.17 m) against an evading drone. `--no-evade` disables the evasive
-reaction for comparison, hotkey `F` toggles enemy fire at runtime, and the
-status/CSV show `fire=`, `shots`, `gun_hits`, `evades`
-(`gun_shots`, `gun_hits`, `evasions`).
+extrapolates from a delayed observation (0.65 s reaction delay + 0.24 m
+dispersion), so steady flight is led correctly while sudden acceleration
+breaks the aim. Every round is checked against the actual drone position:
+within 0.17 m it is a `[FIRE] HIT` (`gun_hits`) and removes 25 of the
+drone's 100 hull HP; four hits shoot the drone down (`shot_down`,
+`drone_losses`, aircraft falls/disarms and is excluded from guidance), and
+within 1.6 m it is detected as suppression — the drone immediately starts
+**evasive manoeuvres** for 2.4 s: square-wave bank reversals ±34°,
+pitch/altitude jinks (0.2–0.9 m vertical swings) and heading whip (±140 °/s),
+while the ToF virtual bumper still keeps it off the walls. While evading the
+drone abandons its attack run (a deliberate speed/survival trade-off) and
+resumes after 2.4 s without fresh fire. In a controlled test the hit rate
+dropped from 36.7 % (steady flight) to 3.1 % (jinking target); in live
+assault runs the gunner's aim error increases with range and against an
+evading drone. `--no-evade` disables the evasive reaction for comparison,
+hotkey `F` toggles enemy fire at runtime, and the status/CSV show `fire=`,
+`shots`, `gun_hits`, `evades`, `losses` (`gun_shots`, `gun_hits`,
+`evasions`, `drone_losses`).
+
+**Enemy electronic warfare (`flashbangs`, `smokes`).** Squad members carry a
+limited number of grenades (one flashbang per three armed men, one smoke per
+four). A flashbang blinds nearby drones for 2.8 s; a smoke cloud obscures
+optics for 6 s. During either effect `optics_available()` is false, FPV
+frames are white/noisy and HSV/white-flag detection is disabled, while the
+drone automatically falls back to ToF/IMU/local navigation
+(`backup_sensors_active()`, `sensor_failures`, resilience status
+`sensors_ok["optical"]=False`). Effects expire automatically and optics
+recover. Status/CSV report `flashbangs`, `smokes` and blinded-drone counts.
 
 **Air defence / ПВО (`--pvo`).** A separate scenario: an AA/SAM complex next
 to the defended core (blue marker in the launch room) detects waves of enemy

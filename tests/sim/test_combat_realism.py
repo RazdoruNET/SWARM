@@ -1,0 +1,209 @@
+"""Regression tests for physical collisions, mothership loss and EW effects."""
+
+from __future__ import annotations
+
+import math
+import random
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+_ROOT = Path(__file__).resolve().parents[2]
+for _p in (str(_ROOT / "sim"), str(_ROOT / "shared")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import pybullet as p  # noqa: E402
+
+from maze_builder import MazeBuilder  # noqa: E402
+from training_scenario import TrainingScenario  # noqa: E402
+from virtual_drone import (  # noqa: E402
+    DRONE_HULL_HP,
+    VirtualDrone,
+    assign_mixed_roles,
+)
+
+
+class _ImpactDrone:
+    """Minimal drone for collision registration."""
+
+    def __init__(self, drone_id=1):
+        self.drone_id = drone_id
+        self.body_id = -1
+        self.position = (0.0, 0.0, 0.6)
+        self.velocity = (0.0, 0.0, 0.0)
+        self.swarm_role = "ram"
+        self.collisions = 0
+
+    def register_collision(self, now):
+        self.collisions += 1
+
+
+class CombatRealismTests(unittest.TestCase):
+    def setUp(self):
+        self.client = p.connect(p.DIRECT)
+        p.setGravity(0.0, 0.0, -9.81, physicsClientId=self.client)
+        p.setTimeStep(0.01, physicsClientId=self.client)
+
+    def tearDown(self):
+        p.disconnect(physicsClientId=self.client)
+
+    def _maze(self, scale=1.0):
+        return MazeBuilder(self.client).build("apartment", seed=11, scale=scale)
+
+    def _scenario(self, maze=None, **kwargs):
+        maze = maze or self._maze()
+        params = dict(rng=random.Random(3), count=2, armed_ratio=1.0,
+                      mannequin_speed=0.55, shooters=0)
+        params.update(kwargs)
+        return TrainingScenario(self.client, maze, **params)
+
+    def test_ram_staggers_human_instead_of_teleporting(self):
+        sc = self._scenario()
+        mq = sc.mannequins[0]
+        drone = _ImpactDrone()
+        drone.position = (mq.x - 0.4, mq.y, 0.55)
+        old_pos = (mq.x, mq.y)
+        sc._register_hit(drone, mq, 1.0, 1.4, 0.5 * 0.42 * 1.4 * 1.4,
+                         source="RAM")
+        self.assertEqual(drone.collisions, 1)
+        self.assertFalse(mq.down)
+        self.assertTrue(sc.is_threat(mq))
+        self.assertEqual(sc.armed_hits, 1)
+        self.assertGreater(mq.stagger_until, 1.0)
+        self.assertGreater(mq.stagger_vx, 0.0)  # pushed away from the drone
+        for i in range(1, 6):
+            sc.update_motion(1.0 + i * 0.01, 0.01)
+        self.assertGreater(mq.x, old_pos[0])
+        self.assertNotAlmostEqual(mq.x, old_pos[0], places=3)
+        # Still a live threat, not collapsed or respawned at the entry.
+        self.assertTrue(sc.is_threat(mq))
+        self.assertEqual((mq.row, mq.col), sc.maze.point_to_cell(mq.x, mq.y))
+
+    def test_attacker_reaching_mothership_destroys_it_without_killing_him(self):
+        maze = self._maze()
+        sc = self._scenario(maze=maze, assault=True, assault_headstart=0.0)
+        mq = sc.mannequins[0]
+        mq.x, mq.y = sc.objective_xy
+        mq.row, mq.col = sc.objective_cell
+        mq.path.clear()
+        mq.stagger_until = mq.shock_until = 0.0
+        mq.down = False
+        entry = mq.entry_cell
+        sc.update_motion(2.0, 0.01)
+        self.assertTrue(sc.mothership_destroyed)
+        self.assertFalse(sc.mothership_alive)
+        self.assertFalse(sc.mothership_online)
+        self.assertEqual(sc.breaches, 1)
+        self.assertTrue(mq.mothership_kill_done)
+        self.assertTrue(sc.is_threat(mq))
+        self.assertNotEqual((mq.row, mq.col), entry)
+        self.assertAlmostEqual(mq.x, sc.objective_xy[0], places=2)
+        self.assertAlmostEqual(mq.y, sc.objective_xy[1], places=2)
+        # A second attacker cannot score a second mothership kill.
+        other = sc.mannequins[1]
+        other.x, other.y = sc.objective_xy
+        other.row, other.col = sc.objective_cell
+        other.path.clear()
+        sc.update_motion(2.1, 0.01)
+        self.assertEqual(sc.breaches, 1)
+
+    def test_enemy_fire_damages_and_shoots_down_drones(self):
+        sc = self._scenario(shooters=1)
+        mq = sc.mannequins[0]
+        mq.shooter = True
+        mq.track_id = 1
+        fake = SimpleNamespace(
+            drone_id=1, body_id=-1, position=(mq.x + 4.0, mq.y, 1.0),
+            velocity=(0.0, 0.0, 0.0), hull_hp=DRONE_HULL_HP,
+            shot_down=False, training_target=None, training_sprint=False,
+            training_chase=False, training_assess=False)
+        calls = []
+
+        def apply_damage(amount, now):
+            calls.append(amount)
+            fake.hull_hp = max(0.0, fake.hull_hp - amount)
+            if fake.hull_hp <= 0.0:
+                fake.shot_down = True
+                return True
+            return False
+
+        fake.apply_damage = apply_damage
+        dummy = SimpleNamespace(evade_enabled=True, suppress_until=0.0,
+                                training_evade_until=0.0, training_evade_dir=(0, 0),
+                                evasion_triggers=0)
+        sc._suppress_drone = lambda d, m, t: setattr(dummy, "suppress_until", t)
+        sc.rng = SimpleNamespace(gauss=lambda *a: 0.0)
+        now = 5.0
+        for _ in range(4):
+            fake.position = (mq.x + 4.0, mq.y, 1.0)
+            mq.track_hist = [(now, fake.position, (0.0, 0.0, 0.0))]
+            sc._fire_shot(mq, now, [fake])
+            now += 0.05
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(sc.gun_hits, 4)
+        self.assertTrue(fake.shot_down)
+        self.assertEqual(sc.drone_losses, 1)
+        # No further damage after the drone is down.
+        sc._fire_shot(mq, now, [fake])
+        self.assertEqual(len(calls), 4)
+
+    def test_flash_and_smoke_disable_optics_then_fallback_recovers(self):
+        drone = VirtualDrone(1, self.client, (0.0, 0.0, 0.55))
+        self.assertTrue(drone.optics_available(0.0))
+        drone.apply_flash(1.0, 2.5)
+        self.assertFalse(drone.optics_available(1.2))
+        self.assertTrue(drone.backup_sensors_active(1.2))
+        self.assertEqual(drone.sensor_failures, 1)
+        # A second effect during blindness does not double-count the failure.
+        drone.apply_smoke(1.5, 3.0)
+        self.assertEqual(drone.sensor_failures, 1)
+        self.assertFalse(drone.optics_available(4.0))
+        self.assertTrue(drone.optics_available(4.6))
+        self.assertFalse(drone.backup_sensors_active(4.6))
+
+        drone.apply_damage(DRONE_HULL_HP, 5.0)
+        self.assertTrue(drone.shot_down)
+        self.assertFalse(drone.optics_available(20.0))
+        self.assertFalse(drone.backup_sensors_active(20.0))
+
+    def test_mixed_roles_cover_all_drone_types(self):
+        class FakeDrone:
+            def __init__(self, i):
+                self.drone_id = i
+                self.pyro_payload = False
+
+            def install_pyro_payload(self):
+                self.pyro_payload = True
+
+        drones = [FakeDrone(i) for i in range(1, 6)]
+        assigned = assign_mixed_roles(drones, pyro_count=1)
+        self.assertEqual(list(assigned.values()).count("ram"), 2)
+        self.assertEqual(list(assigned.values()).count("pyro"), 1)
+        self.assertEqual(list(assigned.values()).count("scout"), 1)
+        self.assertEqual(list(assigned.values()).count("shock"), 1)
+        pyro = [d for d in drones if d.swarm_role == "pyro"][0]
+        self.assertTrue(pyro.pyro_payload)
+
+    def test_larger_location_scale_and_direct_intercept_route(self):
+        small = self._maze(scale=1.0)
+        large = self._maze(scale=1.5)
+        self.assertGreater(large.cols, small.cols)
+        self.assertGreater(large.rows, small.rows)
+        sc = self._scenario(maze=large, assault=True)
+        start = sc.objective_cell
+        goal = max(sc.reachable_cells,
+                   key=lambda c: math.hypot(
+                       large.cell_center(*c)[0] - sc.objective_xy[0],
+                       large.cell_center(*c)[1] - sc.objective_xy[1]))
+        fake = SimpleNamespace(position=(sc.objective_xy[0], sc.objective_xy[1], 0.5))
+        wps = sc.fast_intercept_waypoints(fake, goal)
+        self.assertTrue(wps)
+        self.assertTrue(all(w.tactic == "intercept" for w in wps))
+        self.assertTrue(all(w.hold_s == 0.0 for w in wps))
+        self.assertTrue(all(w.speed_mps >= 1.5 for w in wps))
+
+
+if __name__ == "__main__":
+    unittest.main()
