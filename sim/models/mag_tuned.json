@@ -1,20 +1,20 @@
 {
   "onboard": {
-    "threshold_db": 15.949158874281366,
-    "alert_min_conf": 24.009328141844236
+    "threshold_db": 13.61441570464118,
+    "alert_min_conf": 21.489689753306607
   },
   "perimeter": {
-    "threshold_db": 9.272747977037612,
-    "alert_min_conf": 73.33598946034562
+    "threshold_db": 9.838551521864611,
+    "alert_min_conf": 70.3800528068214
   },
   "metrics": {
-    "generation": 339,
-    "train_best": 5.108417042039922,
-    "train_mean": 5.019099429550663,
-    "val_candidate": 5.0149237471577,
-    "val_current": 5.0149237471577,
+    "generation": 347,
+    "train_best": 5.1226704216485075,
+    "train_mean": 5.031547579548431,
+    "val_candidate": 5.105819399032409,
+    "val_current": 5.105819399032409,
     "accepted": true,
-    "onboard_score": 2.0759999999999996,
-    "perimeter_score": 3.0324170420399224
+    "onboard_score": 2.083,
+    "perimeter_score": 3.0396704216485073
   }
 }
