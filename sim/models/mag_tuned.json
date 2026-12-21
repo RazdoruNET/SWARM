@@ -8,13 +8,13 @@
     "alert_min_conf": 73.25542745172967
   },
   "metrics": {
-    "generation": 387,
-    "train_best": 5.1994194145690225,
-    "train_mean": 5.070460405114935,
-    "val_candidate": 5.004966072868624,
-    "val_current": 4.9699660728686235,
-    "accepted": true,
-    "onboard_score": 2.1100000000000003,
-    "perimeter_score": 3.089419414569022
+    "generation": 388,
+    "train_best": 5.19656157235118,
+    "train_mean": 5.08059611797393,
+    "val_candidate": 4.957117592391409,
+    "val_current": 4.97188328380625,
+    "accepted": false,
+    "onboard_score": 2.128,
+    "perimeter_score": 3.0685615723511797
   }
 }
