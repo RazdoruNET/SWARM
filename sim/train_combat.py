@@ -300,7 +300,7 @@ def main(argv=None) -> int:
         elite_vecs = np.stack([config_to_vec(candidates[i])
                                for i in order[:elites_count]], axis=0)
         mean = elite_vecs.mean(axis=0)
-        sigma = np.maximum(0.02, elite_vecs.std(axis=0) + 0.6 * sigma)
+        sigma = np.maximum(0.02, 0.7 * elite_vecs.std(axis=0) + 0.3 * sigma)
         best_stats = results[order[0]]
         mean_reward = sum(r["reward"] for r in results) / len(results)
         cfg_best = candidates[order[0]]

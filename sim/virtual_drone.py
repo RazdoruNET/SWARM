@@ -32,7 +32,11 @@ except ImportError:  # pragma: no cover
 import pybullet as p
 
 from frame_model import BASE_MASS_KG, FRAME, frame_inertia_diagonal
-from policy_runtime import policy_apply, policy_features
+from policy_runtime import (
+    combat_weights_in_trust_region,
+    policy_apply,
+    policy_features,
+)
 from weather import CALM, WeatherState
 
 _SHARED = Path(__file__).resolve().parent.parent / "shared"
@@ -1769,7 +1773,12 @@ class VirtualDrone:
             return roll_sp, pitch_sp, yaw_sp, throttle_cmd
 
         if self.policy_weights is not None:
-            return self._policy_guidance(dt, dx, dy, yaw_err)
+            if combat_weights_in_trust_region(self.policy_weights):
+                return self._policy_guidance(dt, dx, dy, yaw_err)
+            if not getattr(self, "_unstable_policy_reported", False):
+                print(f"[policy] d{self.drone_id}: learned weights outside the "
+                      f"trust region -> heuristic autopilot", flush=True)
+                self._unstable_policy_reported = True
 
         if self.training_chase:
             yaw_sp = _clamp(yaw_err * 2.2, -70.0, 70.0)
@@ -2450,6 +2459,19 @@ class VirtualDrone:
             if not self._touching_wall and (now - self._last_wall_touch_time) > 0.25:
                 self.wall_touches += 1
                 self._last_wall_touch_time = now
+            if not self.shot_down:
+                # Duct guards absorb the impact: bleed off the collision spin
+                # so a wall scrape does not flip the airframe upside down and
+                # leave it permanently stuck on the floor.
+                try:
+                    lin, ang = p.getBaseVelocity(
+                        self.body_id, physicsClientId=self.client)
+                    p.resetBaseVelocity(
+                        self.body_id, lin,
+                        (ang[0] * 0.2, ang[1] * 0.2, ang[2] * 0.6),
+                        physicsClientId=self.client)
+                except Exception:
+                    pass
         self._touching_wall = touching
 
     # ---------------------------------------------------------------- reset

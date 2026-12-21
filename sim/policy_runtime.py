@@ -28,6 +28,32 @@ YAW_MAX_DPS = 70.0
 TILT_GAIN_DEG_PER_MPS = 9.0
 TILT_MAX_DEG = 14.0
 
+# Trust region for trained combat policies.  CEM without regularisation can
+# push weights to the clipping bounds, turning the linear policy into a
+# saturated bang-bang controller that ignores the target vector (drones
+# orbit / oscillate instead of hunting).  Weights outside this envelope are
+# rejected in favour of the hand-written PD autopilot.
+COMBAT_TRUST_BOUNDS = (
+    (-15.0, 15.0),   # v_fwd row
+    (-15.0, 15.0),   # v_right row
+    (-150.0, 150.0),  # yaw row
+)
+
+
+def combat_weights_in_trust_region(weights) -> bool:
+    if weights is None:
+        return False
+    try:
+        rows = [list(map(float, row)) for row in weights]
+    except Exception:
+        return False
+    if len(rows) < len(COMBAT_TRUST_BOUNDS):
+        return False
+    for row, (lo, hi) in zip(rows, COMBAT_TRUST_BOUNDS):
+        if not row or any(v < lo or v > hi or v != v for v in row):
+            return False
+    return True
+
 # Feature normalisation constants — mirrored by trainedPolicyFeatures().
 TARGET_SCALE_M = 4.0
 VELOCITY_SCALE_MPS = 1.5

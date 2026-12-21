@@ -50,6 +50,7 @@ if str(_SHARED) not in sys.path:
     sys.path.insert(0, str(_SHARED))
 
 from maze_builder import MazeBuilder
+from policy_runtime import combat_weights_in_trust_region
 from swarm_intellect import SwarmConfig, SwarmMind
 from swarm_radio import SwarmRadio
 from train_policy import default_policy_weights
@@ -71,7 +72,7 @@ CONDITIONS: List[dict] = [
 TRAIN_CONDITIONS = ["apartment", "entrance", "parking"]
 VAL_CONDITIONS = ["stairwell", "outdoor", "labyrinth"]
 
-ROW_BOUNDS = [(-40.0, 40.0), (-40.0, 40.0), (-260.0, 260.0)]
+ROW_BOUNDS = [(-12.0, 12.0), (-12.0, 12.0), (-120.0, 120.0)]
 
 
 def clip_weights(W: np.ndarray) -> np.ndarray:
@@ -281,9 +282,15 @@ def train_mode(mode: str, args, prior: np.ndarray,
         if ckpt_path.exists():
             try:
                 data = np.load(str(ckpt_path))
-                mean = clip_weights(data["mean"])
+                raw_mean = np.asarray(data["mean"], dtype=np.float64)
+                raw_policy = (np.asarray(data["policy_weights"], dtype=np.float64)
+                              if "policy_weights" in data.files else raw_mean)
+                if (not combat_weights_in_trust_region(raw_mean) or
+                        not combat_weights_in_trust_region(raw_policy)):
+                    raise ValueError("checkpoint weights outside trust region")
+                mean = clip_weights(raw_mean)
                 sigma = np.asarray(data["sigma"], dtype=np.float64).reshape(POLICY_SHAPE)
-                sigma = np.maximum(0.15, sigma)
+                sigma = np.clip(sigma, 0.15, np.maximum(0.15, default_sigma))
                 start_gen = int(data["generation"]) + 1
                 best_train = (float(data["best_reward"]),
                               clip_weights(data["best_weights"]), {})
@@ -303,6 +310,8 @@ def train_mode(mode: str, args, prior: np.ndarray,
             # session's policy exists: fine-tune from its weights.
             try:
                 data = np.load(str(out_npz))
+                if not combat_weights_in_trust_region(data["weights"]):
+                    raise ValueError("weights outside trust region")
                 loaded = clip_weights(data["weights"])
                 prev_weights = loaded.copy()
                 if not resumed:
@@ -350,7 +359,8 @@ def train_mode(mode: str, args, prior: np.ndarray,
         elite_weights = np.stack([candidates[i] for i in order[:elites_count]],
                                  axis=0)
         mean = clip_weights(elite_weights.mean(axis=0))
-        sigma = np.maximum(0.15, elite_weights.std(axis=0) + 0.6 * sigma)
+        sigma = np.clip(0.7 * elite_weights.std(axis=0) + 0.3 * sigma,
+                        0.15, np.maximum(0.15, default_sigma))
         best_stats = results[order[0]]
         mean_reward = sum(r["reward"] for r in results) / max(1, len(results))
         row = {
@@ -441,9 +451,12 @@ def main(argv=None) -> int:
     if args.policy and Path(args.policy).exists():
         try:
             w = np.load(args.policy)["weights"]
-            if w.shape == POLICY_SHAPE:
+            if w.shape == POLICY_SHAPE and combat_weights_in_trust_region(w):
                 prior = clip_weights(w)
                 print(f"[modes] prior policy loaded: {args.policy}", flush=True)
+            elif w.shape == POLICY_SHAPE:
+                print(f"[modes] prior policy {args.policy} outside trust region; "
+                      f"using heuristic prior", flush=True)
         except Exception as exc:
             print(f"[modes] cannot load prior policy ({exc}); heuristic used", flush=True)
 

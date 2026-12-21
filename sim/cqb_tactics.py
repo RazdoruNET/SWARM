@@ -790,6 +790,10 @@ class CqbPlanner:
         form_amp = min(0.18, 0.08 * self.map.cell_size)
         side_sign = 1.0 if role == 0 else -1.0
         for i in range(start_idx, end_idx):
+            if i == 0:
+                # Never route back to the centre of the cell the drone is
+                # already leaving: a replan would otherwise U-turn it.
+                continue
             cell = path[i]
             if cell not in self.map.cells:
                 continue

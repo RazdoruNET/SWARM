@@ -230,7 +230,7 @@ def main(argv=None) -> int:
         elite_idx = order[:elites_count]
         elite_weights = np.stack([candidates[i] for i in elite_idx], axis=0)
         mean = elite_weights.mean(axis=0)
-        sigma = np.maximum(0.03, elite_weights.std(axis=0) + 0.6 * sigma)
+        sigma = np.maximum(0.03, 0.7 * elite_weights.std(axis=0) + 0.3 * sigma)
         best_stats = results[order[0]]
         mean_reward = sum(r["reward"] for r in results) / len(results)
         row = {

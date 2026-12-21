@@ -2272,20 +2272,14 @@ class TrainingScenario:
                     target_cell != state.get("target_cell")):
                 state["target_id"] = mq.mannequin_id
                 state["target_cell"] = target_cell
-                if self.assault:
-                    wps = self.fast_intercept_waypoints(drone, target_cell)
-                    state["waypoints"] = wps
-                    state["wp_index"] = 0
-                    state["hold_until"] = 0.0
-                    state["cqb_tactic"] = "intercept"
-                else:
-                    order = self.cqb.route_order(
-                        did, drone, target_cell, sim_now,
-                        contacts=self._cqb_contacts(), goal_xy=(mq.x, mq.y))
-                    state["waypoints"] = order.waypoints
-                    state["wp_index"] = 0
-                    state["hold_until"] = 0.0
-                    state["cqb_tactic"] = order.tactic
+                # Direct full-speed pursuit of a (moving) armed target: room
+                # clearing holds and decorative offsets are for empty-map
+                # sweep, not for chasing a contact that keeps changing cells.
+                wps = self.fast_intercept_waypoints(drone, target_cell)
+                state["waypoints"] = wps
+                state["wp_index"] = 0
+                state["hold_until"] = 0.0
+                state["cqb_tactic"] = "intercept"
             state["replan_at"] = sim_now + (0.2 if self.assault else 0.5)
 
         target_mq = next((m for m in self.mannequins

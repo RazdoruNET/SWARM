@@ -752,8 +752,7 @@ class SwarmMind:
             drone.position[0], drone.position[1]))
         key = (goal_cell, mq.mannequin_id if mq is not None else None)
         if st.get("key") != key or now >= st.get("replan_at", 0.0):
-            if (getattr(self.scenario, "assault", False) and
-                    mq is not None and allow_chase and
+            if (mq is not None and allow_chase and
                     hasattr(self.scenario, "fast_intercept_waypoints")):
                 wps = self.scenario.fast_intercept_waypoints(drone, goal_cell)
                 st.update(key=key, waypoints=wps, wp_index=0,

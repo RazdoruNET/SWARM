@@ -79,6 +79,7 @@ from evasion_scenarios import (
     run_evasion_melee_episode,
 )
 from mag_training import train_mag_generation
+from policy_runtime import combat_weights_in_trust_region
 from racing import run_race_episode
 from racing_policy import (
     RACING_SHAPE,
@@ -90,7 +91,7 @@ from weather import weather_for_scene
 
 PHYSICS_DT = 0.01
 POLICY_SHAPE = (3, 10)
-ROW_BOUNDS = [(-40.0, 40.0), (-40.0, 40.0), (-260.0, 260.0)]
+ROW_BOUNDS = [(-12.0, 12.0), (-12.0, 12.0), (-120.0, 120.0)]
 PROFILE_SHAPES = {
     "combat": POLICY_SHAPE,
     "racing": RACING_SHAPE,
@@ -718,6 +719,27 @@ def load_scenario_checkpoint(path: Path,
         mean = np.asarray(data["mean"], dtype=np.float64)
         if mean.size != shape[0] * shape[1]:
             return None
+        if profile == "combat":
+            raw_policy = (np.asarray(data["policy_weights"], dtype=np.float64)
+                          if "policy_weights" in data.files else mean)
+            if (not combat_weights_in_trust_region(mean) or
+                    not combat_weights_in_trust_region(raw_policy)):
+                # A diverged CEM run can pin the weights to the clipping
+                # bounds; restart from the hand-tuned prior instead of
+                # resuming a saturated bang-bang controller.
+                prior = default_profile_weights(profile)
+                print(f"[cycle] checkpoint {path.name}: policy outside trust "
+                      f"region -> reset to heuristic prior (generation kept)",
+                      flush=True)
+                return {
+                    "mean": prior.copy(),
+                    "sigma": default_profile_sigma(profile).copy(),
+                    "generation": int(data["generation"]),
+                    "best_reward": -1e18,
+                    "best_weights": prior.copy(),
+                    "policy_weights": prior.copy(),
+                    "policy_val_reward": -1e18,
+                }
         out = {
             "mean": clip_profile_weights(mean, profile),
             "sigma": np.asarray(data["sigma"], dtype=np.float64).reshape(shape),
@@ -752,7 +774,7 @@ def load_base_policy(models_dir: Path, regime: str,
         if path.exists():
             try:
                 w = np.load(str(path))["weights"]
-                if w.shape == POLICY_SHAPE:
+                if w.shape == POLICY_SHAPE and combat_weights_in_trust_region(w):
                     print(f"[cycle] base policy for {regime}: {path.name}", flush=True)
                     return clip_weights(w)
             except Exception:
@@ -834,8 +856,12 @@ def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
     shape = profile_shape(profile)
     def _clip(W):
         return clip_profile_weights(W, profile)
+    prior = _clip(default_profile_weights(profile))
+    sigma_floor = 0.15
+    sigma_cap = np.maximum(sigma_floor, default_profile_sigma(profile))
     mean = _clip(ckpt["mean"])
-    sigma = np.asarray(ckpt["sigma"], dtype=np.float64).reshape(shape)
+    sigma = np.clip(np.asarray(ckpt["sigma"], dtype=np.float64).reshape(shape),
+                    sigma_floor, sigma_cap)
     best_reward = float(ckpt["best_reward"])
     best_weights = _clip(ckpt["best_weights"])
     policy_weights = _clip(ckpt["policy_weights"])
@@ -853,6 +879,11 @@ def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
     candidates: List[np.ndarray] = [_clip(mean)]
     if np.max(np.abs(policy_weights - mean)) > 1e-9:
         candidates.append(policy_weights.copy())
+    # The hand-tuned prior stays in the population: the search can improve on
+    # it but cannot drift away from a working controller unchecked.
+    if len(candidates) < max(2, args.population) and not any(
+            np.allclose(prior, cand) for cand in candidates):
+        candidates.append(prior.copy())
     while len(candidates) < args.population:
         noise = sigma * rng.randn(*shape)
         candidates.append(_clip(mean + noise))
@@ -882,7 +913,10 @@ def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
     elites_count = max(1, min(args.elites, len(candidates)))
     elite_weights = np.stack([candidates[i] for i in order[:elites_count]], axis=0)
     mean = _clip(elite_weights.mean(axis=0))
-    sigma = np.maximum(0.15, elite_weights.std(axis=0) + 0.6 * sigma)
+    # Smoothing CEM update: the old `std + 0.6*sigma` grew by ~1.6x per
+    # generation and pushed every weight to the clipping bounds.
+    sigma = np.clip(0.7 * elite_weights.std(axis=0) + 0.3 * sigma,
+                    sigma_floor, sigma_cap)
     best_stats = results[order[0]]
     mean_reward = sum(r["reward"] for r in results) / max(1, len(results))
 
@@ -913,7 +947,17 @@ def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
         hud_ctx=val_ctx_cur, **ep_kwargs)
     if val_current is None:
         return None
-    accepted = val_candidate["reward"] >= val_current["reward"]
+    val_prior = run_scenario_episode(
+        spec, prior, val_cond, swarm_cfg,
+        seed_offset=0, client=client, hud=hud,
+        hud_ctx=dict(val_ctx_cur,
+                     title=(f"TRAIN CYCLE | {spec.key} | {cond['name']} | "
+                            f"gen {gen} | VALIDATE PRIOR policy")),
+        **ep_kwargs)
+    if val_prior is None:
+        return None
+    accepted = (val_candidate["reward"] >= val_current["reward"] and
+                val_candidate["reward"] >= val_prior["reward"])
     if accepted:
         policy_weights = candidate_weights.copy()
         policy_val_reward = float(val_candidate["reward"])
