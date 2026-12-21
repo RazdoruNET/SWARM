@@ -142,6 +142,7 @@ void EdgeCv::resetWeaponScan() {
     weapon_need_base_ = true;
     weapon_need_level_ = true;
     weapon_best_prob_ = 0.0f;
+    weapon_full_prob_ = 0.0f;
     weapon_best_x_ = 0;
     weapon_best_y_ = 0;
     weapon_best_level_ = 0;
@@ -443,7 +444,7 @@ void EdgeCv::finishWeaponSweep(uint32_t now, uint16_t width,
     if (want > thr) {
         thr = want;
     }
-    if (weapon_best_prob_ >= thr) {
+    if (weapon_best_prob_ >= thr && weapon_full_prob_ >= thr) {
         const WeaponLevel &lv = kWeaponLevels[weapon_best_level_];
         const uint16_t bx = (uint16_t)((uint32_t)weapon_best_x_ * width / lv.w);
         const uint16_t by = (uint16_t)((uint32_t)weapon_best_y_ * height / lv.h);
@@ -480,6 +481,7 @@ void EdgeCv::finishWeaponSweep(uint32_t now, uint16_t width,
     weapon_wx_ = 0;
     weapon_wy_ = 0;
     weapon_best_prob_ = 0.0f;
+    weapon_full_prob_ = 0.0f;
     weapon_need_base_ = true;
     weapon_need_level_ = true;
 }
@@ -535,6 +537,9 @@ EdgeDetection EdgeCv::detectWeaponRgb565(const uint8_t *buf, uint16_t width,
                           : weapon_cnn_.scoreGray(win);
             ++weapon_windows_;
             ++last_call_windows_;
+        }
+        if (weapon_level_ == 0 && prob > weapon_full_prob_) {
+            weapon_full_prob_ = prob;
         }
         if (prob > weapon_best_prob_) {
             weapon_best_prob_ = prob;

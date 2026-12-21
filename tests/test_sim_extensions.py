@@ -24,6 +24,7 @@ import mag_training  # noqa: E402
 import racing  # noqa: E402
 import racing_policy  # noqa: E402
 import evasion_policy  # noqa: E402
+import evasion_scenarios  # noqa: E402
 import train_all_cycle  # noqa: E402
 import virtual_drone  # noqa: E402
 import weather  # noqa: E402
@@ -200,6 +201,16 @@ class SensesEvasionAndPvoTests(unittest.TestCase):
             p.disconnect(physicsClientId=client)
 
     def test_evasion_drone_scenario_smoke(self):
+        client = p.connect(p.DIRECT)
+        try:
+            maze = racing._ensure_scene(client, "labyrinth_1", 7)
+            path = evasion_scenarios._bfs_path(maze, (0, maze.cols),
+                                               (maze.rows, 0))
+            self.assertTrue(path)
+            for r, c in path:
+                self.assertTrue(0 <= r < maze.rows and 0 <= c < maze.cols)
+        finally:
+            p.disconnect(physicsClientId=client)
         spec = SimpleNamespace(attackers=2)
         r = run_evasion_drone_episode(
             spec, evasion_policy.default_evasion_weights(),

@@ -173,6 +173,7 @@ class VisionEngine:
                   min(0.95, float(self.cfg.target_min_confidence) / 100.0))
 
         best = None  # (prob, bx, by, bw, bh)
+        full_prob = 0.0
         for target_w in (16, 32, 64, 96):
             if target_w == 16:
                 target_h = 16
@@ -200,6 +201,8 @@ class VisionEngine:
             probs = self._cnn_probabilities(np.asarray(win_list), m)
             idx = int(np.argmax(probs))
             prob = float(probs[idx])
+            if target_w == 16:
+                full_prob = max(full_prob, float(probs.max()))
             if best is None or prob > best[0]:
                 wx, wy = coords[idx]
                 sx = float(width) / float(target_w)
@@ -214,7 +217,9 @@ class VisionEngine:
                 bh = max(1, min(height - by, bh))
                 best = (prob, bx, by, bw, bh)
 
-        if best is None or best[0] < thr:
+        # The whole-frame view decides whether the scene is a threat; finer
+        # scales only localize when that gate passes.
+        if best is None or best[0] < thr or full_prob < thr:
             return TargetDetection(frame_width=width, frame_height=height)
         prob, bx, by, bw, bh = best
         cx = bx + bw * 0.5

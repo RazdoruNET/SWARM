@@ -234,13 +234,45 @@ def _render_negative_texture(rng: random.Random) -> np.ndarray:
     return img
 
 
+def _render_full_frame_scene(rng: random.Random) -> np.ndarray:
+    """Wide scene matching the CAM/server whole-frame 16x16 threat level."""
+    width, height = 320, 240
+    img = np.zeros((height, width, 3), dtype=np.uint8)
+    img[:] = (rng.randrange(40, 180), rng.randrange(60, 200),
+              rng.randrange(40, 160))
+    if rng.random() < 0.5:
+        for _ in range(rng.randrange(1, 5)):
+            x0, y0 = rng.randrange(width), rng.randrange(height)
+            x1 = min(width, x0 + rng.randrange(20, 160))
+            y1 = min(height, y0 + rng.randrange(10, 100))
+            color = (rng.randrange(256), rng.randrange(256),
+                     rng.randrange(256))
+            cv2.rectangle(img, (x0, y0), (x1, y1), color, -1)
+    if rng.random() < 0.4:
+        img = cv2.GaussianBlur(img, (7, 7), 0)
+    template = rng.choice(_TEMPLATES)
+    pts = _weapon_polygon(template, rng,
+                          width * rng.uniform(0.10, 0.34),
+                          height * rng.uniform(0.10, 0.30))
+    cx = width * rng.uniform(0.28, 0.72)
+    cy = height * rng.uniform(0.30, 0.72)
+    pts = pts + np.array([cx, cy])
+    color = (rng.randrange(256), rng.randrange(256), rng.randrange(256))
+    cv2.fillPoly(img, [np.round(pts).astype(np.int32)], color)
+    return cv2.GaussianBlur(img, (3, 3), 0)
+
+
 def make_sample(rng: random.Random, positive: bool) -> np.ndarray:
-    if not positive and rng.random() < 0.6:
+    if positive and rng.random() < 0.5:
+        scene = _render_full_frame_scene(rng)
+    elif not positive and rng.random() < 0.6:
         scene = _render_negative_texture(rng)
     else:
         scene = _render_scene(rng, with_weapon=positive)
     small = cv2.resize(scene, (CNN_INPUT, CNN_INPUT),
                        interpolation=cv2.INTER_AREA)
+    if float(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).std()) < 1.0:
+        return make_sample(rng, positive)
     return weapon_window_features(small)
 
 
@@ -315,7 +347,7 @@ def _frame_window_candidates(frame: np.ndarray):
                 patch = resized[y:y + 16, x:x + 16]
                 gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
                 raw_std = float(gray.std())
-                if raw_std < 1.5:
+                if raw_std < 1.0:
                     # Matches the inference guard against flat walls/glare.
                     continue
                 feats.append(weapon_window_features(patch))
@@ -522,8 +554,12 @@ def load_feedback_dataset(feedback_dir, rng: random.Random,
         fx, fy = _select_frame_windows(frame, label, rng,
                                        localizer_state=localizer_state,
                                        bbox=bbox, full_frame_only=True)
+        fxf, fyf = _select_frame_windows(frame[:, ::-1], label, rng,
+                                         full_frame_only=True)
         xs.extend(fx)
         ys.extend(fy)
+        xs.extend(fxf)
+        ys.extend(fyf)
     pos = int(sum(1 for y in ys if y > 0.5))
     return xs, ys, pos, len(ys) - pos
 
@@ -584,9 +620,13 @@ def load_image_folder_dataset(root, rng: random.Random,
             fx, fy = _select_frame_windows(frame, label, rng,
                                            localizer_state=localizer_state,
                                            full_frame_only=True)
+            fxf, fyf = _select_frame_windows(frame[:, ::-1], label, rng,
+                                             full_frame_only=True)
             for _ in range(max(1, int(repeat))):
                 xs.extend(fx)
                 ys.extend(fy)
+                xs.extend(fxf)
+                ys.extend(fyf)
     pos = int(sum(1 for y in ys if y > 0.5))
     return xs, ys, pos, len(ys) - pos
 

@@ -96,6 +96,7 @@ private:
     uint16_t weapon_best_x_ = 0;
     uint16_t weapon_best_y_ = 0;
     float weapon_best_prob_ = 0.0f;
+    float weapon_full_prob_ = 0.0f;
     bool weapon_need_base_ = true;
     bool weapon_need_level_ = true;
     uint32_t weapon_windows_ = 0;

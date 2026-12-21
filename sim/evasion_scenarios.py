@@ -61,8 +61,14 @@ MELEE_WINDUP = {
 }
 
 
-def _cell_neighbors(maze, cell: Tuple[int, int]) -> List[Tuple[int, int]]:
+def _clamp_cell(maze, cell: Tuple[int, int]) -> Tuple[int, int]:
     r, c = cell
+    return (max(0, min(maze.rows - 1, int(r))),
+            max(0, min(maze.cols - 1, int(c))))
+
+
+def _cell_neighbors(maze, cell: Tuple[int, int]) -> List[Tuple[int, int]]:
+    r, c = _clamp_cell(maze, cell)
     out: List[Tuple[int, int]] = []
     if c + 1 < maze.cols and maze.open_east[r][c]:
         out.append((r, c + 1))
@@ -89,6 +95,8 @@ def _reachable(maze, start: Tuple[int, int]) -> List[Tuple[int, int]]:
 
 def _bfs_path(maze, start: Tuple[int, int], goal: Tuple[int, int]
               ) -> List[Tuple[int, int]]:
+    start = _clamp_cell(maze, start)
+    goal = _clamp_cell(maze, goal)
     if start == goal:
         return [start]
     prev = {start: None}
@@ -371,9 +379,10 @@ def run_evasion_drone_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                     a.respawn_at = t + 0.35
                     a.min_dist = 1e9
                     continue
-                cell = maze.point_to_cell(a.x, a.y)
-                target_cell = maze.point_to_cell(friendly.position[0],
-                                                 friendly.position[1])
+                cell = _clamp_cell(maze, maze.point_to_cell(a.x, a.y))
+                target_cell = _clamp_cell(
+                    maze, maze.point_to_cell(friendly.position[0],
+                                             friendly.position[1]))
                 los = _los_clear(client, occluders,
                                  (a.x, a.y, a.z), friendly.position)
                 if t >= a.repath_at:
@@ -395,6 +404,8 @@ def run_evasion_drone_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                     a.x += ddx / dl * step
                     a.y += ddy / dl * step
                     a.z += ddz / dl * step * 0.8
+                a.x = min(max(a.x, maze.x0 + 0.05), maze.x1 - 0.05)
+                a.y = min(max(a.y, maze.y0 + 0.05), maze.y1 - 0.05)
                 a.z = max(0.25, a.z)
                 if a.body_id >= 0:
                     try:
