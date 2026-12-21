@@ -37,7 +37,6 @@ for _p in (str(_SIM), str(_SHARED)):
 
 from maze_builder import MazeBuilder  # noqa: E402
 from racing import _ensure_scene  # noqa: E402
-from sim_runner import _camera_pose  # noqa: E402
 from train_all_cycle import LOCATIONS  # noqa: E402
 from training_scenario import TrainingScenario  # noqa: E402
 from virtual_drone import VirtualDrone, load_white_flag_classifier  # noqa: E402
@@ -93,7 +92,7 @@ def _draw_marker(frame: np.ndarray, xy: Tuple[int, int], label: str,
 
 def _annotate(frame: np.ndarray, scene: str, seed: int, t: float,
               sc: TrainingScenario, drones: List[VirtualDrone],
-              weather_name: str, camera_mode: str, zoom: float) -> np.ndarray:
+              weather_name: str, camera_mode: str) -> np.ndarray:
     h, w = frame.shape[:2]
     threats = sum(1 for m in sc.mannequins if sc.is_threat(m))
     surrendered = sum(1 for m in sc.mannequins if m.surrendered)
@@ -101,7 +100,7 @@ def _annotate(frame: np.ndarray, scene: str, seed: int, t: float,
     bar = 118 if h >= 800 else 96
     cv2.rectangle(overlay, (0, 0), (w, bar), (12, 14, 18), -1)
     frame = cv2.addWeighted(overlay, 0.72, frame, 0.28, 0.0)
-    title = f"SWARM TRAINING  |  {scene}  |  seed={seed}  |  {w}x{h}@{camera_mode} x{zoom:.1f}"
+    title = f"SWARM TRAINING  |  {scene}  |  seed={seed}  |  {w}x{h}@{camera_mode} full-map"
     line2 = (f"t={t:4.1f}s   drones={len(drones)}   threats={threats}   "
              f"surrendered={surrendered}   intercepted={sc.intercepted}   "
              f"breached={sc.breaches}   hits={sc.armed_hits}   weather={weather_name}")
@@ -172,10 +171,10 @@ def _write_video(out_path: Path, frames_iter, width: int, height: int,
 
 
 def record_location(scene: str, cond: dict, *, width: int, height: int,
-                    fps: int, duration: float, zoom: float, drones: int,
+                    fps: int, duration: float, drones: int,
                     out_dir: Path, policy: Optional[np.ndarray]) -> Path:
     seed = int(cond["seed"])
-    camera_mode = "third" if scene == "underground_parking" else "top"
+    camera_mode = "top"
     t0 = time.time()
     client = p.connect(p.GUI, options="--width=320 --height=240")
     renderer = p.ER_BULLET_HARDWARE_OPENGL
@@ -214,8 +213,7 @@ def record_location(scene: str, cond: dict, *, width: int, height: int,
         n_frames = int(round(duration * fps))
         frame_dt = 1.0 / float(fps)
         out_path = out_dir / f"training_{scene}.mp4"
-        state = {"t": 0.0, "cam": None, "selected": drone_list[0],
-                 "next_fpv": 0.0, "frame": 0}
+        state = {"t": 0.0, "next_fpv": 0.0}
 
         def frames():
             rng = random.Random(seed * 17 + 3)
@@ -243,42 +241,18 @@ def record_location(scene: str, cond: dict, *, width: int, height: int,
                                 if f is not None:
                                     d.process_camera_frame(f, sim_now)
                                     sc.observe_white_flag(d, sim_now)
-                # Camera target: top view follows the action cluster smoothly;
-                # third-person view chases the closest defender to a threat.
-                if camera_mode == "third":
-                    best = state["selected"]
-                    best_d = 1e9
-                    for d in drone_list:
-                        for m in sc.mannequins:
-                            if not sc.is_threat(m):
-                                continue
-                            dist = math.hypot(d.position[0] - m.x,
-                                              d.position[1] - m.y)
-                            if dist < best_d:
-                                best_d = dist
-                                best = d
-                    state["selected"] = best
-                    target, dist, yaw, pitch, fov = _camera_pose(
-                        "third", best, maze, 3.2)
-                    dist = dist / max(0.5, zoom)
-                else:
-                    pts = [(d.position[0], d.position[1]) for d in drone_list]
-                    for m in sc.mannequins:
-                        if sc.is_threat(m) or m.surrendered:
-                            pts.append((m.x, m.y))
-                    if pts:
-                        cx = sum(x for x, _ in pts) / len(pts)
-                        cy = sum(y for _, y in pts) / len(pts)
-                    else:
-                        cx, cy = maze.start_center
-                    if state["cam"] is None:
-                        state["cam"] = [cx, cy]
-                    else:
-                        state["cam"][0] += (cx - state["cam"][0]) * 0.10
-                        state["cam"][1] += (cy - state["cam"][1]) * 0.10
-                    target = (state["cam"][0], state["cam"][1], 0.35)
-                    dist = (max(maze.width, maze.height) + 2.0) / max(0.5, zoom)
-                    yaw, pitch, fov = 0.0, -89.0, 60.0
+                # Fit the complete maze into the frame with a small margin,
+                # centred on the scene; markers keep units readable at any scale.
+                fov = 60.0
+                aspect = float(width) / float(height)
+                margin = max(0.8, 0.06 * max(maze.width, maze.height))
+                tan_half = math.tan(math.radians(fov * 0.5))
+                fit_w = (maze.width + 2.0 * margin) / (2.0 * tan_half * aspect)
+                fit_h = (maze.height + 2.0 * margin) / (2.0 * tan_half)
+                dist = max(fit_w, fit_h)
+                target = ((maze.x0 + maze.x1) * 0.5,
+                          (maze.y0 + maze.y1) * 0.5, 0.35)
+                yaw, pitch = 0.0, -89.0
                 try:
                     maze.set_ceiling_visible(camera_mode != "top")
                 except Exception:
@@ -303,13 +277,12 @@ def record_location(scene: str, cond: dict, *, width: int, height: int,
                 _record_frame_markers(frame, drone_list, sc, vm, pm,
                                       width, height)
                 frame = _annotate(frame, scene, seed, state["t"], sc,
-                                  drone_list, weather.name, camera_mode, zoom)
-                state["frame"] = idx + 1
+                                  drone_list, weather.name, camera_mode)
                 yield frame
 
         count = _write_video(out_path, frames(), width, height, fps)
         print(f"[video] {scene}: {count} frames, {width}x{height}@{fps}, "
-              f"x{zoom:.1f} zoom, intercepted={sc.intercepted} "
+              f"full-map, intercepted={sc.intercepted} "
               f"breached={sc.breaches} in {time.time() - t0:.1f}s -> {out_path}",
               flush=True)
         return out_path
@@ -326,8 +299,6 @@ def parse_args(argv=None):
     ap.add_argument("--size", default="1600x900", help="frame size WxH")
     ap.add_argument("--fps", type=int, default=20)
     ap.add_argument("--duration", type=float, default=30.0)
-    ap.add_argument("--zoom", type=float, default=2.0,
-                    help="camera zoom factor relative to the full-map view")
     ap.add_argument("--drones", type=int, default=5)
     ap.add_argument("--scenes", default="",
                     help="comma-separated subset; default: all 8 cycle locations")
@@ -355,7 +326,7 @@ def main(argv=None) -> int:
             print(f"[video] unknown location: {name}", file=sys.stderr)
             continue
         record_location(name, by_name[name], width=width, height=height,
-                        fps=args.fps, duration=args.duration, zoom=args.zoom,
+                        fps=args.fps, duration=args.duration,
                         drones=args.drones, out_dir=out_dir, policy=policy)
     return 0
 

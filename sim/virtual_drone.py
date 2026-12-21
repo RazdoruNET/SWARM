@@ -115,6 +115,12 @@ MAX_RATE_SETPOINT_DPS = 250.0
 # throttle.  60 deg is the level-flight ceiling for T/W = 2
 # (T_max * cos(60 deg) = mg); steeper tilts sink and lose aiming stability.
 ATTACK_SPRINT_ANGLE_DEG = 60.0
+# Combat damage / degraded-sensor model for enemy special forces.
+DRONE_HULL_HP = 100.0
+GUN_HIT_DAMAGE = 34.0
+FLASH_DURATION_S = 2.8
+SMOKE_DURATION_S = 6.0
+COLLISION_RECOVER_S = 0.35
 # Special pyrotechnic payload ("firecracker"): the toss attack pulls a fast
 # pitch loop and releases the load on the way up so the loop flings it
 # forward/up onto the target.
@@ -709,9 +715,21 @@ class VirtualDrone:
         self.battery_policy = SWARM_BATTERY_POLICY_RETURN_TO_CHARGE
         self.charging = False
         self.autonomous_role = SWARM_ROLE_AUTONOMOUS_SEARCH
-        # Mixed-role swarm: 'ram', 'pyro' or 'scout'.
+        # Mixed-role swarm: 'ram', 'pyro', 'scout' or 'shock'.
         self.swarm_role = "ram"
         self.cam_fps_override = None
+        # Combat damage and degraded-sensor fallback.
+        self.shot_down = False
+        self.hull_hp = DRONE_HULL_HP
+        self.damage_events = 0
+        self.last_damage_time = -1e9
+        self.optics_blind_until = -1e9
+        self.smoke_until = -1e9
+        self.sensor_failures = 0
+        self.backup_sensor_mode = False
+        self.collision_recover_until = -1e9
+        self.training_intercept = False
+        self.shock_cooldown_until = -1e9
 
         # Metrics.
         self.wall_touches = 0
@@ -852,6 +870,62 @@ class VirtualDrone:
         except Exception:
             pass
         return body
+
+    # ---------------------------------------------------- combat damage/sensors
+    def optics_available(self, now: Optional[float] = None) -> bool:
+        t = self._now if now is None else float(now)
+        return (not self.shot_down and t >= self.optics_blind_until and
+                t >= self.smoke_until)
+
+    def backup_sensors_active(self, now: Optional[float] = None) -> bool:
+        return not self.optics_available(now) and not self.shot_down
+
+    def apply_flash(self, now: float, duration: float = FLASH_DURATION_S) -> bool:
+        """Flashbang: temporarily disable the optical channel."""
+        already = not self.optics_available(now)
+        self.optics_blind_until = max(self.optics_blind_until,
+                                      float(now) + float(duration))
+        self.backup_sensor_mode = True
+        if not already:
+            self.sensor_failures += 1
+        return not already
+
+    def apply_smoke(self, now: float, duration: float = SMOKE_DURATION_S) -> bool:
+        """Smoke cloud: obscure optics and force the ToF/IMU fallback."""
+        already = not self.optics_available(now)
+        self.smoke_until = max(self.smoke_until, float(now) + float(duration))
+        self.backup_sensor_mode = True
+        if not already:
+            self.sensor_failures += 1
+        return not already
+
+    def apply_damage(self, amount: float, now: float) -> bool:
+        """Apply enemy fire damage; returns True if the drone is shot down."""
+        if self.shot_down:
+            return False
+        self.hull_hp = max(0.0, self.hull_hp - max(0.0, float(amount)))
+        self.damage_events += 1
+        self.last_damage_time = float(now)
+        if self.hull_hp <= 0.0:
+            self.shot_down = True
+            self.state = SWARM_STATE_FS_DISARM
+            self.await_arm_release = True
+            self.have_server = False
+            self.server_ctrl = ControlPacket()
+            self.mixer.reset()
+            self.training_target = None
+            self.training_chase = False
+            self.training_sprint = False
+            self.training_assess = False
+            self.payload_run = False
+            return True
+        return False
+
+    def register_collision(self, now: float) -> None:
+        """Short recovery pause after a physical drone-human impact."""
+        self.collision_recover_until = max(self.collision_recover_until,
+                                           float(now) + COLLISION_RECOVER_S)
+        self.training_sprint = False
 
     # --------------------------------------------------------------- pose
     def _read_pose(self) -> None:
@@ -1134,6 +1208,11 @@ class VirtualDrone:
     def render_fpv(self, width: int, height: int, renderer=None):
         if cv2 is None:
             return None
+        if self._now < self.optics_blind_until:
+            return np.full((height, width, 3), 250, dtype=np.uint8)
+        if self._now < self.smoke_until:
+            noise = self.rng.randint(0, 12, (height, width, 3), dtype=np.uint8)
+            return np.clip(90 + noise, 0, 255).astype(np.uint8)
         cam_pos, view, proj = self.fpv_view_proj(width, height)
         try:
             img = p.getCameraImage(
@@ -1163,7 +1242,7 @@ class VirtualDrone:
         det = TargetDetection(frame_width=frame_bgr.shape[1],
                               frame_height=frame_bgr.shape[0],
                               timestamp=now)
-        if cv2 is None or frame_bgr is None:
+        if cv2 is None or frame_bgr is None or not self.optics_available(now):
             self.detection = det
             return det
         if (self.mission.flags & TARGET_CFG_FLAG_ENABLED) == 0:
@@ -1258,7 +1337,7 @@ class VirtualDrone:
         heuristic HSV confidence is used.
         """
         det = WhiteFlagDetection(frame_width=0, frame_height=0, timestamp=now)
-        if cv2 is None or frame_bgr is None:
+        if cv2 is None or frame_bgr is None or not self.optics_available(now):
             self.white_flag = det
             return det
         h, w = frame_bgr.shape[:2]
@@ -1303,6 +1382,11 @@ class VirtualDrone:
         return det
 
     def process_camera_frame(self, frame_bgr, now: float) -> TargetDetection:
+        self._now = float(now)
+        if not self.optics_available(now):
+            self.white_flag = WhiteFlagDetection(timestamp=now)
+            self.detection = TargetDetection(timestamp=now)
+            return self.detection
         self.detect_white_flag(frame_bgr, now)
         return self.detect_target_hsv(frame_bgr, now)
 
@@ -1451,6 +1535,12 @@ class VirtualDrone:
         feats = self._policy_features(dx, dy, yaw_err)
         _v_fwd, _v_right, yaw_sp, pitch_sp, roll_sp = policy_apply(
             self.policy_weights, feats)
+        if self.training_intercept:
+            # Aggressive counter-attack transit: use the trained policy
+            # direction but allow steeper bank/pitch to meet attackers early.
+            pitch_sp = _clamp(pitch_sp * 1.8, -30.0, 30.0)
+            roll_sp = _clamp(roll_sp * 1.8, -30.0, 30.0)
+            yaw_sp = _clamp(yaw_sp * 1.25, -100.0, 100.0)
         throttle_cmd = self._autonomous_altitude_throttle(dt, 500.0)
         return roll_sp, pitch_sp, yaw_sp, throttle_cmd
 
@@ -1531,6 +1621,9 @@ class VirtualDrone:
             return self.policy_guidance_fn(self, dt, target)
         if self._now < self.evading_until:
             return self._evasion_guidance(dt)
+        if self._now < self.collision_recover_until:
+            throttle_cmd = self._autonomous_altitude_throttle(dt, 500.0)
+            return 0.0, 0.0, 0.0, throttle_cmd
         tx, ty, _tz = target
         dx = tx - self.position[0]
         dy = ty - self.position[1]
@@ -1672,6 +1765,11 @@ class VirtualDrone:
         if (now - self.last_tof_time) >= TOF_UPDATE_PERIOD_S:
             self.update_tof(now)
         self._read_pose()
+        if self.shot_down:
+            self.state = SWARM_STATE_FS_DISARM
+            self.await_arm_release = True
+            self.have_server = False
+            self.server_ctrl = ControlPacket()
 
         # Link ages (firmware/fc/main.cpp logic).
         server_age_ms = (now - self.last_server_time) * 1000.0 if self.have_server else 1e9
@@ -2348,6 +2446,17 @@ class VirtualDrone:
         self.evading_until = -1e9
         self.evasion_start = -1e9
         self.evasion_events = 0
+        self.shot_down = False
+        self.hull_hp = DRONE_HULL_HP
+        self.damage_events = 0
+        self.last_damage_time = -1e9
+        self.optics_blind_until = -1e9
+        self.smoke_until = -1e9
+        self.sensor_failures = 0
+        self.backup_sensor_mode = False
+        self.collision_recover_until = -1e9
+        self.training_intercept = False
+        self.shock_cooldown_until = -1e9
         # Keep policy_guidance_fn / weather / mass across resets: a scenario
         # may reuse one body with a new episode seed.
         self._read_pose()
@@ -2504,3 +2613,38 @@ class VirtualDrone:
         self.state_enter_time = now
         self.have_server = False
         self.last_server_time = 0.0
+
+
+def assign_mixed_roles(drone_list, pyro_count: int = 1) -> Dict[int, str]:
+    """Assign all SWARM drone types: ram, pyro, scout and shock.
+
+    With five drones the default mix is 2 ram, 1 pyro, 1 scout, 1 shock.
+    Pyro drones get the pyrotechnic payload installed automatically.
+    """
+    drones = list(drone_list)
+    n = len(drones)
+    if n <= 0:
+        return {}
+    if n == 1:
+        roles = ["ram"]
+    elif n == 2:
+        roles = ["ram", "pyro"]
+    elif n == 3:
+        roles = ["ram", "pyro", "scout"]
+    else:
+        roles = ["ram", "pyro", "scout", "shock"] + ["ram"] * (n - 4)
+    want_pyro = max(0, min(n, int(pyro_count)))
+    have_pyro = roles.count("pyro")
+    if want_pyro > have_pyro:
+        for i in range(n):
+            if want_pyro <= roles.count("pyro"):
+                break
+            if roles[i] == "ram":
+                roles[i] = "pyro"
+    assigned: Dict[int, str] = {}
+    for drone, role in zip(drones, roles):
+        drone.swarm_role = role
+        if role == "pyro" and hasattr(drone, "install_pyro_payload"):
+            drone.install_pyro_payload()
+        assigned[int(getattr(drone, "drone_id", len(assigned) + 1))] = role
+    return assigned

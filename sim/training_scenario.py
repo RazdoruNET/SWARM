@@ -26,6 +26,7 @@ import pybullet as p
 
 from cqb_tactics import (
     CqbPlanner,
+    CqbWaypoint,
     advance_waypoints,
     apply_waypoint,
 )
@@ -71,6 +72,24 @@ GUN_SUPPRESS_NEAR_M = 1.6
 GUN_TRACK_TAU_S = 0.42
 GUN_OBS_DELAY_S = 0.65
 TRACER_LIFE_S = 0.16
+
+# Realistic physical collision / special-forces tactics.
+STAGGER_TIME_S = 0.9
+STAGGER_SPEED_MPS = 1.9
+STAGGER_DECEL_MPS2 = 2.2
+SHOCK_RANGE_M = 1.6
+SHOCK_STUN_S = 1.7
+SHOCK_COOLDOWN_S = 1.5
+FLASH_RANGE_M = 7.0
+FLASH_RADIUS_M = 4.2
+FLASH_DURATION_S = 2.8
+FLASH_COOLDOWN_S = 7.5
+SMOKE_RANGE_M = 9.5
+SMOKE_RADIUS_M = 3.8
+SMOKE_DURATION_S = 6.0
+SMOKE_COOLDOWN_S = 10.0
+TACTIC_BOUND_PERIOD_S = 1.6
+TACTIC_HOLD_FRACTION = 0.22
 
 
 def _wrap_angle(angle: float) -> float:
@@ -130,6 +149,18 @@ class Mannequin:
     track_time: float = 0.0
     track_hist: List[Tuple[float, Tuple[float, float, float],
                            Tuple[float, float, float]]] = field(default_factory=list)
+    stagger_until: float = 0.0
+    stagger_vx: float = 0.0
+    stagger_vy: float = 0.0
+    stagger_repath: bool = False
+    shock_until: float = 0.0
+    mothership_kill_done: bool = False
+    flash_left: int = 0
+    smoke_left: int = 0
+    flash_cooldown: float = 0.0
+    smoke_cooldown: float = 0.0
+    cover_until: float = 0.0
+    bound_offset: float = 0.0
 
 
 class TrainingScenario:
@@ -185,6 +216,20 @@ class TrainingScenario:
         self.last_breach_time = -1e9
         self.last_hit_text = ""
         self.last_white_flag_text = ""
+        # Mothership / attrition / electronic-warfare counters.
+        self.mothership_alive = True
+        self.mothership_destroyed = False
+        self.mothership_destroy_time = 0.0
+        self.mothership_body_ids: List[int] = []
+        self.mothership_wreck_ids: List[int] = []
+        self.drone_losses = 0
+        self.shock_zaps = 0
+        self.flashbangs = 0
+        self.smokes = 0
+        self.drone_blinds = 0
+        self.stagger_events = 0
+        self._effects: List[Tuple[int, float]] = []
+        self._smoke_clouds: List[dict] = []
 
         count = max(1, min(12, int(count)))
         armed_count = max(1, int(round(count * max(0.0, min(1.0, armed_ratio)))))
@@ -237,6 +282,11 @@ class TrainingScenario:
             )
             if armed_flags[i]:
                 mq.weapon_body_id = self._create_weapon_body(cx, cy, 0.0)
+                mq.flash_left = 1
+                mq.smoke_left = 1
+                mq.flash_cooldown = 1.0 + 0.55 * i
+                mq.smoke_cooldown = 2.5 + 0.7 * i
+                mq.bound_offset = (i * 0.37) % TACTIC_BOUND_PERIOD_S
             mq.flag_body_id = self._create_flag_body()
             self._sync_accessories(mq)
             if self.assault:
