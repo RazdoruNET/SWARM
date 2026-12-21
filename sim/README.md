@@ -470,13 +470,31 @@ drones are not heard. Status reports `heard=` / `investigating=`.
 
 **Enemy electronic warfare (`flashbangs`, `smokes`).** Squad members carry a
 limited number of grenades (one flashbang per three armed men, one smoke per
-four). A flashbang blinds nearby drones for 2.8 s; a smoke cloud obscures
-optics for 6 s. During either effect `optics_available()` is false, FPV
-frames are white/noisy and HSV/white-flag detection is disabled, while the
-drone automatically falls back to ToF/IMU/local navigation
+four). A flashbang is now a **real thrown projectile**: it leaves the
+thrower's hand, flies ballistically under gravity, bounces/rolls, and
+detonates after a 1.05 s fuse (or on contact with a drone). The explosion has
+a bright flash volume plus a blast impulse within 4.2 m that physically kicks
+the copter (`VirtualDrone.apply_blast`: velocity change up to ~3 m/s with spin
+and a short recovery pause, small damage inside 1.8 m). A smoke cloud obscures
+optics for 6 s. During either effect `optics_available()` is false, FPV frames
+are white/noisy and HSV/white-flag detection is disabled, while the drone
+automatically falls back to ToF/IMU/local navigation
 (`backup_sensors_active()`, `sensor_failures`, resilience status
-`sensors_ok["optical"]=False`). Effects expire automatically and optics
-recover. Status/CSV report `flashbangs`, `smokes` and blinded-drone counts.
+`sensors_ok["optical"]=False`). The drone also runs an **anti-flash
+countermeasure** with a 7 s cooldown that shortens its own blind window by
+55 % (`flash_countermeasures`), and while blinded it keeps attacking via
+**electromagnetic + swarm sensing**: `SwarmMind._em_detect` hears robot-dog
+motor/controller emissions (strong) and human metal weapon signatures
+(weaker) through smoke/darkness/walls, shares those contacts over the radio
+mesh, and assigns targets without needing local optics. Effects expire
+automatically and optics recover. Status/CSV report `flashbangs`,
+`flash_explosions`/`booms`, `flash_pushes`/`push`,
+`flash_countermeasures`/`cm`, `smokes` and blinded-drone counts. The same
+fallback is implemented on the real hardware path: CAM detects sensor
+whiteout (`frameIsFlashBlinded`), locks exposure/gain (`setAntiFlash`),
+signals `CTRL_FLAG_OPTICAL_BLIND`, and FC continues counter-attack using
+shared swarm target / radar / magnetic bearing (`[FC] optical blind ->
+continue counterattack with EM bearing + swarm relay`).
 
 **Air defence / ПВО (`--pvo`).** A separate scenario: an AA/SAM complex next
 to the defended core (blue marker in the launch room) detects waves of enemy

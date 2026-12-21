@@ -2470,8 +2470,10 @@ class TrainingScenario:
                      f"shots={self.gun_shots} gun_hits={self.gun_hits} "
                      f"evades={self.evasions} losses={self.drone_losses}")
         if self.flashbangs or self.smokes or self.shock_zaps:
-            text += (f" flash={self.flashbangs} smoke={self.smokes} "
-                     f"blinded={self.drone_blinds} shock={self.shock_zaps}")
+            text += (f" flash={self.flashbangs} booms={self.flash_explosions} "
+                     f"push={self.flash_pushes} cm={self.flash_countermeasures} "
+                     f"smoke={self.smokes} blinded={self.drone_blinds} "
+                     f"shock={self.shock_zaps}")
         if self.hearing_contacts:
             heard = sum(1 for m in self.mannequins if m.investigating)
             text += f" heard={self.hearing_contacts} investigating={heard}"

@@ -1155,39 +1155,6 @@ static void fcTaskLoop(void *arg) {
                                          throttle_cmd, angle_mode);
                 }
 
-                /* Optical flash mitigation: never stop the attack when the
-                 * camera is blinded.  Keep the swarm/radar target if one is
-                 * available; otherwise steer onto the electromagnetic bearing
-                 * (onboard magnetic detector / Perimeter) or last attack
-                 * heading until the optics recover. */
-                if (target_found_flag && !(optical_blind && !radar_fresh &&
-                                           !shared_target)) {
-                    g_last_target_ms = now;
-                    g_last_attack_yaw_dps = yaw_sp;
-                }
-                if (optical_blind && !radar_fresh && !shared_target &&
-                    !local_target) {
-                    if (em_target_valid) {
-                        const float bearing_deg =
-                            (float)mag_snap.bearing_deg_x10 * 0.1f;
-                        yaw_sp = clampT(bearing_deg * 2.2f, -120.0f, 120.0f);
-                        roll_sp = 0.0f;
-                        pitch_sp = fminf(pitch_sp, -5.0f);
-                        if (throttle_cmd < 490u) throttle_cmd = 490u;
-                        target_found_flag = true;
-                        g_target_found = true;
-                        g_last_target_ms = now;
-                        g_last_attack_yaw_dps = yaw_sp;
-                    } else if ((uint32_t)(now - g_last_target_ms) <= 3500u) {
-                        yaw_sp = g_last_attack_yaw_dps;
-                        roll_sp = 0.0f;
-                        pitch_sp = fminf(pitch_sp, -4.0f);
-                        if (throttle_cmd < 490u) throttle_cmd = 490u;
-                        target_found_flag = true;
-                        g_target_found = true;
-                    }
-                }
-
                 if (!bumper.stale) {
                     if (angle_mode) {
                         roll_sp += bumper.roll_cdeg / 100.0f;
@@ -1426,6 +1393,41 @@ static void fcTaskLoop(void *arg) {
                         if (shared_target) {
                             target_found_flag = true;
                         }
+                    }
+                }
+
+                /* Optical flash mitigation: never stop the attack when the
+                 * camera is blinded.  Keep the swarm/radar target if one is
+                 * available; otherwise steer onto the electromagnetic bearing
+                 * (onboard magnetic detector / Perimeter) or the last attack
+                 * heading until the optics recover. */
+                if (target_found_flag && !(optical_blind && !radar_fresh &&
+                                           !shared_target)) {
+                    g_last_target_ms = now;
+                    g_last_attack_yaw_dps = yaw_sp;
+                }
+                if (optical_blind && !radar_fresh && !shared_target &&
+                    !local_target) {
+                    if (em_target_valid) {
+                        float yaw_cmd =
+                            (float)mag_snap.bearing_deg_x10 * 0.1f * 2.2f;
+                        if (yaw_cmd > 120.0f) yaw_cmd = 120.0f;
+                        if (yaw_cmd < -120.0f) yaw_cmd = -120.0f;
+                        yaw_sp = yaw_cmd;
+                        roll_sp = 0.0f;
+                        pitch_sp = fminf(pitch_sp, -5.0f);
+                        if (throttle_cmd < 490u) throttle_cmd = 490u;
+                        target_found_flag = true;
+                        g_target_found = true;
+                        g_last_target_ms = now;
+                        g_last_attack_yaw_dps = yaw_sp;
+                    } else if ((uint32_t)(now - g_last_target_ms) <= 3500u) {
+                        yaw_sp = g_last_attack_yaw_dps;
+                        roll_sp = 0.0f;
+                        pitch_sp = fminf(pitch_sp, -4.0f);
+                        if (throttle_cmd < 490u) throttle_cmd = 490u;
+                        target_found_flag = true;
+                        g_target_found = true;
                     }
                 }
 
