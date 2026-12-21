@@ -90,7 +90,7 @@ location every `--location-seconds` (default **1800 s = 30 min**):
 4. `assault_payload` — assault with the pyrotechnic toss payload;
 5. `hunt_guided` — patrol/hunt vs armed mannequins (guided);
 6. `hunt_autonomous` — patrol/hunt in dead-hand mode;
-7. `pvo` — PVO air-defence benchmark (turret vs kamikaze waves, no policy);
+7. `pvo` — PVO air-defence **CEM training** of 8 turret/interceptor parameters (`lead_gain`, `pitch_lead_gain`, `align_cone_deg`, `reload_s`, `missile_speed`, `missile_turn_dps`, `fuse_radius_m`, `turret_priority_weight`) vs kamikaze waves; saves `checkpoint_pvo.npz` / `policy_pvo.npz`;
 8. `solo_pvo_onboard` — one drone PVO vs fibre-optic/short-range attackers using onboard mag + vision + acoustic; **ramming only** (no pyro/shock), contact radius 0.48 m;
 9. `solo_pvo_perimeter` — the same with joint Perimeter multi-post magnetic fixes, ramming only;
 10. `mag_detector` — CEM training of onboard/perimeter detector thresholds (`models/mag_tuned.json`);

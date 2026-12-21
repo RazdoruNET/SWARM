@@ -275,6 +275,40 @@ class TrainingCycleExtensionTests(unittest.TestCase):
             self.assertGreaterEqual(int(loc.get("robot_dogs", 0)), 1,
                                     loc["name"])
 
+    def test_pvo_tuning_is_trainable_and_stage_writes_policy(self):
+        from air_defense import PvoScenario, PVO_TUNING_DEFAULT, PVO_TUNING_HIGH
+        import train_all_cycle
+
+        client = p.connect(p.DIRECT)
+        try:
+            from maze_builder import MazeBuilder
+            maze = MazeBuilder(client).build("apartment", seed=11, scale=1.0)
+            tuned = list(PVO_TUNING_DEFAULT)
+            tuned[4] = 24.0
+            pvo = PvoScenario(client, maze, tuning=tuned)
+            self.assertAlmostEqual(pvo.missile_speed, 24.0, places=3)
+            self.assertLessEqual(pvo.fuse_radius_m, PVO_TUNING_HIGH[6])
+        finally:
+            p.disconnect(physicsClientId=client)
+
+        spec = [s for s in train_all_cycle.SCENARIOS if s.key == "pvo"][0]
+        cond = dict([c for c in train_all_cycle.LOCATIONS
+                     if c["name"] == "apartment"][0])
+        cond["pvo_seconds"] = 8.0
+        args = SimpleNamespace(seed=31, population=2, elites=1,
+                               pvo_enemies=2, episode_seconds=1.0)
+        with tempfile.TemporaryDirectory() as td:
+            md = Path(td)
+            res = train_all_cycle.run_pvo_stage(
+                spec, cond, args, lambda: 0.0, md)
+            self.assertIsNotNone(res)
+            self.assertEqual(int(res["row"]["generation"]), 1)
+            self.assertIn("train_best", res["row"])
+            self.assertTrue((md / "cycle" / "checkpoint_pvo.npz").exists())
+            self.assertTrue((md / "cycle" / "policy_pvo.npz").exists())
+            ck = np.load(str(md / "cycle" / "checkpoint_pvo.npz"))
+            self.assertEqual(ck["policy_weights"].shape[0], 8)
+
     def test_profile_checkpoints_roundtrip(self):
         with tempfile.TemporaryDirectory() as td:
             md = Path(td)
