@@ -326,6 +326,25 @@ class TrainingCycleExtensionTests(unittest.TestCase):
                                  train_all_cycle.profile_shape(profile))
                 self.assertEqual(ckpt["generation"], 3)
 
+    def test_checkpoint_outside_trust_region_resets_to_prior(self):
+        with tempfile.TemporaryDirectory() as td:
+            bad = np.full((3, 10), 39.0)
+            bad[2, :] = 260.0
+            path = Path(td) / "checkpoint_combat.npz"
+            train_all_cycle.save_npz_atomic(
+                path, mean=bad, sigma=np.ones((3, 10)),
+                generation=np.array(5), best_weights=bad,
+                best_reward=np.array(100.0), policy_weights=bad,
+                policy_val_reward=np.array(10.0))
+            ckpt = train_all_cycle.load_scenario_checkpoint(path, "combat")
+            self.assertIsNotNone(ckpt)
+            self.assertEqual(ckpt["generation"], 5)
+            self.assertTrue(np.allclose(
+                ckpt["policy_weights"],
+                train_all_cycle.default_profile_weights("combat")))
+            self.assertTrue(
+                train_all_cycle.combat_weights_in_trust_region(ckpt["mean"]))
+
     def test_history_migration_adds_new_fields(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "history.csv"

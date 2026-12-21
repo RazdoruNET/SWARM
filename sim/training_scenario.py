@@ -1540,7 +1540,9 @@ class TrainingScenario:
         self.suppressed_events += 1
         if not self.evade_enabled:
             return
-        if hasattr(drone, "trigger_evasion") and drone.trigger_evasion(sim_now):
+        if (hasattr(drone, "trigger_evasion") and
+                drone.trigger_evasion(
+                    sim_now, source_xy=(float(mq.x), float(mq.y)))):
             self.evasions += 1
             print(f"[FIRE] d{drone.drone_id} detects gunfire from mannequin "
                   f"#{mq.mannequin_id} -> EVASIVE MANOEUVRE", flush=True)

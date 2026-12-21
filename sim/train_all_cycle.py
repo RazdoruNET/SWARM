@@ -858,10 +858,15 @@ def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
         return clip_profile_weights(W, profile)
     prior = _clip(default_profile_weights(profile))
     sigma_floor = 0.15
-    sigma_cap = np.maximum(sigma_floor, default_profile_sigma(profile))
+    if profile == "combat":
+        sigma_cap = np.maximum(sigma_floor, default_profile_sigma(profile))
+    else:
+        sigma_cap = None
     mean = _clip(ckpt["mean"])
-    sigma = np.clip(np.asarray(ckpt["sigma"], dtype=np.float64).reshape(shape),
-                    sigma_floor, sigma_cap)
+    sigma = np.asarray(ckpt["sigma"], dtype=np.float64).reshape(shape)
+    sigma = np.maximum(sigma_floor, sigma)
+    if sigma_cap is not None:
+        sigma = np.minimum(sigma, sigma_cap)
     best_reward = float(ckpt["best_reward"])
     best_weights = _clip(ckpt["best_weights"])
     policy_weights = _clip(ckpt["policy_weights"])
@@ -915,8 +920,10 @@ def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
     mean = _clip(elite_weights.mean(axis=0))
     # Smoothing CEM update: the old `std + 0.6*sigma` grew by ~1.6x per
     # generation and pushed every weight to the clipping bounds.
-    sigma = np.clip(0.7 * elite_weights.std(axis=0) + 0.3 * sigma,
-                    sigma_floor, sigma_cap)
+    sigma = np.maximum(
+        sigma_floor, 0.7 * elite_weights.std(axis=0) + 0.3 * sigma)
+    if sigma_cap is not None:
+        sigma = np.minimum(sigma, sigma_cap)
     best_stats = results[order[0]]
     mean_reward = sum(r["reward"] for r in results) / max(1, len(results))
 

@@ -273,6 +273,48 @@ class CombatRealismTests(unittest.TestCase):
         assignment = mind._assign({1: drone}, 1.0)
         self.assertEqual(assignment.get(1), mq.mannequin_id)
 
+    def test_unstable_policy_weights_fall_back_to_heuristic(self):
+        import numpy as np
+        from policy_runtime import combat_weights_in_trust_region
+        from train_policy import default_policy_weights
+
+        drone = VirtualDrone(1, self.client, (0.0, 0.0, 0.55))
+        drone._read_pose()
+        bad = np.full((3, 10), 39.0)
+        bad[2, :] = 260.0
+        self.assertFalse(combat_weights_in_trust_region(bad))
+        self.assertTrue(combat_weights_in_trust_region(default_policy_weights()))
+        drone.policy_weights = bad
+        roll, pitch, yaw, throttle = drone._training_guidance(
+            0.01, (1.0, 0.0, 0.55))
+        for value in (roll, pitch, yaw, throttle):
+            self.assertTrue(math.isfinite(value))
+        self.assertTrue(drone._unstable_policy_reported)
+
+    def test_collision_impact_damps_spin(self):
+        drone = VirtualDrone(1, self.client, (0.0, 0.0, 0.55))
+        p.resetBaseVelocity(drone.body_id, (0.0, 0.0, 0.0),
+                            (0.0, 0.0, 5.0), physicsClientId=self.client)
+        drone.register_collision(1.0)
+        _lin, ang = p.getBaseVelocity(drone.body_id,
+                                      physicsClientId=self.client)
+        self.assertLess(abs(ang[2]), 2.0)
+        self.assertFalse(drone.training_sprint)
+
+    def test_hunt_uses_direct_intercept_not_room_sweep(self):
+        maze = self._maze()
+        sc = self._scenario(maze=maze, count=2, assault=False,
+                            shooters=0, robot_dogs=0)
+        spawn = maze.spawn_positions(1)[0]
+        drone = VirtualDrone(1, self.client, spawn)
+        drone.force_autonomous(0.0)
+        sc.guide_drone(drone, 0.0)
+        state = sc._guidance.get(1)
+        self.assertIsNotNone(state)
+        self.assertEqual(state.get("cqb_tactic"), "intercept")
+        self.assertTrue(all(w.tactic == "intercept"
+                            for w in state.get("waypoints", [])))
+
     def test_robot_dogs_are_armed_automatic_and_never_surrender(self):
         sc = self._scenario(robot_dogs=2)
         dogs = [m for m in sc.mannequins if m.is_robot]

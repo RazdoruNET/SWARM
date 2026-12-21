@@ -713,6 +713,7 @@ class VirtualDrone:
         # Fire-suppression evasion state.
         self.evading_until = -1e9
         self.evasion_start = -1e9
+        self.evasion_source: Optional[Tuple[float, float]] = None
         self.evasion_events = 0
         self._now = 0.0
         self.policy_weights = None       # learned linear defense policy (3 x 10)
@@ -998,6 +999,16 @@ class VirtualDrone:
         self.collision_recover_until = max(self.collision_recover_until,
                                            float(now) + COLLISION_RECOVER_S)
         self.training_sprint = False
+        if not self.shot_down:
+            try:
+                lin, ang = p.getBaseVelocity(
+                    self.body_id, physicsClientId=self.client)
+                p.resetBaseVelocity(
+                    self.body_id, lin,
+                    (ang[0] * 0.1, ang[1] * 0.1, ang[2] * 0.35),
+                    physicsClientId=self.client)
+            except Exception:
+                pass
 
     # --------------------------------------------------------------- pose
     def _read_pose(self) -> None:
@@ -1617,31 +1628,57 @@ class VirtualDrone:
         return roll_sp, pitch_sp, yaw_sp, throttle_cmd
 
     def _evasion_guidance(self, dt: float) -> Tuple[float, float, float, float]:
-        """Unpredictable jinking while under fire: alt, heading, speed change."""
+        """Weaving jink away from incoming fire: breaks the shooter's lead."""
         t = self._now - self.evasion_start
         seed = 0.7 * self.drone_id
         tau2 = 2.0 * math.pi
-        # Square-ish lateral/vertical jinks at ~0.5-0.9 Hz (the rate limit
-        # turns the tanh edges into fast bank reversals) so the airframe
-        # really moves sideways/up-down and breaks the shooter's lead.
-        roll_sp = 34.0 * math.tanh(4.0 * math.sin(tau2 * 0.85 * t + seed))
-        pitch_sp = (-6.0 + 18.0 * math.tanh(
-            4.0 * math.sin(tau2 * 0.65 * t + seed * 0.7 + 1.0)))
-        yaw_sp = 90.0 * math.tanh(3.0 * math.sin(tau2 * 0.50 * t + seed + 2.0))
-        alt_mm = 800.0 + 300.0 * math.tanh(
+        alt_mm = 680.0 + 220.0 * math.tanh(
             3.0 * math.sin(tau2 * 0.75 * t + 1.1 + seed))
         throttle_cmd = self._autonomous_altitude_throttle(dt, alt_mm)
-        return (_clamp(roll_sp, -36.0, 36.0),
-                _clamp(pitch_sp, -26.0, 26.0),
-                _clamp(yaw_sp, -140.0, 140.0),
+        source = self.evasion_source
+        if source is not None:
+            ax = self.position[0] - float(source[0])
+            ay = self.position[1] - float(source[1])
+            n = math.hypot(ax, ay)
+            if n > 0.15:
+                ax /= n
+                ay /= n
+                # Weave ±~50° around the escape vector so the gunner's
+                # delayed lead keeps missing while the drone still clearly
+                # moves away instead of drifting in a random circle.
+                jink = (0.85 * math.sin(tau2 * 0.70 * t + seed) +
+                        0.25 * math.sin(tau2 * 1.35 * t + seed * 1.7))
+                ang = math.atan2(ay, ax) + jink
+                mx, my = math.cos(ang), math.sin(ang)
+                speed = 1.25 + 0.25 * math.tanh(
+                    3.0 * math.sin(tau2 * 0.90 * t + seed))
+                yaw_des = math.degrees(math.atan2(-my, mx))
+                yaw_err = _wrap_deg(yaw_des - self.yaw_cw_deg)
+                v_fwd = speed * (mx * self.forward[0] + my * self.forward[1])
+                v_right = -speed * (mx * self.left[0] + my * self.left[1])
+                pitch_sp = _clamp(-v_fwd * 10.0, -18.0, 18.0)
+                roll_sp = _clamp(v_right * 10.0, -24.0, 24.0)
+                yaw_sp = _clamp(yaw_err * 2.5, -90.0, 90.0)
+                return roll_sp, pitch_sp, yaw_sp, throttle_cmd
+        roll_sp = 22.0 * math.tanh(4.0 * math.sin(tau2 * 0.85 * t + seed))
+        pitch_sp = (-4.0 + 11.0 * math.tanh(
+            4.0 * math.sin(tau2 * 0.65 * t + seed * 0.7 + 1.0)))
+        yaw_sp = 70.0 * math.tanh(3.0 * math.sin(tau2 * 0.50 * t + seed + 2.0))
+        return (_clamp(roll_sp, -24.0, 24.0),
+                _clamp(pitch_sp, -18.0, 18.0),
+                _clamp(yaw_sp, -100.0, 100.0),
                 throttle_cmd)
 
     def trigger_evasion(self, now: float,
-                        duration: float = EVASION_DURATION_S) -> bool:
+                        duration: float = EVASION_DURATION_S,
+                        source_xy: Optional[Tuple[float, float]] = None) -> bool:
         """Start/refresh evasive manoeuvring after incoming fire detection."""
         fresh = now >= self.evading_until - 0.05
         if fresh:
             self.evasion_start = now
+            self.evasion_source = (
+                (float(source_xy[0]), float(source_xy[1]))
+                if source_xy is not None else None)
         self.evading_until = max(self.evading_until, now + duration)
         return fresh
 
@@ -2442,6 +2479,7 @@ class VirtualDrone:
     # --------------------------------------------------------------- contacts
     def update_contacts(self, maze, now: float) -> None:
         touching = False
+        contact_impulse = False
         try:
             contacts = p.getContactPoints(bodyA=self.body_id, physicsClientId=self.client)
         except Exception:
@@ -2450,28 +2488,28 @@ class VirtualDrone:
             other = cp[2]
             if other == self.body_id:
                 continue
-            if other in maze.wall_ids or other in maze.obstacle_ids:
-                if cp[9] > 0.0:
+            if cp[9] > 0.0:
+                contact_impulse = True
+                if other in maze.wall_ids or other in maze.obstacle_ids:
                     touching = True
-                    break
         self.touching_wall = touching
+        if not self.shot_down and contact_impulse:
+            # Duct guards / bumpers absorb the impact: bleed off the collision
+            # spin instead of letting the airframe tumble upside down and get
+            # stuck on the floor (which looked like a lost drone).
+            try:
+                lin, ang = p.getBaseVelocity(
+                    self.body_id, physicsClientId=self.client)
+                p.resetBaseVelocity(
+                    self.body_id, lin,
+                    (ang[0] * 0.1, ang[1] * 0.1, ang[2] * 0.35),
+                    physicsClientId=self.client)
+            except Exception:
+                pass
         if touching:
             if not self._touching_wall and (now - self._last_wall_touch_time) > 0.25:
                 self.wall_touches += 1
                 self._last_wall_touch_time = now
-            if not self.shot_down:
-                # Duct guards absorb the impact: bleed off the collision spin
-                # so a wall scrape does not flip the airframe upside down and
-                # leave it permanently stuck on the floor.
-                try:
-                    lin, ang = p.getBaseVelocity(
-                        self.body_id, physicsClientId=self.client)
-                    p.resetBaseVelocity(
-                        self.body_id, lin,
-                        (ang[0] * 0.2, ang[1] * 0.2, ang[2] * 0.6),
-                        physicsClientId=self.client)
-                except Exception:
-                    pass
         self._touching_wall = touching
 
     # ---------------------------------------------------------------- reset
@@ -2535,6 +2573,7 @@ class VirtualDrone:
         self.payload_release_time = -1e9
         self.evading_until = -1e9
         self.evasion_start = -1e9
+        self.evasion_source: Optional[Tuple[float, float]] = None
         self.evasion_events = 0
         self.shot_down = False
         self.hull_hp = DRONE_HULL_HP

@@ -730,6 +730,7 @@ def _record_combat(client: int, renderer: int, spec: ScenarioSpec,
         _hud_combat)
     fallback_engaged = (spec.regime != "guided")
     t = 0.0
+    next_fpv = 0.0
     try:
         while t < duration:
             t += PHYSICS_DT
@@ -763,6 +764,18 @@ def _record_combat(client: int, renderer: int, spec: ScenarioSpec,
                     sc.check_hits(d, t)
                     d.update_contacts(maze, t)
             sc.update_pyro(t, drones)
+            if t >= next_fpv:
+                for d in drones:
+                    if (getattr(d, "shot_down", False) or
+                            not d.optics_available(t)):
+                        continue
+                    if d.training_assess and not d.white_flag.found:
+                        frame = d.render_fpv(320, 240,
+                                             renderer=p.ER_TINY_RENDERER)
+                        if frame is not None:
+                            d.process_camera_frame(frame, t)
+                            sc.observe_white_flag(d, t)
+                            next_fpv = t + 0.2
             pump(t, client, {
                 "kind": "combat", "maze": maze, "sc": sc,
                 "drones": drones, "weather": weather.name, "_t": t,

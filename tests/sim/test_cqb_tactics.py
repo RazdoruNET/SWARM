@@ -162,6 +162,19 @@ class EntryTacticTests(unittest.TestCase):
         self.assertIn("corner", tactics)
         self.assertNotIn("buttonhook", tactics)
 
+    def test_route_does_not_revisit_start_cell_centre(self):
+        maze = FakeMaze(4, 4, cell_size=1.7)
+        cells = {(r, c) for r in range(4) for c in range(4)}
+        planner = CqbPlanner(maze, cells)
+        planner.register_drone(1)
+        start = maze.cell_center(1, 1)
+        drone = FakeDrone(1, start)
+        order = planner.route_order(1, drone, (3, 3), 1.0, contacts=[])
+        self.assertTrue(order.waypoints)
+        first = order.waypoints[0]
+        self.assertGreater(
+            math.hypot(first.x - start[0], first.y - start[1]), 0.3)
+
     def test_breach_hold_on_hot_room(self):
         maze = maze_with_single_door_room()
         cells = {(r, c) for r in range(maze.rows) for c in range(maze.cols)}
