@@ -1168,6 +1168,10 @@ def run_simulation(args: argparse.Namespace) -> int:
             if record_writer is not None and now >= next_record:
                 next_record = now + 1.0 / rec_fps
                 try:
+                    # Match the GUI observer view: top-down recording needs
+                    # the indoor ceiling visual hidden so it does not block
+                    # the camera.
+                    maze.set_ceiling_visible(camera_mode != "top")
                     rec_drone = drones[selected_id]
                     target, dist, yaw, pitch, fov = _camera_pose(
                         camera_mode, rec_drone, maze, args.camera_distance)
@@ -1204,7 +1208,7 @@ def run_simulation(args: argparse.Namespace) -> int:
                     # target fps so the video keeps real-time pacing.
                     elapsed = max(0.0, now - last_rec_wall)
                     last_rec_wall = now
-                    copies = int(max(1, min(6, round(elapsed * rec_fps))))
+                    copies = int(max(1, min(60, round(elapsed * rec_fps))))
                     for _ in range(copies):
                         record_writer.write(frame)
                     recorded_frames += copies
