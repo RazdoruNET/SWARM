@@ -873,7 +873,7 @@ class PerimeterMagNetwork:
         self.fixes = 0
         self.false_alerts = 0
         self._last_alert_ids: set = set()
-        self._smooth: Dict[int, Tuple[float, float, float]] = {}
+        self._smooth: Dict[int, Tuple[float, float, float, float, float]] = {}
 
     def reset(self) -> None:
         for node in self.nodes:
@@ -1094,20 +1094,39 @@ class PerimeterMagNetwork:
                 fix.error_m = math.hypot(nearest.x - fix.x,
                                          nearest.y - fix.y)
             if fix.residual_m <= 4.0:
-                # Light temporal smoothing per frequency cluster: the posts
-                # emit fixes at 8-16 Hz while the target moves smoothly.
+                # Alpha-beta tracking filter compensates the 0.5-0.8 s
+                # spectral/tracker pipeline latency while the target moves.
                 key = int(round(fix.freq_hz / 25.0))
                 prev = self._smooth.get(key)
-                if prev is not None and now_s - prev[2] <= 0.6:
-                    a = 0.45
-                    fix.x = a * fix.x + (1.0 - a) * prev[0]
-                    fix.y = a * fix.y + (1.0 - a) * prev[1]
-                    if matches:
-                        nearest = min(matches, key=lambda s: math.hypot(
-                            s.x - fix.x, s.y - fix.y))
-                        fix.error_m = math.hypot(nearest.x - fix.x,
-                                                 nearest.y - fix.y)
-                self._smooth[key] = (fix.x, fix.y, now_s)
+                dt_f = (now_s - prev[2]) if prev is not None else 0.0
+                if prev is not None and 0.0 < dt_f <= 0.8:
+                    px = prev[0] + prev[3] * dt_f
+                    py = prev[1] + prev[4] * dt_f
+                    rx = fix.x - px
+                    ry = fix.y - py
+                    alpha = 0.58
+                    beta = 0.22
+                    fix.x = px + alpha * rx
+                    fix.y = py + alpha * ry
+                    vx = prev[3] + beta * rx / dt_f
+                    vy = prev[4] + beta * ry / dt_f
+                    # Clamp speed to plausible UAV values.
+                    spd = math.hypot(vx, vy)
+                    if spd > 12.0:
+                        vx *= 12.0 / spd
+                        vy *= 12.0 / spd
+                    self._smooth[key] = (fix.x, fix.y, now_s, vx, vy)
+                    # Extrapolate over the spectral/tracker pipeline delay
+                    # (hann/hop window + confirmation + amplitude EMA).
+                    fix.x += vx * 0.30
+                    fix.y += vy * 0.30
+                else:
+                    self._smooth[key] = (fix.x, fix.y, now_s, 0.0, 0.0)
+                if matches:
+                    nearest = min(matches, key=lambda s: math.hypot(
+                        s.x - fix.x, s.y - fix.y))
+                    fix.error_m = math.hypot(nearest.x - fix.x,
+                                             nearest.y - fix.y)
                 fixes.append(fix)
                 consumed |= cluster_ids
         # Could not consume a cluster (e.g. bad residual): let other

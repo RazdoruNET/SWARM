@@ -591,6 +591,7 @@ def run_evasion_melee_episode(spec, weights, cond: dict, swarm_cfg=None, *,
         attacks = 0
         hits_by_kind: Dict[str, int] = {}
         dodges_by_kind: Dict[str, int] = {}
+        kinds_seen: set = set()
         while t < duration:
             if stop_check is not None and stop_check():
                 return None
@@ -657,6 +658,7 @@ def run_evasion_melee_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                             kind=a.kind, x=sx, y=sy, z=sz,
                             vx=vx, vy=vy, vz=vz, body_id=body, born=t))
                         attacks += 1
+                        kinds_seen.add(a.kind)
                         a.state = "recover"
                         a.state_until = t + 1.0
                         a.active_kind = "human"
@@ -674,6 +676,7 @@ def run_evasion_melee_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                         hit = (dist_h <= reach and zlo <= dz <= zhi and
                                in_arc)
                         attacks += 1
+                        kinds_seen.add(a.kind)
                         if hit:
                             hits += 1
                             hits_by_kind[a.kind] = hits_by_kind.get(a.kind, 0) + 1
@@ -794,6 +797,7 @@ def run_evasion_melee_episode(spec, weights, cond: dict, swarm_cfg=None, *,
             "evade_hits": float(hits),
             "evade_dodges": float(dodges),
             "evade_attacks": float(attacks),
+            "evade_types": float(len(kinds_seen)),
             "sensor_mag_obs": float(suite.fusion.magnetic_observations),
             "sensor_vis_obs": float(suite.fusion.visual_observations),
             "sensor_audio_obs": float(suite.fusion.acoustic_observations),

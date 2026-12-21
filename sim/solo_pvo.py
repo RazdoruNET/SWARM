@@ -46,7 +46,7 @@ ENEMY_TYPES = (
     ("drone_short", 2.7, 2710.0, 1.0),
 )
 PERIMETER_PERIOD_S = 0.08
-PERIMETER_NODE_COUNT = 4
+PERIMETER_NODE_COUNT = 6
 
 
 @dataclass
@@ -129,21 +129,27 @@ def _place_enemy(e: SoloEnemy, maze, spawn_cell: Tuple[int, int]) -> None:
 
 def _perimeter_node_positions(maze) -> List[Tuple[float, float, float]]:
     ax, ay = maze.start_center
-    radius = max(3.0, min(8.0, min(maze.width, maze.height) * 0.28))
-    # Deliberately irregular post geometry avoids the mirror-ghost ambiguity
-    # of a perfectly symmetric square constellation in amplitude-only fixes.
-    angles = (0.25, 1.42, 2.86, 4.37)
-    radii = (1.02, 0.84, 1.16, 0.92)
-    heights = (1.15, 1.32, 1.08, 1.26)
-    nodes = []
-    for ang, rk, h in zip(angles, radii, heights):
-        x = ax + math.cos(ang) * radius * rk
-        y = ay + math.sin(ang) * radius * rk
-        x = max(maze.x0 + 0.35, min(maze.x1 - 0.35, x))
-        y = max(maze.y0 + 0.35, min(maze.y1 - 0.35, y))
+    cx, cy = 0.5 * (maze.x0 + maze.x1), 0.5 * (maze.y0 + maze.y1)
+    base = math.atan2(cy - ay, cx - ax)
+    # Keep the posts inside the scene and spread them around the defended
+    # asset.  If the asset sits near a corner (typical launch room), fan the
+    # constellation toward the scene interior instead of clamping every post
+    # onto the same two boundary lines (which would destroy triangulation).
+    margin = 0.55
+    radius_max = max(2.5, min(6.5, min(maze.width, maze.height) * 0.28))
+    nodes: List[Tuple[float, float, float]] = []
+    n = PERIMETER_NODE_COUNT
+    for i in range(n):
+        frac = (i / max(1, n - 1)) - 0.5
+        ang = base + frac * 2.55  # ~146 degree fan toward the interior
+        rk = (0.72, 1.05, 0.86, 1.16, 0.94, 1.08)[i % 6]
+        x = ax + math.cos(ang) * radius_max * rk
+        y = ay + math.sin(ang) * radius_max * rk
+        x = max(maze.x0 + margin, min(maze.x1 - margin, x))
+        y = max(maze.y0 + margin, min(maze.y1 - margin, y))
+        h = (1.15, 1.32, 1.08, 1.26, 1.10, 1.22)[i % 6]
         nodes.append((x, y, h))
     return nodes
-
 
 def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                          duration: float = 12.0, drones: int = 1,
@@ -188,8 +194,7 @@ def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                 alert_min_conf=tuning["perimeter"]["alert_min_conf"])
         net_accum = 0.0
         perimeter_fixes_total = 0
-        perimeter_error_sum = 0.0
-        perimeter_error_count = 0
+        perimeter_errors: List[float] = []
         last_perimeter_target = None
 
         enemy_count = max(1, int(getattr(spec, "attackers", 0) or 2))
@@ -243,8 +248,7 @@ def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                         perimeter_fixes_total += len(fixes)
                         for fx in fixes:
                             if fx.error_m > 0.0:
-                                perimeter_error_sum += fx.error_m
-                                perimeter_error_count += 1
+                                perimeter_errors.append(float(fx.error_m))
                         suite.inject_perimeter_fixes(fixes, t)
             # Choose the most asset-threatening fused track as the target.
             best_track = None
@@ -393,7 +397,8 @@ def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
             "sensor_perimeter_obs": float(suite.fusion.perimeter_observations),
             "perimeter_fixes": float(perimeter_fixes_total),
             "perimeter_error_m": float(
-                perimeter_error_sum / max(1, perimeter_error_count)),
+                sorted(perimeter_errors)[len(perimeter_errors) // 2]
+                if perimeter_errors else 0.0),
             "perimeter_nodes": float(len(perimeter_node_pos)),
             "weather": weather.name,
             "time": float(t),

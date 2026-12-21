@@ -206,7 +206,8 @@ def evaluate_tuning(params: Sequence[float], seed: int = 31) -> Dict[str, float]
 
 def train_mag_generation(ckpt: Optional[dict], *, gen: int = 1,
                          population: int = 6, elites: int = 2,
-                         seed: int = 31) -> dict:
+                         seed: int = 31,
+                         tuning_path: Optional[Path] = None) -> dict:
     if ckpt is None:
         mean = np.asarray(DEFAULTS, dtype=float)
         sigma = np.asarray([3.0, 12.0, 3.0, 12.0], dtype=float)
@@ -269,7 +270,8 @@ def train_mag_generation(ckpt: Optional[dict], *, gen: int = 1,
         "onboard_score": best_stats["onboard_score"],
         "perimeter_score": best_stats["perimeter_score"],
     }
-    save_tuning(tuning, metrics)
+    save_tuning(tuning, metrics,
+                path=Path(tuning_path) if tuning_path else TUNING_PATH)
     wall_s = time.time() - t0
     return {
         "generation": gen,
