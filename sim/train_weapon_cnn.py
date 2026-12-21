@@ -510,7 +510,8 @@ def _frame_training_windows(frame: np.ndarray, label: float,
 
 
 def load_image_folder_dataset(root, rng: random.Random,
-                              localizer_state=None, max_images: int = 0):
+                              localizer_state=None, max_images: int = 0,
+                              flat_label: float = 1.0):
     """Train on photos of armed people (flat folder or weapon/ + negative/).
 
     Layout accepted::
@@ -533,19 +534,18 @@ def load_image_folder_dataset(root, rng: random.Random,
     exts = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".avif"}
     flat_files = [p for p in sorted(root_path.iterdir())
                   if p.is_file() and p.suffix.lower() in exts]
+    entries = []
+    for folder in pos_dirs:
+        entries.append((1.0, [p for p in sorted(folder.iterdir())
+                              if p.is_file() and p.suffix.lower() in exts]))
+    for folder in neg_dirs:
+        entries.append((0.0, [p for p in sorted(folder.iterdir())
+                              if p.is_file() and p.suffix.lower() in exts]))
     if flat_files:
-        pos_dirs.append(root_path)  # flat layout: all root images are positives
+        entries.append((float(flat_label), flat_files))
     xs: List[np.ndarray] = []
     ys: List[float] = []
-    for label, dirs in ((1.0, pos_dirs), (0.0, neg_dirs)):
-        files: List[Path] = []
-        for folder in dirs:
-            if folder == root_path:
-                # Only direct images (avoid double-counting weapon/negative).
-                files.extend(flat_files)
-            else:
-                files.extend(p for p in sorted(folder.iterdir())
-                             if p.is_file() and p.suffix.lower() in exts)
+    for label, files in entries:
         if max_images and max_images > 0 and len(files) > max_images:
             rng.shuffle(files)
             files = files[:max_images]
@@ -584,6 +584,11 @@ def parse_args(argv=None):
     ap.add_argument("--dataset-dir", default=None,
                     help="folder with weapon/ and negative/ subfolders, or a flat "
                          "folder of armed-person photos (weak positives)")
+    ap.add_argument("--negative-dir", action="append", default=[],
+                    help="flat folder(s) of non-threat/surrendering/unarmed photos "
+                         "(hard negatives, e.g. raised hands / dropped weapon)")
+    ap.add_argument("--threshold", type=float, default=None,
+                    help="override the trained decision threshold")
     ap.add_argument("--feedback-max-per-label", type=int, default=0,
                     help="limit live feedback frames per class (0 = all)")
     ap.add_argument("--dataset-max-images", type=int, default=0,
@@ -645,6 +650,21 @@ def main(argv=None) -> int:
         else:
             print(f"[weapon] no images found in {args.dataset_dir} "
                   f"(expected flat photos or weapon/ + negative/ folders)", flush=True)
+    for neg_dir in (args.negative_dir or []):
+        nxs, nys, npos, nneg = load_image_folder_dataset(
+            neg_dir, rng, localizer_state=init_state,
+            max_images=args.dataset_max_images, flat_label=0.0)
+        if nxs:
+            xs.extend(nxs)
+            ys.extend(nys)
+            pos += npos
+            neg += nneg
+            print(f"[weapon] negative photos: {len(nxs)} windows "
+                  f"(+{npos} weapon / +{nneg} negative) from {neg_dir}",
+                  flush=True)
+        else:
+            print(f"[weapon] no images found in {neg_dir} "
+                  f"(expected non-threat photo folder)", flush=True)
     print(f"[weapon] dataset: {len(xs)} windows, positives={pos}, negatives={neg} "
           f"({time.time() - t0:.1f}s)", flush=True)
     if pos < 8 or neg < 8:
@@ -656,6 +676,12 @@ def main(argv=None) -> int:
         seed=args.seed, augment=True, brightness_aug=False,
         weight_decay=1e-3, standardize=False, init_state=init_state,
         history_path=Path(args.history), out_path=Path(args.out))
+    if args.threshold is not None:
+        thr = float(min(0.95, max(0.05, args.threshold)))
+        data = dict(np.load(args.out))
+        data["threshold"] = np.array(thr, dtype=np.float32)
+        np.savez(args.out, **data)
+        stats["threshold"] = thr
     print(f"[weapon] saved model {args.out} "
           f"(threshold={stats['threshold']:.2f}, "
           f"acc={stats['metrics']['acc']:.3f}, f1={stats['metrics']['f1']:.3f}) "
