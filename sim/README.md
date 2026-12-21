@@ -90,7 +90,13 @@ location every `--location-seconds` (default **1800 s = 30 min**):
 4. `assault_payload` — assault with the pyrotechnic toss payload;
 5. `hunt_guided` — patrol/hunt vs armed mannequins (guided);
 6. `hunt_autonomous` — patrol/hunt in dead-hand mode;
-7. `pvo` — PVO air-defence benchmark (turret vs kamikaze waves, no policy).
+7. `pvo` — PVO air-defence benchmark (turret vs kamikaze waves, no policy);
+8. `solo_pvo_onboard` — one drone PVO vs fibre-optic/short-range attackers using onboard mag + vision + acoustic;
+9. `solo_pvo_perimeter` — the same with joint Perimeter multi-post magnetic fixes;
+10. `mag_detector` — CEM training of onboard/perimeter detector thresholds (`models/mag_tuned.json`);
+11. `evade_drone` — evasion from attack drones via magnetic/visual/acoustic sensor fusion;
+12. `evade_melee` — evasion from sticks, clubs, pipes, stones/bricks, fists and legs;
+13. `race_maze` — high-speed maze racing with variable weight 420–700 g and outdoor weather.
 
 Locations rotate through `apartment → stairwell → entrance → outdoor →
 parking → labyrinth_1 → labyrinth_2 → underground_parking`.  The
@@ -582,10 +588,20 @@ Server HUD hotkeys (see `server/hud_dashboard.py`): `A` arm all,
 | `resilient_tasking.py` | Attack-first DRT layer: `MissionLease` epochs, degradation levels `D0..D4`, FSM with lost-target search/evade overlay, ring sector takeover |
 | `maze_builder.py` | Procedural closed mazes, rooms with columns/crates, launch room, movable target |
 | `air_defense.py` | ПВО scenario: AA/SAM turret, guided interceptors, waves of enemy kamikaze drones |
+| `frame_model.py` | STL-derived 180 mm ducted frame geometry, mass distribution and rigid-body inertia (`3d_models/1..4.stl`) |
+| `weather.py` | Deterministic outdoor weather (wind/gusts/rain/fog); calm indoors, applied to drone physics/sensors |
+| `mag_detector.py` | Detailed firmware-parity magnetic-inductive detector DSP/tracker, signal model and Perimeter multi-post fusion |
+| `mag_training.py` | CEM training of onboard/perimeter detector thresholds against synthetic attack runs (`models/mag_tuned.json`) |
+| `solo_pvo.py` | Single-drone PVO vs fibre-optic/short-range drones, onboard or joint Perimeter mode |
+| `threat_senses.py` | Visual/acoustic/magnetic threat sensors + multi-modal track fusion |
+| `evasion_policy.py` | Evasion policy runtime (15 features → v_fwd/v_right/v_up/yaw) |
+| `evasion_scenarios.py` | Attack-drone and human melee/projectile evasion training scenarios |
+| `racing_policy.py` | Racing policy runtime (12 features, weight-aware, 50° tilt / 8 m/s) |
+| `racing.py` | Weighted high-speed maze race course and episode runner with weather |
 | `train_all_cycle.py` | Continuous all-scenario training cycle with 30-min location rotation and crash-safe checkpoints/history |
 | `viewer_wall.py` | OpenCV FPV wall: live first-person tiles of all drones + HUD text, used by `--show` and `sim_runner.py --fpv-wall` |
 | `sim_runner.py` | PyBullet loop, scheduling, metrics, hotkeys, debug rays/overlay |
-| `policy_runtime.py` | Shared linear-policy runtime (10 features → v_fwd/v_right/yaw + tilt); single source of truth for the simulator and the firmware export |
+| `policy_runtime.py` | Shared combat linear-policy runtime (10 features → v_fwd/v_right/yaw + tilt); single source of truth for the simulator and the firmware export |
 | `../tools/export_to_firmware.py` | Sim-to-real exporter (in `tools/`): trained CEM policies → `firmware/fc/src/trained_policy_data.h`, swarm tuning → `firmware/cam/include/swarm_tuned_params.h`, plus host cross-check (`--verify`) |
 
 ## Sim-to-real: export trained policies to the real FC

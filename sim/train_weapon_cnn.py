@@ -273,9 +273,66 @@ def _parse_label(raw: str) -> Optional[float]:
     return None
 
 
-def _frame_windows(resized, coords):
-    return np.asarray([weapon_window_features(resized[y:y + 16, x:x + 16])
-                       for (x, y) in coords])
+# Firmware CAM weapon scan scales (edge_cv.cpp kWeaponLevels): 16x16 window
+# over 32x24/64x48/96x72 frames with stride /4.  Training uses the same scales
+# and strides so the classifier sees realistic deployment crops.
+WEAPON_SCAN_WIDTHS = (32, 64, 96)
+
+
+def _read_bgr(path: Path) -> Optional[np.ndarray]:
+    frame = cv2.imread(str(path))
+    if frame is not None:
+        return frame
+    try:  # AVIF/WebP fallback through Pillow when OpenCV lacks a codec.
+        from PIL import Image
+        arr = np.asarray(Image.open(path).convert("RGB"))
+        return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+    except Exception:
+        return None
+
+
+def _frame_window_candidates(frame: np.ndarray):
+    """Firmware-aligned 16x16 sliding windows from one full frame.
+
+    Returns ``(features, meta)`` where meta rows are
+    ``(cx_norm, cy_norm, contrast, edge)`` in normalized frame coordinates.
+    """
+    if frame is None or frame.ndim != 3:
+        return np.zeros((0, CNN_INPUT * CNN_INPUT), dtype=np.float32), []
+    h, w = frame.shape[:2]
+    feats: List[np.ndarray] = []
+    meta: List[Tuple[float, float, float, float]] = []
+    for tw in WEAPON_SCAN_WIDTHS:
+        stride = max(2, tw // 4)
+        scale = float(tw) / float(max(1, w))
+        th = max(16, int(round(h * scale)))
+        resized = cv2.resize(frame, (tw, th), interpolation=cv2.INTER_AREA)
+        for y in range(0, th - 16 + 1, stride):
+            for x in range(0, tw - 16 + 1, stride):
+                patch = resized[y:y + 16, x:x + 16]
+                raw_std = float(patch.std())
+                if raw_std < 1.5:
+                    # Matches the inference guard against flat walls/glare.
+                    continue
+                feats.append(weapon_window_features(patch))
+                gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+                edge = float(cv2.Laplacian(gray, cv2.CV_32F).var())
+                meta.append(((x + 8.0) / float(tw),
+                             (y + 8.0) / float(th),
+                             min(1.0, raw_std / 80.0),
+                             min(1.0, edge / 2500.0)))
+    if not feats:
+        return np.zeros((0, CNN_INPUT * CNN_INPUT), dtype=np.float32), []
+    return np.asarray(feats, dtype=np.float32), meta
+
+
+def _frame_probs(frame: np.ndarray, state):
+    if state is None or frame is None:
+        return None
+    feats, _meta = _frame_window_candidates(frame)
+    if len(feats) == 0:
+        return None
+    return _window_probabilities(feats, state)
 
 
 def _window_probabilities(feats, state) -> np.ndarray:
@@ -293,16 +350,107 @@ def _window_probabilities(feats, state) -> np.ndarray:
     return _sigmoid(logit).reshape(-1)
 
 
-def load_feedback_dataset(feedback_dir, rng: random.Random,
-                          localizer_state=None):
-    """Turn labeled full-frame captures into 16x16 training windows.
+def _select_frame_windows(frame: np.ndarray, label: float,
+                          rng: random.Random, localizer_state=None,
+                          bbox: Optional[Tuple[float, float, float, float]] = None,
+                          max_pos: int = 9, max_neg: int = 6
+                          ) -> Tuple[List[np.ndarray], List[float]]:
+    """Weak-label a full photo/frame using deployment-aligned windows.
 
-    ``labels.csv`` is written by the web console's reinforce endpoint.  Optional
-    bbox columns point at the detection that was active when the operator
-    pressed the button; they become positive crops for ``weapon`` labels and
-    hard-negative crops for ``negative`` labels.  Without a bbox, the central
-    part of the frame is treated as the positive region for ``weapon``.
+    Positive photos: localizer probability + person/centre prior + edge/contrast
+    select one or two coherent clusters (multiple armed people are supported),
+    while far windows become hard background negatives.  Negative frames: the
+    windows the current model fires on become hard negatives.
     """
+    feats, meta = _frame_window_candidates(frame)
+    if len(feats) == 0:
+        return [], []
+    probs = (_window_probabilities(feats, localizer_state)
+             if localizer_state is not None else None)
+    n = len(feats)
+    # Normalized spatial prior: armed subjects are usually framed near centre.
+    center_score = np.asarray([
+        math.exp(-(((cx - 0.5) / 0.48) ** 2 + ((cy - 0.5) / 0.55) ** 2))
+        for cx, cy, _c, _e in meta], dtype=np.float64)
+    contrast_score = np.asarray([c for _cx, _cy, c, _e in meta], dtype=np.float64)
+    edge_score = np.asarray([e for _cx, _cy, _c, e in meta], dtype=np.float64)
+    if probs is not None:
+        score = (0.48 * probs + 0.22 * center_score +
+                 0.16 * contrast_score + 0.14 * edge_score)
+    else:
+        score = (0.44 * center_score + 0.28 * contrast_score +
+                 0.28 * edge_score)
+
+    xs: List[np.ndarray] = []
+    ys: List[float] = []
+    taken: List[int] = []
+
+    if label > 0.5:
+        if bbox is not None:
+            bx, by, bw, bh = bbox
+            h, w = frame.shape[:2]
+            bcx = (bx + bw * 0.5) / float(max(1, w))
+            bcy = (by + bh * 0.5) / float(max(1, h))
+            radius = max(0.09, 0.55 * max(bw / max(1, w), bh / max(1, h)) + 0.06)
+            near = [i for i, (cx, cy, _c, _e) in enumerate(meta)
+                    if math.hypot(cx - bcx, cy - bcy) <= radius]
+            near.sort(key=lambda i: score[i], reverse=True)
+            taken = near[:max_pos]
+        else:
+            order = list(np.argsort(-score))
+            # Up to two well-separated clusters (multiple people in frame).
+            seeds: List[Tuple[float, float]] = []
+            for idx in order:
+                cx, cy = meta[idx][0], meta[idx][1]
+                if any(math.hypot(cx - sx, cy - sy) < 0.26 for sx, sy in seeds):
+                    continue
+                seeds.append((cx, cy))
+                cluster = [j for j in order
+                           if math.hypot(meta[j][0] - cx, meta[j][1] - cy) <= 0.22]
+                for j in cluster:
+                    if j not in taken:
+                        taken.append(int(j))
+                    if len(taken) >= max_pos:
+                        break
+                if len(taken) >= max_pos or len(seeds) >= 2:
+                    break
+        if not taken:
+            taken = [int(np.argmax(score))]
+        taken = taken[:max_pos]
+        xs.extend(feats[taken])
+        ys.extend([1.0] * len(taken))
+        # Background windows far from the selected person/weapon clusters.
+        rest = [i for i in range(n) if i not in set(taken)]
+        far = [i for i in rest
+               if min(math.hypot(meta[i][0] - meta[j][0],
+                                 meta[i][1] - meta[j][1]) for j in taken) >= 0.24]
+        pool = far if len(far) >= max_neg else rest
+        if probs is not None and pool:
+            pool.sort(key=lambda i: float(probs[i]))
+        else:
+            pool.sort(key=lambda i: float(score[i]))
+        neg_take = pool[:max_neg]
+        if neg_take:
+            xs.extend(feats[neg_take])
+            ys.extend([0.0] * len(neg_take))
+        return xs, ys
+
+    # Negative frame: hard negatives where the localizer currently fires plus
+    # a few random background samples across the frame.
+    order = list(np.argsort(-probs)) if probs is not None else list(range(n))
+    hard = order[:max_neg]
+    rest = [i for i in range(n) if i not in set(hard)]
+    rng.shuffle(rest)
+    take = hard + rest[:max(1, max_neg // 2)]
+    take = take[:max_neg + 3]
+    xs.extend(feats[take])
+    ys.extend([0.0] * len(take))
+    return xs, ys
+
+
+def load_feedback_dataset(feedback_dir, rng: random.Random,
+                          localizer_state=None, max_per_label: int = 0):
+    """Turn labeled full-frame captures into firmware-aligned training windows."""
     root = Path(feedback_dir)
     labels_path = root / "labels.csv"
     xs: List[np.ndarray] = []
@@ -311,6 +459,7 @@ def load_feedback_dataset(feedback_dir, rng: random.Random,
         return xs, ys, 0, 0
     with open(labels_path, newline="", encoding="utf-8") as fh:
         rows = list(csv.DictReader(fh))
+    parsed = []
     for row in rows:
         label = _parse_label(row.get("label", ""))
         if label is None:
@@ -319,222 +468,97 @@ def load_feedback_dataset(feedback_dir, rng: random.Random,
         path = Path(rel)
         if not path.is_absolute():
             path = root / rel
-        frame = cv2.imread(str(path))
-        if frame is None:
-            continue
         bbox = None
         try:
             bw = int(float(row.get("bbox_w") or 0))
             bh = int(float(row.get("bbox_h") or 0))
             if bw > 1 and bh > 1:
-                bbox = (int(float(row.get("bbox_x") or 0)),
-                        int(float(row.get("bbox_y") or 0)), bw, bh)
+                bbox = (float(row.get("bbox_x") or 0),
+                        float(row.get("bbox_y") or 0), float(bw), float(bh))
         except (TypeError, ValueError):
             bbox = None
-
-        h, w = frame.shape[:2]
-        for target_w in (64, 96):
-            scale = float(target_w) / float(max(1, w))
-            target_h = max(16, int(round(h * scale)))
-            resized = cv2.resize(frame, (target_w, target_h),
-                                 interpolation=cv2.INTER_AREA)
-            stride = max(2, target_w // 16)
-            grid = [(x, y)
-                    for y in range(0, target_h - 16 + 1, stride)
-                    for x in range(0, target_w - 16 + 1, stride)]
-            if not grid:
-                continue
-            centers = [(x + 8.0, y + 8.0) for (x, y) in grid]
-            feats_all = _frame_windows(resized, grid)
-            probs = (_window_probabilities(feats_all, localizer_state)
-                     if localizer_state is not None else None)
-            take: List[int] = []
-            if bbox is not None:
-                bx, by, bw, bh = bbox
-                # Map bbox to the resized frame; add generous context margin.
-                bc_x = (bx + bw * 0.5) * scale
-                bc_y = (by + bh * 0.5) * scale
-                b_radius = max(bw, bh) * scale * 0.5 + 10.0
-                near_idx = [i for i, (cx, cy) in enumerate(centers)
-                            if math.hypot(cx - bc_x, cy - bc_y) <= b_radius + 8.0]
-                if not near_idx:
-                    near_idx = [min(range(len(centers)),
-                                    key=lambda i: math.hypot(centers[i][0] - bc_x,
-                                                             centers[i][1] - bc_y))]
-                rng.shuffle(near_idx)
-                if label > 0.5:
-                    take = near_idx[:8]
-                else:
-                    take = near_idx[:10]
-            elif probs is not None:
-                order = [int(i) for i in np.argsort(-probs)]
-                if label > 0.5:
-                    # No saved bbox: localize the weapon as the coherent
-                    # cluster around the single best-scoring window.  Taking
-                    # several unrelated top windows would label background
-                    # (lamps, shoulders) as positive and fight the negatives.
-                    best_idx = order[0]
-                    bx0, by0 = centers[best_idx]
-                    cluster = [i for i in order
-                               if math.hypot(centers[i][0] - bx0,
-                                             centers[i][1] - by0) <= 16.0]
-                    take = cluster[:6]
-                else:
-                    # False-positive frame: reinforce the exact windows the
-                    # model currently fires on as hard negatives.
-                    take = order[:6]
-            else:
-                bc_x = target_w * 0.5
-                bc_y = target_h * 0.5
-                near_idx = [i for i, (cx, cy) in enumerate(centers)
-                            if abs(cx - bc_x) <= target_w * 0.25 and
-                            abs(cy - bc_y) <= target_h * 0.25]
-                if not near_idx:
-                    near_idx = [min(range(len(centers)),
-                                    key=lambda i: math.hypot(centers[i][0] - bc_x,
-                                                             centers[i][1] - bc_y))]
-                rng.shuffle(near_idx)
-                take = near_idx[:8] if label > 0.5 else near_idx[:10]
-
-            take_set = set(take)
-            xs.extend(feats_all[take])
-            ys.extend([1.0 if label > 0.5 else 0.0] * len(take))
-
-            rest = [i for i in range(len(grid)) if i not in take_set]
-            rng.shuffle(rest)
-            if label > 0.5:
-                # Background windows from the same positive frame are useful
-                # hard negatives; prefer low-scoring ones when available.
-                if probs is not None:
-                    low = [i for i in rest if probs[i] < 0.25]
-                    if low:
-                        rest = low
-                neg_take = rest[:4]
-                if neg_take:
-                    xs.extend(feats_all[neg_take])
-                    ys.extend([0.0] * len(neg_take))
-            else:
-                soft_take = rest[:4]
-                if soft_take:
-                    xs.extend(feats_all[soft_take])
-                    ys.extend([0.0] * len(soft_take))
+        parsed.append((label, path, bbox))
+    if max_per_label and max_per_label > 0:
+        kept = []
+        for label in (1.0, 0.0):
+            subset = [x for x in parsed if x[0] == label]
+            if len(subset) > max_per_label:
+                rng.shuffle(subset)
+                subset = subset[:max_per_label]
+            kept.extend(subset)
+        parsed = kept
+    for label, path, bbox in parsed:
+        frame = _read_bgr(path)
+        if frame is None:
+            continue
+        fx, fy = _select_frame_windows(frame, label, rng,
+                                       localizer_state=localizer_state,
+                                       bbox=bbox)
+        xs.extend(fx)
+        ys.extend(fy)
     pos = int(sum(1 for y in ys if y > 0.5))
     return xs, ys, pos, len(ys) - pos
 
 
 def _frame_training_windows(frame: np.ndarray, label: float,
-                           rng: random.Random, probs=None):
-    """Extract 16x16 training windows from one full frame without bbox.
-
-    For positive frames the coherent cluster around the best-scoring window
-    is used when an existing model is supplied; otherwise the centre region.
-    Negative frames reinforce the top-scoring (false-positive) windows as
-    hard negatives plus a few random background windows.
-    """
-    xs: List[np.ndarray] = []
-    ys: List[float] = []
-    if frame is None:
-        return xs, ys
-    h, w = frame.shape[:2]
-    for target_w in (64, 96):
-        scale = float(target_w) / float(max(1, w))
-        target_h = max(16, int(round(h * scale)))
-        resized = cv2.resize(frame, (target_w, target_h),
-                             interpolation=cv2.INTER_AREA)
-        stride = max(2, target_w // 16)
-        grid = [(x, y)
-                for y in range(0, target_h - 16 + 1, stride)
-                for x in range(0, target_w - 16 + 1, stride)]
-        if not grid:
-            continue
-        centers = [(x + 8.0, y + 8.0) for (x, y) in grid]
-        feats_all = _frame_windows(resized, grid)
-        if probs is not None and len(probs) == len(feats_all):
-            order = [int(i) for i in np.argsort(-probs)]
-            if label > 0.5:
-                bx0, by0 = centers[order[0]]
-                cluster = [i for i in order
-                           if math.hypot(centers[i][0] - bx0,
-                                         centers[i][1] - by0) <= 16.0]
-                take = cluster[:6]
-            else:
-                take = order[:6]
-        else:
-            bc_x, bc_y = target_w * 0.5, target_h * 0.5
-            near = [i for i, (cx, cy) in enumerate(centers)
-                    if abs(cx - bc_x) <= target_w * 0.25 and
-                    abs(cy - bc_y) <= target_h * 0.25]
-            rng.shuffle(near)
-            take = near[:8] if label > 0.5 else near[:10]
-        if not take:
-            continue
-        take_set = set(take)
-        xs.extend(feats_all[take])
-        ys.extend([1.0 if label > 0.5 else 0.0] * len(take))
-        rest = [i for i in range(len(grid)) if i not in take_set]
-        rng.shuffle(rest)
-        soft = rest[:4]
-        if soft:
-            xs.extend(feats_all[soft])
-            ys.extend([0.0] * len(soft))
+                           rng: random.Random, probs=None,
+                           localizer_state=None):
+    """Compatibility wrapper for older callers/tests."""
+    xs, ys = _select_frame_windows(frame, label, rng,
+                                   localizer_state=localizer_state)
     return xs, ys
 
 
 def load_image_folder_dataset(root, rng: random.Random,
-                              localizer_state=None):
-    """Train on two folders of licensed photos: ``weapon/`` and ``negative/``.
+                              localizer_state=None, max_images: int = 0):
+    """Train on photos of armed people (flat folder or weapon/ + negative/).
 
-    Expected layout::
-        <root>/weapon/*.jpg|png      armed people / visible weapons
-        <root>/negative/*.jpg|png    unarmed people, interiors, glare, wires
+    Layout accepted::
 
-    Images are weak-labelled: no bbox is required because windows are chosen
-    with the existing localizer (hard negatives on the false-positive spots).
+        <root>/*.jpg|png|webp|avif          flat folder of armed-person photos
+        <root>/weapon/*.jpg ...             positives
+        <root>/negative/*.jpg ...           unarmed people / interiors / glare
+
+    Flat images are treated as weak positives: the loader selects coherent
+    person/weapon-like window clusters with the current localizer and centre/
+    edge priors, and labels distant background windows as hard negatives.
     """
     root_path = Path(root)
     if not root_path.is_dir():
         return [], [], 0, 0
-    positive_names = ("weapon", "weapons", "armed", "positive")
-    negative_names = ("negative", "negatives", "unarmed", "civilian", "negative_background")
+    positive_names = ("weapon", "weapons", "armed", "positive", "threat", "threats")
+    negative_names = ("negative", "negatives", "unarmed", "civilian", "background")
     pos_dirs = [root_path / n for n in positive_names if (root_path / n).is_dir()]
     neg_dirs = [root_path / n for n in negative_names if (root_path / n).is_dir()]
-    exts = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+    exts = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".avif"}
+    flat_files = [p for p in sorted(root_path.iterdir())
+                  if p.is_file() and p.suffix.lower() in exts]
+    if flat_files:
+        pos_dirs.append(root_path)  # flat layout: all root images are positives
     xs: List[np.ndarray] = []
     ys: List[float] = []
     for label, dirs in ((1.0, pos_dirs), (0.0, neg_dirs)):
+        files: List[Path] = []
         for folder in dirs:
-            for path in sorted(folder.iterdir()):
-                if path.suffix.lower() not in exts or not path.is_file():
-                    continue
-                frame = cv2.imread(str(path))
-                if frame is None:
-                    continue
-                fx, fy = _frame_training_windows(
-                    frame, label, rng,
-                    probs=_frame_probs(frame, localizer_state))
-                xs.extend(fx)
-                ys.extend(fy)
+            if folder == root_path:
+                # Only direct images (avoid double-counting weapon/negative).
+                files.extend(flat_files)
+            else:
+                files.extend(p for p in sorted(folder.iterdir())
+                             if p.is_file() and p.suffix.lower() in exts)
+        if max_images and max_images > 0 and len(files) > max_images:
+            rng.shuffle(files)
+            files = files[:max_images]
+        for path in files:
+            frame = _read_bgr(path)
+            if frame is None:
+                continue
+            fx, fy = _select_frame_windows(frame, label, rng,
+                                           localizer_state=localizer_state)
+            xs.extend(fx)
+            ys.extend(fy)
     pos = int(sum(1 for y in ys if y > 0.5))
     return xs, ys, pos, len(ys) - pos
-
-
-def _frame_probs(frame: np.ndarray, state):
-    if state is None or frame is None:
-        return None
-    h, w = frame.shape[:2]
-    target_w = 96
-    scale = float(target_w) / float(max(1, w))
-    target_h = max(16, int(round(h * scale)))
-    resized = cv2.resize(frame, (target_w, target_h),
-                         interpolation=cv2.INTER_AREA)
-    stride = max(2, target_w // 16)
-    grid = [(x, y)
-            for y in range(0, target_h - 16 + 1, stride)
-            for x in range(0, target_w - 16 + 1, stride)]
-    if not grid:
-        return None
-    feats = _frame_windows(resized, grid)
-    return _window_probabilities(feats, state)
 
 
 def parse_args(argv=None):
@@ -558,7 +582,12 @@ def parse_args(argv=None):
     ap.add_argument("--init-model", default=None,
                     help="existing .npz to fine-tune from (e.g. models/weapon_cnn.npz)")
     ap.add_argument("--dataset-dir", default=None,
-                    help="folder with weapon/ and negative/ subfolders of licensed photos")
+                    help="folder with weapon/ and negative/ subfolders, or a flat "
+                         "folder of armed-person photos (weak positives)")
+    ap.add_argument("--feedback-max-per-label", type=int, default=0,
+                    help="limit live feedback frames per class (0 = all)")
+    ap.add_argument("--dataset-max-images", type=int, default=0,
+                    help="limit images per dataset class (0 = all)")
     return ap.parse_args(argv)
 
 
@@ -588,7 +617,8 @@ def main(argv=None) -> int:
         ys.extend(sys_)
     if not args.no_feedback:
         fxs, fys, fpos, fneg = load_feedback_dataset(
-            args.feedback_dir, rng, localizer_state=init_state)
+            args.feedback_dir, rng, localizer_state=init_state,
+            max_per_label=args.feedback_max_per_label)
         if fxs:
             repeat = max(1, int(args.feedback_repeat))
             xs.extend(fxs * repeat)
@@ -602,7 +632,8 @@ def main(argv=None) -> int:
             print(f"[weapon] no live feedback in {args.feedback_dir} yet", flush=True)
     if args.dataset_dir:
         dxs, dys, dpos, dneg = load_image_folder_dataset(
-            args.dataset_dir, rng, localizer_state=init_state)
+            args.dataset_dir, rng, localizer_state=init_state,
+            max_images=args.dataset_max_images)
         if dxs:
             xs.extend(dxs)
             ys.extend(dys)
@@ -613,7 +644,7 @@ def main(argv=None) -> int:
                   flush=True)
         else:
             print(f"[weapon] no images found in {args.dataset_dir} "
-                  f"(expected weapon/ and negative/ subfolders)", flush=True)
+                  f"(expected flat photos or weapon/ + negative/ folders)", flush=True)
     print(f"[weapon] dataset: {len(xs)} windows, positives={pos}, negatives={neg} "
           f"({time.time() - t0:.1f}s)", flush=True)
     if pos < 8 or neg < 8:
