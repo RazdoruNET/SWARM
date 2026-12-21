@@ -156,7 +156,8 @@ def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                          seed_offset: int = 0, render_fpv: bool = False,
                          stop_check=None, client: Optional[int] = None,
                          hud=None,
-                         hud_ctx: Optional[Dict[str, str]] = None
+                         hud_ctx: Optional[Dict[str, str]] = None,
+                         frame_cb=None
                          ) -> Optional[Dict[str, float]]:
     scene = cond["scene"]
     seed = int(cond["seed"]) + int(seed_offset)
@@ -353,6 +354,21 @@ def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                 raise
             friendly._read_pose()
             friendly.update_contacts(maze, t)
+            if frame_cb is not None:
+                frame_cb(t, client, {
+                    "kind": "solo_pvo", "maze": maze,
+                    "drones": [friendly], "enemies": enemies,
+                    "mode": mode, "asset_xy": asset_xy,
+                    "perimeter_nodes": (perimeter_node_pos
+                                        if mode == "perimeter" else []),
+                    "intercepts": intercepts, "breaches": breaches,
+                    "perim_fixes": perimeter_fixes_total,
+                    "target_id": target_id,
+                    "tracks": len([tr for tr in suite.fusion.tracks
+                                   if t - tr.last_seen < 0.8]),
+                    "mag_alerts": suite.magnetic.alerts,
+                    "walls": friendly.wall_touches,
+                })
             if hud is not None and time.time() - getattr(hud, "last_update", 0.0) >= 0.05:
                 hud.last_update = time.time()
                 live_tracks = [tr for tr in suite.fusion.tracks

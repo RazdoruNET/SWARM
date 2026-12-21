@@ -636,7 +636,8 @@ def run_pvo_episode(cond: dict, enemies: int, duration: float = 25.0,
                     stop_check: Optional[Callable[[], bool]] = None,
                     client: Optional[int] = None,
                     hud: Optional[ShowHud] = None,
-                    hud_ctx: Optional[Dict[str, str]] = None
+                    hud_ctx: Optional[Dict[str, str]] = None,
+                    frame_cb=None
                     ) -> Optional[Dict[str, float]]:
     seed = int(cond["seed"]) + int(seed_offset)
     own_client = client is None
@@ -661,6 +662,11 @@ def run_pvo_episode(cond: dict, enemies: int, duration: float = 25.0,
             pvo.update_motion(t, PHYSICS_DT)
             frame_i += 1
             p.stepSimulation(physicsClientId=client)
+            if frame_cb is not None:
+                frame_cb(t, client, {
+                    "kind": "pvo", "maze": maze, "pvo": pvo,
+                    "drones": [],
+                })
             if hud is not None and time.time() - hud.last_update >= 0.05:
                 hud.last_update = time.time()
                 alive = sum(1 for e in pvo.enemies if e.alive)

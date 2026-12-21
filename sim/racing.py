@@ -207,7 +207,8 @@ def run_race_episode(weights, cond: dict, *, duration: float = 12.0,
                      stop_check=None,
                      client: Optional[int] = None,
                      hud=None,
-                     hud_ctx: Optional[Dict[str, str]] = None
+                     hud_ctx: Optional[Dict[str, str]] = None,
+                     frame_cb=None
                      ) -> Optional[Dict[str, float]]:
     scene = cond["scene"]
     seed = int(cond["seed"]) + int(seed_offset)
@@ -304,6 +305,15 @@ def run_race_episode(weights, cond: dict, *, duration: float = 12.0,
                 raise
             drone._read_pose()
             drone.update_contacts(maze, t)
+            if frame_cb is not None:
+                frame_cb(t, client, {
+                    "kind": "race", "maze": maze, "drones": [drone],
+                    "gate": course.current_gate, "mass": mass,
+                    "weather": weather.name, "gates": course.gates_passed,
+                    "laps": course.laps, "progress": course.progress_m,
+                    "topspeed": course.top_speed, "crashes": crashes,
+                    "walls": drone.wall_touches,
+                })
             crashed = (drone.position[2] < RACE_CRASH_Z or
                        drone.up[2] < 0.15)
             if crashed:
