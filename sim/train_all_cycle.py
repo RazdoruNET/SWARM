@@ -137,7 +137,7 @@ SCENARIOS: List[ScenarioSpec] = [
     ScenarioSpec("hunt_autonomous", "autonomous", assault=False, mannequins=4,
                  armed_ratio=0.75, shooters=1,
                  description="hunt armed mannequins (dead-hand)"),
-    ScenarioSpec("pvo", "pvo", description="PVO air-defence benchmark",
+    ScenarioSpec("pvo", "pvo", description="PVO air-defence CEM training (turret/interceptor)",
                  kind="pvo_turret", policy_profile="none"),
     ScenarioSpec("solo_pvo_onboard", "autonomous", kind="solo_pvo",
                  policy_profile="combat", attackers=2,
