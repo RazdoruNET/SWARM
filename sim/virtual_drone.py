@@ -397,13 +397,14 @@ class PidMixer:
                roll_rate_dps: float, pitch_rate_dps: float,
                yaw_rate_dps: float,
                pitch_limit: float = MAX_ANGLE_SETPOINT_DEG,
-               rate_limit: float = MAX_RATE_SETPOINT_DPS) -> List[int]:
+               rate_limit: float = MAX_RATE_SETPOINT_DPS,
+               roll_limit: float = MAX_ANGLE_SETPOINT_DEG) -> List[int]:
         if not motors_active:
             self.reset()
             return [0, 0, 0, 0]
 
         if angle_mode:
-            roll_sp = _clamp(roll_cmd, -MAX_ANGLE_SETPOINT_DEG, MAX_ANGLE_SETPOINT_DEG)
+            roll_sp = _clamp(roll_cmd, -roll_limit, roll_limit)
             pitch_sp = _clamp(pitch_cmd, -pitch_limit, pitch_limit)
             roll_rate_sp = self.angle_roll.update(roll_sp, roll_deg, dt)
             pitch_rate_sp = self.angle_pitch.update(pitch_sp, pitch_deg, dt)
@@ -625,6 +626,7 @@ class VirtualDrone:
         self.yaw_arm = 0.020
         self.drag_quad = 0.058
         self.policy_guidance_fn = None
+        self.angle_limit_deg = MAX_ANGLE_SETPOINT_DEG
 
         self.start_pos = (float(start_pos[0]), float(start_pos[1]), float(start_pos[2]))
         self.body_id = self._create_body()
@@ -1403,18 +1405,24 @@ class VirtualDrone:
         up_z = max(0.30, float(self.up[2]))
         return NAV_HOVER_THROTTLE * weight_scale / up_z
 
+    def _throttle_ceil(self) -> float:
+        # Heavy racing/payload configurations need more than the nominal
+        # firmware 820 limit; never exceed the physical 980 headroom.
+        return min(980.0, max(NAV_THROTTLE_MAX, self._hover_throttle_ff() * 1.12))
+
     def _autonomous_altitude_throttle(self, dt: float, target_mm: float) -> float:
         down = self.tof_mm[SWARM_TOF_DOWN]
         if down == SWARM_TOF_NONE:
             return self.nav.last_throttle
         weight_scale = self.effective_mass() / self.base_mass
+        hi = self._throttle_ceil()
         desired = _clamp(
             self._hover_throttle_ff() + NAV_ALT_KP * weight_scale *
             (target_mm - float(down)),
-            NAV_THROTTLE_MIN, NAV_THROTTLE_MAX)
+            NAV_THROTTLE_MIN, hi)
         alpha = _clamp(dt * 5.0, 0.0, 1.0)
         self.nav.last_throttle += (desired - self.nav.last_throttle) * alpha
-        return _clamp(self.nav.last_throttle, NAV_THROTTLE_MIN, NAV_THROTTLE_MAX)
+        return _clamp(self.nav.last_throttle, NAV_THROTTLE_MIN, hi)
 
     def _policy_features(self, dx: float, dy: float, yaw_err: float):
         fwd, left = self.forward, self.left
@@ -1887,8 +1895,12 @@ class VirtualDrone:
                         dt, True, True, throttle_cmd, roll_sp, pitch_sp, yaw_sp,
                         self.roll_deg, self.pitch_deg, self.roll_rate_dps,
                         self.pitch_rate_dps, self.yaw_rate_dps,
-                        pitch_limit=(ATTACK_SPRINT_ANGLE_DEG if sprint
-                                     else MAX_ANGLE_SETPOINT_DEG))
+                        pitch_limit=max(
+                            ATTACK_SPRINT_ANGLE_DEG if sprint else
+                            MAX_ANGLE_SETPOINT_DEG,
+                            self.angle_limit_deg),
+                        roll_limit=max(MAX_ANGLE_SETPOINT_DEG,
+                                       self.angle_limit_deg))
 
         elif self.state == SWARM_STATE_RETURN_TO_CHARGE:
             motors_active = True

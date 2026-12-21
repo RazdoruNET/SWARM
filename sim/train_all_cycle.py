@@ -63,10 +63,38 @@ from swarm_radio import SwarmRadio
 from train_policy import default_policy_weights
 from training_scenario import TrainingScenario
 from virtual_drone import VirtualDrone, load_white_flag_classifier
+from evasion_policy import (
+    EVASION_SHAPE,
+    clip_evasion_weights,
+    default_evasion_weights,
+)
+from evasion_scenarios import (
+    run_evasion_drone_episode,
+    run_evasion_melee_episode,
+)
+from mag_training import train_mag_generation
+from racing import run_race_episode
+from racing_policy import (
+    RACING_SHAPE,
+    clip_racing_weights,
+    default_racing_weights,
+)
+from solo_pvo import run_solo_pvo_episode
+from weather import weather_for_scene
 
 PHYSICS_DT = 0.01
 POLICY_SHAPE = (3, 10)
 ROW_BOUNDS = [(-40.0, 40.0), (-40.0, 40.0), (-260.0, 260.0)]
+PROFILE_SHAPES = {
+    "combat": POLICY_SHAPE,
+    "racing": RACING_SHAPE,
+    "evasion": EVASION_SHAPE,
+}
+PROFILE_DEFAULTS = {
+    "combat": default_policy_weights,
+    "racing": default_racing_weights,
+    "evasion": default_evasion_weights,
+}
 
 
 @dataclass
@@ -81,6 +109,10 @@ class ScenarioSpec:
     surrender_distance: float = 2.0
     canonical: Optional[str] = None   # canonical policy file updated on improvement
     description: str = ""
+    kind: str = "combat"              # combat/pvo_turret/solo_pvo/mag_train/evade_*/race
+    policy_profile: str = "combat"    # combat/racing/evasion/none
+    attackers: int = 0
+    detection_mode: str = "onboard"
 
 
 SCENARIOS: List[ScenarioSpec] = [
@@ -96,7 +128,29 @@ SCENARIOS: List[ScenarioSpec] = [
                  armed_ratio=0.75, description="hunt armed mannequins (guided)"),
     ScenarioSpec("hunt_autonomous", "autonomous", assault=False, mannequins=4,
                  armed_ratio=0.75, description="hunt armed mannequins (dead-hand)"),
-    ScenarioSpec("pvo", "pvo", description="PVO air-defence benchmark"),
+    ScenarioSpec("pvo", "pvo", description="PVO air-defence benchmark",
+                 kind="pvo_turret", policy_profile="none"),
+    ScenarioSpec("solo_pvo_onboard", "autonomous", kind="solo_pvo",
+                 policy_profile="combat", attackers=2,
+                 detection_mode="onboard",
+                 description="single-drone PVO: onboard magnetic detector + own senses"),
+    ScenarioSpec("solo_pvo_perimeter", "autonomous", kind="solo_pvo",
+                 policy_profile="combat", attackers=2,
+                 detection_mode="perimeter",
+                 description="single-drone PVO: joint work with Perimeter posts"),
+    ScenarioSpec("mag_detector", "mag", kind="mag_train",
+                 policy_profile="none",
+                 description="magnetic detector threshold training (onboard+perimeter)"),
+    ScenarioSpec("evade_drone", "evade", kind="evade_drone",
+                 policy_profile="evasion", attackers=2,
+                 description="evasion from fibre-optic/short-range attack drones "
+                             "(mag+vision+acoustic fusion)"),
+    ScenarioSpec("evade_melee", "evade", kind="evade_melee",
+                 policy_profile="evasion", attackers=3,
+                 description="evasion from sticks/clubs/stones/fists/legs"),
+    ScenarioSpec("race_maze", "race", kind="race",
+                 policy_profile="racing",
+                 description="high-speed weighted maze racing with outdoor weather"),
 ]
 
 LOCATIONS: List[dict] = [
@@ -119,6 +173,17 @@ HISTORY_FIELDS = [
     "gun_shots", "gun_hits", "evasions",
     "pyro_launches", "pyro_detonations", "pyro_hits",
     "pvo_intercepts", "pvo_impacts", "episode_seconds", "wall_s",
+    "evade_hits", "evade_dodges", "evade_attacks", "evade_runs",
+    "solo_intercepts", "solo_breaches",
+    "mag_alerts", "mag_windows", "sensor_mag_obs", "sensor_vis_obs",
+    "sensor_audio_obs", "sensor_perimeter_obs", "sensor_tracks",
+    "sensor_detect_latency",
+    "perimeter_fixes", "perimeter_error_m",
+    "race_gates", "race_laps", "race_progress_m", "race_top_speed",
+    "race_mass_kg", "race_crashes",
+    "mag_score", "mag_threshold_onboard", "mag_conf_onboard",
+    "mag_threshold_perimeter", "mag_conf_perimeter",
+    "weather",
 ]
 
 _STOP = False
@@ -231,6 +296,43 @@ def clip_weights(W: np.ndarray) -> np.ndarray:
     return W
 
 
+def profile_shape(profile: str) -> Tuple[int, int]:
+    return PROFILE_SHAPES.get(profile or "combat", POLICY_SHAPE)
+
+
+def clip_profile_weights(W, profile: str = "combat") -> np.ndarray:
+    profile = profile or "combat"
+    if profile == "combat":
+        return clip_weights(W)
+    if profile == "racing":
+        return np.asarray(clip_racing_weights(W), dtype=np.float64)
+    if profile == "evasion":
+        return np.asarray(clip_evasion_weights(W), dtype=np.float64)
+    return clip_weights(W)
+
+
+def default_profile_weights(profile: str = "combat") -> np.ndarray:
+    fn = PROFILE_DEFAULTS.get(profile or "combat", default_policy_weights)
+    return clip_profile_weights(fn(), profile)
+
+
+def default_profile_sigma(profile: str = "combat") -> np.ndarray:
+    shape = profile_shape(profile)
+    sigma = np.zeros(shape, dtype=np.float64)
+    profile = profile or "combat"
+    if profile == "racing":
+        sigma[0:2, :] = 3.0
+        sigma[2, :] = 35.0
+    elif profile == "evasion":
+        sigma[0:2, :] = 2.0
+        sigma[2, :] = 1.5
+        sigma[3, :] = 40.0
+    else:
+        sigma[0:2, :] = 1.0
+        sigma[2, :] = 10.0
+    return sigma
+
+
 # --------------------------------------------------------------- crash-safety
 def atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -272,6 +374,30 @@ def _repair_history(path: Path) -> None:
             path.write_bytes(data[:idx + 1] if idx >= 0 else b"")
     except Exception:
         pass
+
+
+def _migrate_history(path: Path) -> None:
+    """Upgrade an existing cycle_history.csv to the current column set."""
+    if not path.exists() or path.stat().st_size == 0:
+        return
+    try:
+        with open(path, "r", newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            old_fields = list(reader.fieldnames or [])
+            if old_fields == HISTORY_FIELDS:
+                return
+            rows = list(reader)
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=HISTORY_FIELDS,
+                                extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({k: row.get(k, "") for k in HISTORY_FIELDS})
+        atomic_write_bytes(path, buf.getvalue().encode("utf-8"))
+        print(f"[cycle] history migrated: {len(rows)} rows, "
+              f"+{len(HISTORY_FIELDS) - len(old_fields)} columns", flush=True)
+    except Exception as exc:
+        print(f"[cycle] history migration skipped: {exc}", flush=True)
 
 
 def append_history(path: Path, row: dict) -> None:
@@ -347,10 +473,11 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
             spawn_radius_m=(0.0 if spec.assault
                             else float(cond.get("hunt_spawn_m", 0.0))))
         maze.set_target_position((0.0, 0.0, -10.0))
+        weather = weather_for_scene(scene, seed)
         spawn = maze.spawn_positions(drones)
         drone_list: List[VirtualDrone] = []
         for i in range(drones):
-            d = VirtualDrone(i + 1, client, spawn[i],
+            d = VirtualDrone(i + 1, client, spawn[i], weather=weather,
                              random_seed=(i + 1) * 7919 + maze.seed)
             d.mission.flags = 0
             if weights is not None:
@@ -448,6 +575,7 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
             "pyro_detonations": float(sc.pyro_detonations),
             "pyro_hits": float(sc.pyro_hits),
             "cqb": dict(sc.cqb.stats),
+            "weather": weather.name,
             "time": float(t),
         }
     finally:
@@ -522,20 +650,26 @@ def load_state(path: Path) -> dict:
         return {}
 
 
-def load_scenario_checkpoint(path: Path) -> Optional[dict]:
+def load_scenario_checkpoint(path: Path,
+                             profile: str = "combat") -> Optional[dict]:
     if not path.exists():
         return None
     try:
+        shape = profile_shape(profile)
         data = np.load(str(path))
+        mean = np.asarray(data["mean"], dtype=np.float64)
+        if mean.size != shape[0] * shape[1]:
+            return None
         out = {
-            "mean": clip_weights(data["mean"]),
-            "sigma": np.asarray(data["sigma"], dtype=np.float64).reshape(POLICY_SHAPE),
+            "mean": clip_profile_weights(mean, profile),
+            "sigma": np.asarray(data["sigma"], dtype=np.float64).reshape(shape),
             "generation": int(data["generation"]),
             "best_reward": float(data["best_reward"]),
-            "best_weights": clip_weights(data["best_weights"]),
+            "best_weights": clip_profile_weights(data["best_weights"], profile),
         }
         if "policy_weights" in data.files:
-            out["policy_weights"] = clip_weights(data["policy_weights"])
+            out["policy_weights"] = clip_profile_weights(
+                data["policy_weights"], profile)
         else:
             out["policy_weights"] = out["mean"].copy()
         if "policy_val_reward" in data.files:
@@ -547,7 +681,12 @@ def load_scenario_checkpoint(path: Path) -> Optional[dict]:
         return None
 
 
-def load_base_policy(models_dir: Path, regime: str) -> np.ndarray:
+def load_base_policy(models_dir: Path, regime: str,
+                     profile: str = "combat") -> np.ndarray:
+    if profile and profile != "combat":
+        print(f"[cycle] base policy for {regime}/{profile}: built-in heuristic",
+              flush=True)
+        return default_profile_weights(profile)
     names = (["policy_guided.npz", "defense_policy.npz"] if regime == "guided"
              else ["policy_autonomous.npz", "policy_guided.npz", "defense_policy.npz"])
     for name in names:
@@ -575,6 +714,54 @@ def save_policy_file(path: Path, weights: np.ndarray, spec: ScenarioSpec,
         scenario=np.array(spec.key))
 
 
+# --------------------------------------------------------------- dispatcher
+def run_scenario_episode(spec: ScenarioSpec, weights, cond: dict,
+                         swarm_cfg: SwarmConfig, **kwargs):
+    kind = spec.kind or "combat"
+    if kind == "solo_pvo":
+        return run_solo_pvo_episode(spec, weights, cond, swarm_cfg, **kwargs)
+    if kind == "evade_drone":
+        return run_evasion_drone_episode(spec, weights, cond, swarm_cfg, **kwargs)
+    if kind == "evade_melee":
+        return run_evasion_melee_episode(spec, weights, cond, swarm_cfg, **kwargs)
+    if kind == "race":
+        kw = dict(kwargs)
+        kw.pop("drones", None)
+        return run_race_episode(weights, cond, **kw)
+    return run_episode(spec, weights, cond, swarm_cfg, **kwargs)
+
+
+def _extra_stats_text(spec: ScenarioSpec, st: dict) -> str:
+    kind = spec.kind or "combat"
+    if kind == "solo_pvo":
+        return (f" solo[int={st.get('solo_intercepts', 0):.0f} "
+                f"breach={st.get('solo_breaches', 0):.0f} "
+                f"mag={st.get('mag_alerts', 0):.0f} "
+                f"perim={st.get('perimeter_fixes', 0):.0f}"
+                f"/{st.get('perimeter_error_m', 0):.2f}m]")
+    if kind == "evade_drone":
+        return (f" evade[dodge={st.get('evade_dodges', 0):.0f} "
+                f"hit={st.get('evade_hits', 0):.0f} "
+                f"runs={st.get('evade_runs', 0):.0f} "
+                f"senses[{st.get('sensor_mag_obs', 0):.0f}/"
+                f"{st.get('sensor_vis_obs', 0):.0f}/"
+                f"{st.get('sensor_audio_obs', 0):.0f}]]")
+    if kind == "evade_melee":
+        return (f" evade[dodge={st.get('evade_dodges', 0):.0f} "
+                f"hit={st.get('evade_hits', 0):.0f} "
+                f"attacks={st.get('evade_attacks', 0):.0f} "
+                f"senses[{st.get('sensor_vis_obs', 0):.0f}/"
+                f"{st.get('sensor_audio_obs', 0):.0f}]]")
+    if kind == "race":
+        return (f" race[gates={st.get('race_gates', 0):.0f} "
+                f"laps={st.get('race_laps', 0):.0f} "
+                f"mass={st.get('race_mass_kg', 0):.2f}kg "
+                f"vmax={st.get('race_top_speed', 0):.1f}m/s "
+                f"crash={st.get('race_crashes', 0):.0f} "
+                f"weather={st.get('weather', '')}]")
+    return ""
+
+
 # --------------------------------------------------------------- CEM step
 def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
                      swarm_cfg: SwarmConfig, scenario_index: int,
@@ -584,11 +771,16 @@ def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
                      hud_footer: str = ""
                      ) -> Optional[dict]:
     gen = int(ckpt["generation"]) + 1
-    mean = clip_weights(ckpt["mean"])
-    sigma = np.asarray(ckpt["sigma"], dtype=np.float64).reshape(POLICY_SHAPE)
+    profile = (spec.policy_profile if spec.policy_profile != "none"
+               else "combat")
+    shape = profile_shape(profile)
+    def _clip(W):
+        return clip_profile_weights(W, profile)
+    mean = _clip(ckpt["mean"])
+    sigma = np.asarray(ckpt["sigma"], dtype=np.float64).reshape(shape)
     best_reward = float(ckpt["best_reward"])
-    best_weights = clip_weights(ckpt["best_weights"])
-    policy_weights = clip_weights(ckpt["policy_weights"])
+    best_weights = _clip(ckpt["best_weights"])
+    policy_weights = _clip(ckpt["policy_weights"])
     policy_val_reward = float(ckpt.get("policy_val_reward", -1e18))
 
     rng = np.random.RandomState(
@@ -600,12 +792,12 @@ def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
 
     ep_kwargs = dict(duration=args.episode_seconds, drones=args.drones,
                      stop_check=stop_requested)
-    candidates: List[np.ndarray] = [clip_weights(mean)]
+    candidates: List[np.ndarray] = [_clip(mean)]
     if np.max(np.abs(policy_weights - mean)) > 1e-9:
         candidates.append(policy_weights.copy())
     while len(candidates) < args.population:
-        noise = sigma * rng.randn(*POLICY_SHAPE)
-        candidates.append(clip_weights(mean + noise))
+        noise = sigma * rng.randn(*shape)
+        candidates.append(_clip(mean + noise))
 
     t0 = time.time()
     results: List[Dict[str, float]] = []
@@ -617,9 +809,9 @@ def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
                       f"population {len(candidates)} | elites {args.elites}"),
             "line4": hud_footer,
         }
-        stats = run_episode(spec, cand, train_cond, swarm_cfg,
-                            seed_offset=0, client=client, hud=hud,
-                            hud_ctx=ctx, **ep_kwargs)
+        stats = run_scenario_episode(spec, cand, train_cond, swarm_cfg,
+                                     seed_offset=0, client=client, hud=hud,
+                                     hud_ctx=ctx, **ep_kwargs)
         if stats is None:
             return None
         results.append(stats)
@@ -631,14 +823,14 @@ def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
                    key=lambda i: results[i]["reward"], reverse=True)
     elites_count = max(1, min(args.elites, len(candidates)))
     elite_weights = np.stack([candidates[i] for i in order[:elites_count]], axis=0)
-    mean = clip_weights(elite_weights.mean(axis=0))
+    mean = _clip(elite_weights.mean(axis=0))
     sigma = np.maximum(0.15, elite_weights.std(axis=0) + 0.6 * sigma)
     best_stats = results[order[0]]
     mean_reward = sum(r["reward"] for r in results) / max(1, len(results))
 
     # Validation: the new mean is accepted only if it is not worse than the
     # previously selected policy on the same held-out episode.
-    candidate_weights = clip_weights(mean)
+    candidate_weights = _clip(mean)
     val_ctx = {
         "title": (f"TRAIN CYCLE | {spec.key} | {cond['name']} | gen {gen} | "
                   f"VALIDATE NEW policy (elite mean)"),
@@ -646,9 +838,10 @@ def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
                   f"mean {mean_reward:+6.1f}"),
         "line4": hud_footer,
     }
-    val_candidate = run_episode(spec, candidate_weights, val_cond, swarm_cfg,
-                                seed_offset=0, client=client, hud=hud,
-                                hud_ctx=val_ctx, **ep_kwargs)
+    val_candidate = run_scenario_episode(
+        spec, candidate_weights, val_cond, swarm_cfg,
+        seed_offset=0, client=client, hud=hud,
+        hud_ctx=val_ctx, **ep_kwargs)
     if val_candidate is None:
         return None
     val_ctx_cur = dict(val_ctx)
@@ -656,9 +849,10 @@ def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
                             f"gen {gen} | VALIDATE CURRENT policy")
     val_ctx_cur["line3"] = (f"new policy val {val_candidate['reward']:+6.1f} | "
                             f"current policy replay")
-    val_current = run_episode(spec, policy_weights, val_cond, swarm_cfg,
-                              seed_offset=0, client=client, hud=hud,
-                              hud_ctx=val_ctx_cur, **ep_kwargs)
+    val_current = run_scenario_episode(
+        spec, policy_weights, val_cond, swarm_cfg,
+        seed_offset=0, client=client, hud=hud,
+        hud_ctx=val_ctx_cur, **ep_kwargs)
     if val_current is None:
         return None
     accepted = val_candidate["reward"] >= val_current["reward"]
@@ -696,7 +890,8 @@ def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
           f"{'ACCEPT' if accepted else 'keep'} "
           f"(int={best_stats['intercepted']:.0f} breach={best_stats['breaches']:.0f} "
           f"flags={best_stats['flags']:.0f} walls={best_stats['walls']:.0f} "
-          f"fire={best_stats['gun_hits']:.0f} pyro={best_stats['pyro_hits']:.0f})"
+          f"fire={best_stats['gun_hits']:.0f} pyro={best_stats['pyro_hits']:.0f}"
+          f"{_extra_stats_text(spec, best_stats)})"
           f"{cqb_txt} "
           f"[{wall_s:.0f}s, elapsed {elapsed_fn():.0f}s]", flush=True)
     return {
@@ -725,6 +920,37 @@ def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
             "pyro_detonations": int(best_stats["pyro_detonations"]),
             "pyro_hits": int(best_stats["pyro_hits"]),
             "pvo_intercepts": "", "pvo_impacts": "",
+            "evade_hits": best_stats.get("evade_hits", ""),
+            "evade_dodges": best_stats.get("evade_dodges", ""),
+            "evade_attacks": best_stats.get("evade_attacks", ""),
+            "evade_runs": best_stats.get("evade_runs", ""),
+            "solo_intercepts": best_stats.get("solo_intercepts", ""),
+            "solo_breaches": best_stats.get("solo_breaches", ""),
+            "mag_alerts": best_stats.get("mag_alerts", ""),
+            "mag_windows": best_stats.get("mag_windows", ""),
+            "sensor_mag_obs": best_stats.get("sensor_mag_obs", ""),
+            "sensor_vis_obs": best_stats.get("sensor_vis_obs", ""),
+            "sensor_audio_obs": best_stats.get("sensor_audio_obs", ""),
+            "sensor_perimeter_obs": best_stats.get("sensor_perimeter_obs", ""),
+            "sensor_tracks": best_stats.get("sensor_tracks", ""),
+            "sensor_detect_latency": (
+                round(best_stats["sensor_detect_latency"], 2)
+                if "sensor_detect_latency" in best_stats else ""),
+            "perimeter_fixes": best_stats.get("perimeter_fixes", ""),
+            "perimeter_error_m": (
+                round(best_stats["perimeter_error_m"], 2)
+                if "perimeter_error_m" in best_stats else ""),
+            "race_gates": best_stats.get("race_gates", ""),
+            "race_laps": best_stats.get("race_laps", ""),
+            "race_progress_m": (
+                round(best_stats["race_progress_m"], 2)
+                if "race_progress_m" in best_stats else ""),
+            "race_top_speed": (
+                round(best_stats["race_top_speed"], 2)
+                if "race_top_speed" in best_stats else ""),
+            "race_mass_kg": best_stats.get("race_mass_kg", ""),
+            "race_crashes": best_stats.get("race_crashes", ""),
+            "weather": best_stats.get("weather", ""),
             "episode_seconds": round(args.episode_seconds, 1),
             "wall_s": round(wall_s, 1),
         },
@@ -775,6 +1001,94 @@ def run_pvo_stage(cond: dict, args, elapsed_fn: Callable[[], float],
             "pvo_impacts": round(avg_imp, 1),
             "episode_seconds": pvo_seconds,
             "wall_s": round(wall_s, 1),
+        }
+    }
+
+
+def run_mag_stage(spec: ScenarioSpec, cond: dict, args, elapsed_fn: Callable[[], float],
+                  models_dir: Path, client: Optional[int] = None,
+                  hud: Optional[ShowHud] = None,
+                  hud_footer: str = "") -> Optional[dict]:
+    cycle_dir = models_dir / "cycle"
+    ckpt_path = cycle_dir / f"checkpoint_{spec.key}.npz"
+    ckpt = None
+    if ckpt_path.exists():
+        try:
+            data = np.load(str(ckpt_path))
+            ckpt = {
+                "mean": np.asarray(data["mean"], dtype=float),
+                "sigma": np.asarray(data["sigma"], dtype=float),
+                "generation": int(data["generation"]),
+                "best_reward": float(data["best_reward"]),
+                "best_weights": np.asarray(data["best_weights"], dtype=float),
+                "policy_weights": np.asarray(
+                    data["policy_weights"], dtype=float)
+                    if "policy_weights" in data.files else None,
+                "policy_val_reward": float(
+                    data["policy_val_reward"]) if "policy_val_reward" in data.files else -1e18,
+            }
+            if ckpt["policy_weights"] is None:
+                ckpt["policy_weights"] = ckpt["mean"].copy()
+        except Exception:
+            ckpt = None
+    gen = (int(ckpt["generation"]) + 1) if ckpt else 1
+    ctx = {
+        "title": (f"TRAIN CYCLE | mag_detector | {cond['name']} | gen {gen}"),
+        "line3": ("CEM on onboard/perimeter magnetic detector thresholds "
+                  "(RPM-masked DSP + multi-post trilateration)"),
+        "line4": hud_footer,
+    }
+    if hud is not None:
+        hud.update([], [ctx["title"], ctx["line3"], "", hud_footer])
+    res = train_mag_generation(ckpt, gen=gen, population=args.population,
+                               elites=args.elites, seed=args.seed)
+    save_npz_atomic(
+        ckpt_path,
+        mean=np.asarray(res["mean"], dtype=float),
+        sigma=np.asarray(res["sigma"], dtype=float),
+        generation=np.array(gen),
+        best_weights=np.asarray(res["best_weights"], dtype=float),
+        best_reward=np.array(res["best_reward"]),
+        policy_weights=np.asarray(res["policy_weights"], dtype=float),
+        policy_val_reward=np.array(res["policy_val_reward"]),
+        location=np.array(cond["name"]))
+    m = res["metrics"]
+    tun = res["tuning"]
+    print(f"[cycle] {'mag_detector':17s} loc={cond['name']:11s} gen={gen:4d} "
+          f"train best={m['train_best']:+6.1f} mean={m['train_mean']:+6.1f} "
+          f"val new={m['val_candidate']:+6.1f} cur={m['val_current']:+6.1f} "
+          f"{'ACCEPT' if m['accepted'] else 'keep'} "
+          f"on[thr={tun['onboard']['threshold_db']:.1f} "
+          f"conf={tun['onboard']['alert_min_conf']:.0f}] "
+          f"per[thr={tun['perimeter']['threshold_db']:.1f} "
+          f"conf={tun['perimeter']['alert_min_conf']:.0f}] "
+          f"[{res['wall_s']:.0f}s, elapsed {elapsed_fn():.0f}s]", flush=True)
+    return {
+        "row": {
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "elapsed_s": round(elapsed_fn(), 1),
+            "scenario": spec.key, "regime": spec.regime,
+            "location": cond["name"], "generation": gen,
+            "train_best": round(m["train_best"], 2),
+            "train_mean": round(m["train_mean"], 2),
+            "val_candidate": round(m["val_candidate"], 2),
+            "val_current": round(m["val_current"], 2),
+            "accepted": int(m["accepted"]),
+            "intercepted": "", "breaches": "", "walls": "", "flags": "",
+            "gun_shots": "", "gun_hits": "", "evasions": "",
+            "pyro_launches": "", "pyro_detonations": "", "pyro_hits": "",
+            "pvo_intercepts": "", "pvo_impacts": "",
+            "mag_score": round(m["train_best"], 2),
+            "mag_threshold_onboard": round(
+                tun["onboard"]["threshold_db"], 2),
+            "mag_conf_onboard": round(
+                tun["onboard"]["alert_min_conf"], 1),
+            "mag_threshold_perimeter": round(
+                tun["perimeter"]["threshold_db"], 2),
+            "mag_conf_perimeter": round(
+                tun["perimeter"]["alert_min_conf"], 1),
+            "episode_seconds": 0.0,
+            "wall_s": round(res["wall_s"], 1),
         }
     }
 
@@ -863,6 +1177,7 @@ def main(argv=None) -> int:
               "checkpoints removed", flush=True)
 
     _repair_history(history_path)
+    _migrate_history(history_path)
 
     if args.vision_model and Path(args.vision_model).exists():
         if load_white_flag_classifier(args.vision_model):
@@ -991,13 +1306,22 @@ def main(argv=None) -> int:
                 result = run_pvo_stage(cond, args, elapsed,
                                        client=show_client, hud=hud,
                                        hud_footer=footer)
+            elif spec.kind == "mag_train":
+                result = run_mag_stage(spec, cond, args, elapsed, models_dir,
+                                       client=show_client, hud=hud,
+                                       hud_footer=footer)
             else:
-                ckpt = load_scenario_checkpoint(ckpt_paths[spec.key])
+                profile = spec.policy_profile or "combat"
+                ckpt = load_scenario_checkpoint(
+                    ckpt_paths[spec.key], profile)
                 if ckpt is None:
-                    base = base_policies.get(spec.regime, base_policies["guided"])
-                    sigma = np.zeros(POLICY_SHAPE, dtype=np.float64)
-                    sigma[0:2, :] = 1.0
-                    sigma[2, :] = 10.0
+                    if profile == "combat":
+                        base = base_policies.get(
+                            spec.regime, base_policies["guided"])
+                    else:
+                        base = load_base_policy(
+                            models_dir, spec.regime, profile)
+                    sigma = default_profile_sigma(profile)
                     ckpt = {
                         "mean": base.copy(), "sigma": sigma, "generation": 0,
                         "best_reward": -1e18, "best_weights": base.copy(),
@@ -1005,10 +1329,12 @@ def main(argv=None) -> int:
                         "policy_val_reward": -1e18,
                     }
                     print(f"[cycle] {spec.key}: new training state "
-                          f"(starting from base policy)", flush=True)
+                          f"(profile={profile}, starting from base policy)",
+                          flush=True)
                 else:
                     print(f"[cycle] {spec.key}: resuming generation "
-                          f"{ckpt['generation']} from checkpoint", flush=True)
+                          f"{ckpt['generation']} from checkpoint "
+                          f"(profile={profile})", flush=True)
                 result = train_generation(spec, cond, ckpt, args, swarm_cfg,
                                           scenario_idx, models_dir, elapsed,
                                           client=show_client, hud=hud,
@@ -1021,7 +1347,8 @@ def main(argv=None) -> int:
             append_history(history_path, result["row"])
             # Viewer: replay the final result of this generation (selected
             # policy) so the accepted/kept outcome is visible on screen.
-            if show_client is not None and spec.regime != "pvo":
+            if (show_client is not None and
+                    spec.regime not in ("pvo", "mag")):
                 accepted = bool(result["row"]["accepted"])
                 gen = int(result["row"]["generation"])
                 val_cond = dict(cond)
@@ -1039,11 +1366,11 @@ def main(argv=None) -> int:
                               f"flags {result['row']['flags']}"),
                     "line4": hud_footer(),
                 }
-                run_episode(spec, result["policy_weights"], val_cond,
-                            swarm_cfg, duration=args.episode_seconds,
-                            drones=args.drones, seed_offset=0,
-                            client=show_client, hud=hud, hud_ctx=ctx,
-                            stop_check=stop_requested)
+                run_scenario_episode(
+                    spec, result["policy_weights"], val_cond, swarm_cfg,
+                    duration=args.episode_seconds, drones=args.drones,
+                    seed_offset=0, client=show_client, hud=hud, hud_ctx=ctx,
+                    stop_check=stop_requested)
                 time.sleep(0.8)
             total_steps += 1
             scenario_idx = (scenario_idx + 1) % len(SCENARIOS)

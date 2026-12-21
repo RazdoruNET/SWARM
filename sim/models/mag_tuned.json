@@ -1,0 +1,20 @@
+{
+  "onboard": {
+    "threshold_db": 12.0,
+    "alert_min_conf": 35.0
+  },
+  "perimeter": {
+    "threshold_db": 12.0,
+    "alert_min_conf": 35.0
+  },
+  "metrics": {
+    "generation": 1,
+    "train_best": 4.333458022715417,
+    "train_mean": 4.266569824814354,
+    "val_candidate": 4.074650844966541,
+    "val_current": 4.273425419934128,
+    "accepted": false,
+    "onboard_score": 2.0949999999999998,
+    "perimeter_score": 2.2384580227154176
+  }
+}

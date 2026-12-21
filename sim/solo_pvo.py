@@ -1,0 +1,406 @@
+"""Single-drone PVO against fibre-optic and short-range attack drones.
+
+Two operation modes share one scenario runner:
+
+* ``onboard``   -- the friendly drone relies on its own multi-modal senses,
+  with the onboard magnetic-inductive detector (firmware/onboard DSP) as the
+  primary long-range cue during RPM self-masking;
+* ``perimeter`` -- the friendly drone cooperates with a Perimeter network of
+  stationary 24-bit magnetic posts (multi-post frequency association,
+  amplitude-range inversion and trilateration), receiving fixes over radio.
+
+Enemy fibre-optic drones are fast with a weaker/smaller magnetic signature;
+short-range attack drones are slower with a stronger signature.
+"""
+
+from __future__ import annotations
+
+import math
+import random
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Deque, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import pybullet as p
+
+from evasion_scenarios import _make_drone_body, _reachable, _bfs_path
+from mag_detector import (
+    MagneticSource,
+    PerimeterMagNetwork,
+)
+from mag_training import load_tuning
+from racing import _ensure_scene
+from threat_senses import ThreatEntity, ThreatSensorSuite
+from virtual_drone import VirtualDrone
+from weather import weather_for_scene
+
+PHYSICS_DT = 0.01
+ASSET_Z = 0.55
+INTERCEPT_RADIUS_M = 0.92
+BREACH_RADIUS_M = 0.95
+ENEMY_TYPES = (
+    # kind, speed m/s, magnetic freq Hz, moment
+    ("drone_fpv", 4.2, 2140.0, 0.55),
+    ("drone_short", 2.7, 2710.0, 1.0),
+)
+PERIMETER_PERIOD_S = 0.08
+PERIMETER_NODE_COUNT = 4
+
+
+@dataclass
+class SoloEnemy:
+    enemy_id: object
+    kind: str
+    speed: float
+    freq_hz: float
+    moment: float
+    x: float = 0.0
+    y: float = 0.0
+    z: float = ASSET_Z
+    body_id: int = -1
+    path: Deque[Tuple[int, int]] = field(default_factory=deque)
+    alive: bool = True
+    respawn_at: float = -1.0
+    vx: float = 0.0
+    vy: float = 0.0
+    vz: float = 0.0
+
+    @property
+    def category(self) -> str:
+        return "drone"
+
+
+def _bfs_hops(maze, start: Tuple[int, int]) -> Dict[Tuple[int, int], int]:
+    dist = {start: 0}
+    q: Deque[Tuple[int, int]] = deque([start])
+    while q:
+        c = q.popleft()
+        r, col = c
+        nbs = []
+        if col + 1 < maze.cols and maze.open_east[r][col]:
+            nbs.append((r, col + 1))
+        if col - 1 >= 0 and maze.open_east[r][col - 1]:
+            nbs.append((r, col - 1))
+        if r + 1 < maze.rows and maze.open_north[r][col]:
+            nbs.append((r + 1, col))
+        if r - 1 >= 0 and maze.open_north[r - 1][col]:
+            nbs.append((r - 1, col))
+        for nb in nbs:
+            if nb not in dist:
+                dist[nb] = dist[c] + 1
+                q.append(nb)
+    return dist
+
+
+def _pick_spawn_cells(maze, asset_cell: Tuple[int, int], rng: random.Random,
+                      count: int = 8) -> List[Tuple[int, int]]:
+    hops = _bfs_hops(maze, asset_cell)
+    spawn = []
+    for cell, d in hops.items():
+        cx, cy = maze.cell_center(*cell)
+        r = math.hypot(cx - maze.start_center[0], cy - maze.start_center[1])
+        if 4.2 <= r <= 14.0 and 2 <= d <= 14:
+            spawn.append(cell)
+    if not spawn:
+        cells = [c for c in hops if c != asset_cell]
+        cells.sort(key=lambda c: hops[c], reverse=True)
+        spawn = cells[:max(count, 4)]
+    rng.shuffle(spawn)
+    return spawn[:max(1, count)]
+
+
+def _place_enemy(e: SoloEnemy, maze, spawn_cell: Tuple[int, int]) -> None:
+    cx, cy = maze.cell_center(*spawn_cell)
+    asset_cell = maze.point_to_cell(*maze.start_center)
+    e.x, e.y, e.z = cx, cy, ASSET_Z
+    e.path = deque(_bfs_path(maze, spawn_cell, asset_cell)[1:])
+    e.alive = True
+    e.respawn_at = -1.0
+    if e.body_id >= 0:
+        try:
+            p.resetBasePositionAndOrientation(
+                e.body_id, [e.x, e.y, e.z], (0.0, 0.0, 0.0, 1.0),
+                physicsClientId=e._client)
+        except Exception:
+            pass
+
+
+def _perimeter_node_positions(maze) -> List[Tuple[float, float, float]]:
+    ax, ay = maze.start_center
+    radius = max(3.0, min(8.0, min(maze.width, maze.height) * 0.28))
+    # Deliberately irregular post geometry avoids the mirror-ghost ambiguity
+    # of a perfectly symmetric square constellation in amplitude-only fixes.
+    angles = (0.25, 1.42, 2.86, 4.37)
+    radii = (1.02, 0.84, 1.16, 0.92)
+    heights = (1.15, 1.32, 1.08, 1.26)
+    nodes = []
+    for ang, rk, h in zip(angles, radii, heights):
+        x = ax + math.cos(ang) * radius * rk
+        y = ay + math.sin(ang) * radius * rk
+        x = max(maze.x0 + 0.35, min(maze.x1 - 0.35, x))
+        y = max(maze.y0 + 0.35, min(maze.y1 - 0.35, y))
+        nodes.append((x, y, h))
+    return nodes
+
+
+def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
+                         duration: float = 12.0, drones: int = 1,
+                         seed_offset: int = 0, render_fpv: bool = False,
+                         stop_check=None, client: Optional[int] = None,
+                         hud=None,
+                         hud_ctx: Optional[Dict[str, str]] = None
+                         ) -> Optional[Dict[str, float]]:
+    scene = cond["scene"]
+    seed = int(cond["seed"]) + int(seed_offset)
+    own_client = client is None
+    if own_client:
+        client = p.connect(p.DIRECT)
+    try:
+        maze = _ensure_scene(client, scene, seed)
+        weather = weather_for_scene(scene, seed)
+        rng = random.Random(seed * 41 + 13)
+        asset_xy = maze.start_center
+        asset_cell = maze.point_to_cell(*asset_xy)
+        spawn_cells = _pick_spawn_cells(maze, asset_cell, rng, 12)
+
+        friendly = VirtualDrone(1, client, (asset_xy[0], asset_xy[1], ASSET_Z),
+                                weather=weather, random_seed=seed * 23 + 5)
+        friendly.mission.flags = 0
+        if weights is not None:
+            friendly.policy_weights = np.asarray(weights, dtype=float).copy()
+        friendly.force_autonomous(0.0)
+        occluders = set(maze.wall_ids) | set(maze.obstacle_ids)
+        tuning = load_tuning()
+        suite = ThreatSensorSuite(
+            client, occluders=occluders, seed=seed * 107 + 19,
+            threshold_db=tuning["onboard"]["threshold_db"],
+            alert_min_conf=tuning["onboard"]["alert_min_conf"])
+
+        mode = str(getattr(spec, "detection_mode", "onboard") or "onboard")
+        perimeter = None
+        perimeter_node_pos = _perimeter_node_positions(maze)
+        if mode == "perimeter":
+            perimeter = PerimeterMagNetwork(
+                perimeter_node_pos, seed=seed * 31 + 3,
+                threshold_db=tuning["perimeter"]["threshold_db"],
+                alert_min_conf=tuning["perimeter"]["alert_min_conf"])
+        net_accum = 0.0
+        perimeter_fixes_total = 0
+        perimeter_error_sum = 0.0
+        perimeter_error_count = 0
+        last_perimeter_target = None
+
+        enemy_count = max(1, int(getattr(spec, "attackers", 0) or 2))
+        enemies: List[SoloEnemy] = []
+        for i in range(enemy_count):
+            kind, speed, freq, moment = ENEMY_TYPES[i % len(ENEMY_TYPES)]
+            cell = spawn_cells[i % len(spawn_cells)]
+            cx, cy = maze.cell_center(*cell)
+            body = _make_drone_body(client, (cx, cy, ASSET_Z))
+            e = SoloEnemy(enemy_id=f"e{i+1}", kind=kind, speed=speed,
+                          freq_hz=freq, moment=moment, body_id=body)
+            e._client = client  # type: ignore[attr-defined]
+            _place_enemy(e, maze, cell)
+            enemies.append(e)
+        if hud is not None:
+            try:
+                dist = max(maze.width, maze.height) * 0.82 + 2.0
+                p.resetDebugVisualizerCamera(dist, 0.0, -89.0, (0.0, 0.0, 0.4),
+                                             physicsClientId=client)
+                maze.set_ceiling_visible(False)
+            except Exception:
+                pass
+        t = 0.0
+        intercepts = 0
+        breaches = 0
+        target_id = None
+        while t < duration:
+            if stop_check is not None and stop_check():
+                return None
+            t += PHYSICS_DT
+            # Build threat entities from living enemies for the sensor suite.
+            threats: List[ThreatEntity] = []
+            mag_sources: List[MagneticSource] = []
+            for e in enemies:
+                if not e.alive:
+                    continue
+                threats.append(ThreatEntity(
+                    entity_id=e.enemy_id, kind=e.kind,
+                    position=(e.x, e.y, e.z), velocity=(e.vx, e.vy, e.vz),
+                    magnetic_moment=e.moment, mag_freq_hz=e.freq_hz))
+                mag_sources.append(MagneticSource(
+                    source_id=e.enemy_id, x=e.x, y=e.y, z=e.z,
+                    freq_hz=e.freq_hz, moment=e.moment))
+            suite.update(friendly, threats, t, PHYSICS_DT, weather)
+            if perimeter is not None:
+                net_accum += PHYSICS_DT
+                if net_accum >= PERIMETER_PERIOD_S:
+                    fixes = perimeter.update_all(net_accum, t, mag_sources)
+                    net_accum = 0.0
+                    if fixes:
+                        perimeter_fixes_total += len(fixes)
+                        for fx in fixes:
+                            if fx.error_m > 0.0:
+                                perimeter_error_sum += fx.error_m
+                                perimeter_error_count += 1
+                        suite.inject_perimeter_fixes(fixes, t)
+            # Choose the most asset-threatening fused track as the target.
+            best_track = None
+            best_score = -1e18
+            for tr in suite.fusion.tracks:
+                if t - tr.last_seen > 1.0 or tr.confidence < 0.12:
+                    continue
+                tx, ty, tz = tr.position_at(t)
+                d_asset = math.hypot(tx - asset_xy[0], ty - asset_xy[1])
+                # Tracks close to the asset are the urgent ones; confidence
+                # and approaching trend bias the selection.
+                score = tr.confidence * (2.0 + 8.0 / (1.0 + d_asset))
+                if tr.approaching:
+                    score *= 1.25
+                if tr.category == "drone":
+                    score *= 1.2
+                if score > best_score:
+                    best_score = score
+                    best_track = tr
+            if best_track is not None:
+                tx, ty, _tz = best_track.position_at(t)
+                friendly.training_target = (tx, ty, ASSET_Z)
+                friendly.training_chase = True
+                target_id = best_track.track_id
+            else:
+                # Patrol a small orbit around the defended asset.
+                ang = 0.8 * t + 0.4
+                friendly.training_target = (
+                    asset_xy[0] + 1.1 * math.cos(ang),
+                    asset_xy[1] + 1.1 * math.sin(ang), ASSET_Z)
+                friendly.training_chase = False
+                target_id = None
+            friendly.step_control(t, PHYSICS_DT, None, friendly.training_target)
+            # Enemy movement along BFS path to the asset; intercept/breach.
+            for e in enemies:
+                if not e.alive:
+                    if e.respawn_at >= 0.0 and t >= e.respawn_at:
+                        cell = rng.choice(spawn_cells)
+                        _place_enemy(e, maze, cell)
+                    continue
+                dist_asset = math.hypot(e.x - asset_xy[0], e.y - asset_xy[1])
+                dist_friend = math.sqrt(
+                    (e.x - friendly.position[0]) ** 2 +
+                    (e.y - friendly.position[1]) ** 2 +
+                    (e.z - friendly.position[2]) ** 2)
+                if dist_friend <= INTERCEPT_RADIUS_M:
+                    intercepts += 1
+                    e.alive = False
+                    e.respawn_at = t + 1.0
+                    if e.body_id >= 0:
+                        try:
+                            p.resetBasePositionAndOrientation(
+                                e.body_id, [0.0, 0.0, -10.0],
+                                (0.0, 0.0, 0.0, 1.0), physicsClientId=client)
+                        except Exception:
+                            pass
+                    continue
+                if dist_asset <= BREACH_RADIUS_M:
+                    breaches += 1
+                    e.alive = False
+                    e.respawn_at = t + 1.2
+                    if e.body_id >= 0:
+                        try:
+                            p.resetBasePositionAndOrientation(
+                                e.body_id, [0.0, 0.0, -10.0],
+                                (0.0, 0.0, 0.0, 1.0), physicsClientId=client)
+                        except Exception:
+                            pass
+                    continue
+                while e.path and math.hypot(
+                        maze.cell_center(*e.path[0])[0] - e.x,
+                        maze.cell_center(*e.path[0])[1] - e.y) < 0.5:
+                    e.path.popleft()
+                if e.path:
+                    tx, ty = maze.cell_center(*e.path[0])
+                else:
+                    tx, ty = asset_xy
+                dx, dy = tx - e.x, ty - e.y
+                dl = math.hypot(dx, dy)
+                step = min(dl, e.speed * PHYSICS_DT)
+                if dl > 1e-5:
+                    e.vx, e.vy = dx / dl * e.speed, dy / dl * e.speed
+                    e.x += dx / dl * step
+                    e.y += dy / dl * step
+                e.vz = (ASSET_Z - e.z) * 2.0
+                e.z += (ASSET_Z - e.z) * min(1.0, 4.0 * PHYSICS_DT)
+                if e.body_id >= 0:
+                    try:
+                        yaw = math.atan2(dy, dx)
+                        p.resetBasePositionAndOrientation(
+                            e.body_id, [e.x, e.y, e.z],
+                            p.getQuaternionFromEuler([0.0, 0.0, yaw]),
+                            physicsClientId=client)
+                    except Exception:
+                        pass
+            try:
+                p.stepSimulation(physicsClientId=client)
+            except p.error:
+                if not own_client and not p.isConnected(physicsClientId=client):
+                    return None
+                raise
+            friendly._read_pose()
+            friendly.update_contacts(maze, t)
+            if hud is not None and time.time() - getattr(hud, "last_update", 0.0) >= 0.05:
+                hud.last_update = time.time()
+                live_tracks = [tr for tr in suite.fusion.tracks
+                               if t - tr.last_seen < 0.8]
+                alive = sum(1 for e in enemies if e.alive)
+                hud.update([friendly], [
+                    (hud_ctx or {}).get("title", "TRAIN CYCLE | solo_pvo"),
+                    (f"t={t:4.1f}/{duration:.1f}s | int {intercepts} breach {breaches} "
+                     f"enemies {alive} tracks {len(live_tracks)} "
+                     f"mag_alert={suite.magnetic.alerts} "
+                     f"perim_fixes={perimeter_fixes_total} "
+                     f"walls {friendly.wall_touches}"),
+                    (hud_ctx or {}).get("line3", ""),
+                    (hud_ctx or {}).get("line4", ""),
+                ])
+        walls = float(friendly.wall_touches)
+        mag_alert_detections = float(suite.magnetic.alerts)
+        reward = (30.0 * intercepts - 35.0 * breaches - 1.0 * walls
+                  + 0.03 * float(suite.fusion.magnetic_observations)
+                  + 0.05 * float(suite.fusion.visual_observations)
+                  + 0.04 * float(suite.fusion.acoustic_observations)
+                  + 0.12 * float(perimeter_fixes_total)
+                  + 0.3 * float(duration))
+        return {
+            "reward": float(reward),
+            "intercepted": float(intercepts),
+            "breaches": float(breaches),
+            "walls": walls,
+            "flags": 0.0,
+            "gun_shots": 0.0,
+            "gun_hits": 0.0,
+            "evasions": 0.0,
+            "pyro_launches": 0.0,
+            "pyro_detonations": 0.0,
+            "pyro_hits": 0.0,
+            "solo_intercepts": float(intercepts),
+            "solo_breaches": float(breaches),
+            "mag_alerts": mag_alert_detections,
+            "mag_windows": float(suite.magnetic.windows),
+            "sensor_mag_obs": float(suite.fusion.magnetic_observations),
+            "sensor_vis_obs": float(suite.fusion.visual_observations),
+            "sensor_audio_obs": float(suite.fusion.acoustic_observations),
+            "sensor_perimeter_obs": float(suite.fusion.perimeter_observations),
+            "perimeter_fixes": float(perimeter_fixes_total),
+            "perimeter_error_m": float(
+                perimeter_error_sum / max(1, perimeter_error_count)),
+            "perimeter_nodes": float(len(perimeter_node_pos)),
+            "weather": weather.name,
+            "time": float(t),
+        }
+    finally:
+        if own_client:
+            try:
+                p.disconnect(physicsClientId=client)
+            except Exception:
+                pass

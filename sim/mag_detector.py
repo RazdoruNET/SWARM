@@ -439,8 +439,6 @@ class MagDetectorDsp:
                 harmonic = True
                 break
 
-        if cfg.use_baseline or (not cfg.use_avg and cfg.variant == "onboard"):
-            peak_raw = 0
         if cfg.variant in ("onboard", "perimeter"):
             norm = (amp_linear / cfg.full_scale) * 65535.0
             if norm <= 0.0:
@@ -620,7 +618,10 @@ class MagTracker:
         out.confidence = int(_round_half_away_positive(confidence)) if self.valid else 0
         if self.valid:
             f = self.freq_hz
-            out.freq_hz = 0.0 if f <= 0.0 else (65535.0 if f >= 65535.0 else float(f))
+            # Firmware reports frequency as an integer uint16 (lroundf).
+            out.freq_hz = (0.0 if f <= 0.0 else
+                           65535.0 if f >= 65535.0 else
+                           float(_round_half_away_positive(f)))
             out.snr_db = self.snr_db
             out.amp_db = self.amp_ema_db
             out.noise_floor_db = self.noise_floor_db
@@ -812,6 +813,25 @@ class MagSensorSim:
         return self.last_track
 
 
+def estimate_range_from_amp(variant: str, amp_db: float) -> Optional[float]:
+    """Invert detector amplitude (dBFS) to range under the 1/r^falloff model.
+
+    Adds the average Blackman-Harris scalloping bias (~0.5 dB) measured on the
+    firmware DSP so steady tones give an unbiased range.
+    """
+    cal = SENSOR_CALIBRATION[variant]
+    cfg = CONFIGS[variant]
+    ref_db = 20.0 * math.log10(cal.ref_amp_counts / cfg.full_scale)
+    delta_db = ref_db + 0.5 - float(amp_db)
+    exp = delta_db / (20.0 * cal.falloff)
+    if not math.isfinite(exp) or abs(exp) > 6.0:
+        return None
+    r = cal.ref_dist_m * (10.0 ** exp)
+    if r <= 0.25 or r > 80.0:
+        return None
+    return float(r)
+
+
 # --------------------------------------------------------------------------
 #  Perimeter multi-post fusion (frequency association + range trilateration)
 # --------------------------------------------------------------------------
@@ -853,6 +873,7 @@ class PerimeterMagNetwork:
         self.fixes = 0
         self.false_alerts = 0
         self._last_alert_ids: set = set()
+        self._smooth: Dict[int, Tuple[float, float, float]] = {}
 
     def reset(self) -> None:
         for node in self.nodes:
@@ -861,19 +882,10 @@ class PerimeterMagNetwork:
         self.fixes = 0
         self.false_alerts = 0
         self._last_alert_ids = set()
+        self._smooth.clear()
 
     def _range_from_amp(self, amp_db: float) -> Optional[float]:
-        cal = SENSOR_CALIBRATION["perimeter"]
-        ref_db = 20.0 * math.log10(cal.ref_amp_counts / 8388608.0)
-        # amp_db = ref_db - 20*falloff*log10(r/ref_dist)
-        delta_db = ref_db - float(amp_db)
-        exp = delta_db / (20.0 * cal.falloff)
-        if abs(exp) > 6.0:
-            return None
-        r = cal.ref_dist_m * (10.0 ** exp)
-        if r <= 0.25 or r > 80.0:
-            return None
-        return float(r)
+        return estimate_range_from_amp("perimeter", amp_db)
 
     @staticmethod
     def _trilaterate(measurements: Sequence[Tuple[float, float, float]]
@@ -925,14 +937,86 @@ class PerimeterMagNetwork:
         res = math.sqrt(res / len(measurements))
         return x, y, res
 
-    def update(self, dt_s: float, now_s: float,
-               sources: Sequence[MagneticSource]) -> PerimeterFix:
+    @staticmethod
+    def _localize_ratio(meas_db: Sequence[Tuple[float, float, float]],
+                        falloff: float, initial: Tuple[float, float]
+                        ) -> Optional[Tuple[float, float]]:
+        """Locate a source from inter-post amplitude ratios.
+
+        Absolute amplitude depends on the (unknown) target magnetic moment;
+        amplitude differences between posts cancel it and give a robust
+        least-squares fix.  Requires >=3 posts for a 2-D solution.
+        """
+        if len(meas_db) < 3:
+            return None
+        k = 20.0 * falloff / math.log(10.0)
+        ref = max(meas_db, key=lambda m: m[2])
+        xi = np.asarray([m[0] for m in meas_db], dtype=np.float64)
+        yi = np.asarray([m[1] for m in meas_db], dtype=np.float64)
+        ai = np.asarray([m[2] for m in meas_db], dtype=np.float64)
+        mx, my = float(xi.mean()), float(yi.mean())
+
+        def residual(px: float, py: float) -> np.ndarray:
+            r = np.sqrt((px - xi) ** 2 + (py - yi) ** 2) + 1e-6
+            r0 = math.hypot(px - ref[0], py - ref[1]) + 1e-6
+            return (ai - ref[2]) + k * (np.log(r) - math.log(r0))
+
+        # Coarse grid over the post constellation padded by 2 m finds the
+        # correct basin even when the unknown target moment biases absolute
+        # range estimates by tens of percent.
+        gx0, gx1 = float(xi.min()) - 2.0, float(xi.max()) + 2.0
+        gy0, gy1 = float(yi.min()) - 2.0, float(yi.max()) + 2.0
+        n_grid = 13
+        grid = []
+        for iy in range(n_grid):
+            gy = gy0 + (gy1 - gy0) * iy / (n_grid - 1)
+            for ix in range(n_grid):
+                gx = gx0 + (gx1 - gx0) * ix / (n_grid - 1)
+                res = residual(gx, gy)
+                grid.append((float(np.dot(res, res)), gx, gy))
+        grid.sort(key=lambda t: t[0])
+        starts = [(g[1], g[2]) for g in grid[:3]]
+        starts.extend([(float(initial[0]), float(initial[1])), (mx, my)])
+
+        best_xy: Optional[Tuple[float, float]] = None
+        best_cost = 1e30
+        for sx0, sy0 in starts:
+            x, y = sx0, sy0
+            for _ in range(14):
+                res = residual(x, y)
+                cost = float(np.dot(res, res))
+                if cost < 1e-7:
+                    break
+                eps = 0.02
+                rx = (residual(x + eps, y) - residual(x - eps, y)) / (2.0 * eps)
+                ry = (residual(x, y + eps) - residual(x, y - eps)) / (2.0 * eps)
+                J = np.stack((rx, ry), axis=1)
+                try:
+                    step, *_ = np.linalg.lstsq(J, -res, rcond=None)
+                except Exception:
+                    break
+                sx = float(np.clip(step[0], -1.5, 1.5))
+                sy = float(np.clip(step[1], -1.5, 1.5))
+                x += sx
+                y += sy
+                if abs(sx) + abs(sy) < 1e-3:
+                    break
+            if not (math.isfinite(x) and math.isfinite(y)):
+                continue
+            cost = float(np.dot(residual(x, y), residual(x, y)))
+            if cost < best_cost:
+                best_cost = cost
+                best_xy = (x, y)
+        return best_xy
+
+    def update_all(self, dt_s: float, now_s: float,
+                   sources: Sequence[MagneticSource]) -> List[PerimeterFix]:
+        """Run all posts and return every frequency-associated fix."""
         active: List[Tuple[PerimeterNode, MagTrackResult]] = []
         for node in self.nodes:
             trk = node.sensor.update(dt_s, now_s, sources, None)
             if trk.alert and trk.track_valid and trk.freq_hz > 0.0:
                 active.append((node, trk))
-        # False-alert bookkeeping: alert without any matching source frequency.
         if active:
             alert_keys = {(n.node_id, round(t.freq_hz)) for n, t in active}
             src_freqs = [s.freq_hz for s in sources if s.moment > 0.0]
@@ -946,28 +1030,33 @@ class PerimeterMagNetwork:
                                     if k in alert_keys}
         else:
             self._last_alert_ids = set()
-
         if len(active) < 2:
-            self.last_fix = PerimeterFix()
-            return self.last_fix
+            return []
 
-        # Associate detections by frequency (closest frequency cluster) and
-        # triangulate from amplitude-derived ranges.
-        best_fix: Optional[PerimeterFix] = None
-        best_score = -1.0
-        for _i, (ref_node, ref_trk) in enumerate(active):
+        fixes: List[PerimeterFix] = []
+        consumed: set = set()
+        for ref_node, ref_trk in active:
+            if ref_node.node_id in consumed:
+                continue
             cluster = [(n, t) for n, t in active
                        if abs(t.freq_hz - ref_trk.freq_hz)
                        <= max(45.0, 0.035 * ref_trk.freq_hz)]
+            cluster_ids = {n.node_id for n, _ in cluster}
             if len(cluster) < 2:
                 continue
+            # Saturated posts distort amplitude ratios; drop them when
+            # enough clean posts remain (firmware flags SATURATED per post).
+            clean = [(n, t) for n, t in cluster if not t.saturated]
+            used_cluster = clean if len(clean) >= 2 else cluster
             meas = []
+            meas_db = []
             conf = 0
-            for node, trk in cluster:
+            for node, trk in used_cluster:
                 r = self._range_from_amp(trk.amp_db)
-                if r is None:
-                    continue
-                meas.append((node.position[0], node.position[1], r))
+                if r is not None:
+                    meas.append((node.position[0], node.position[1], r))
+                meas_db.append((node.position[0], node.position[1],
+                                float(trk.amp_db)))
                 conf += int(trk.confidence)
             if len(meas) < 2:
                 continue
@@ -975,30 +1064,72 @@ class PerimeterMagNetwork:
             if sol is None:
                 continue
             x, y, res = sol
+            if len(meas_db) >= 3:
+                ratio_sol = self._localize_ratio(
+                    meas_db, SENSOR_CALIBRATION["perimeter"].falloff,
+                    (x, y))
+                if ratio_sol is not None:
+                    rx, ry = ratio_sol
+                    # Compare residual in logarithm space; accept ratio fix
+                    # if it stays near the absolute-range solution or is
+                    # geometrically plausible.
+                    if abs(rx - x) <= 8.0 and abs(ry - y) <= 8.0:
+                        x, y = rx, ry
+                        res = 0.0
+                        for xi, yi, ri in meas:
+                            res += (math.hypot(x - xi, y - yi) - ri) ** 2
+                        res = math.sqrt(res / len(meas)) * 0.5
             avg_conf = conf / len(cluster)
-            score = avg_conf - 4.0 * res
-            if score > best_score:
-                best_score = score
-                best_fix = PerimeterFix(
-                    valid=True, x=x, y=y,
-                    freq_hz=sum(t.freq_hz for _, t in cluster) / len(cluster),
-                    confidence=int(min(100.0, avg_conf)),
-                    nodes_used=len(meas), residual_m=res)
-        if best_fix is not None and best_fix.residual_m <= 4.0:
-            # Track error against the strongest matching true source if given.
+            fix = PerimeterFix(
+                valid=True, x=x, y=y,
+                freq_hz=sum(t.freq_hz for _, t in cluster) / len(cluster),
+                confidence=int(min(100.0, avg_conf)),
+                nodes_used=len(meas), residual_m=res)
             matches = [s for s in sources
-                       if abs(s.freq_hz - best_fix.freq_hz)
+                       if abs(s.freq_hz - fix.freq_hz)
                        <= max(60.0, 0.04 * s.freq_hz)]
             if matches:
                 nearest = min(matches, key=lambda s: math.hypot(
-                    s.x - best_fix.x, s.y - best_fix.y))
-                best_fix.error_m = math.hypot(nearest.x - best_fix.x,
-                                              nearest.y - best_fix.y)
-            self.last_fix = best_fix
-            self.fixes += 1
-        else:
+                    s.x - fix.x, s.y - fix.y))
+                fix.error_m = math.hypot(nearest.x - fix.x,
+                                         nearest.y - fix.y)
+            if fix.residual_m <= 4.0:
+                # Light temporal smoothing per frequency cluster: the posts
+                # emit fixes at 8-16 Hz while the target moves smoothly.
+                key = int(round(fix.freq_hz / 25.0))
+                prev = self._smooth.get(key)
+                if prev is not None and now_s - prev[2] <= 0.6:
+                    a = 0.45
+                    fix.x = a * fix.x + (1.0 - a) * prev[0]
+                    fix.y = a * fix.y + (1.0 - a) * prev[1]
+                    if matches:
+                        nearest = min(matches, key=lambda s: math.hypot(
+                            s.x - fix.x, s.y - fix.y))
+                        fix.error_m = math.hypot(nearest.x - fix.x,
+                                                 nearest.y - fix.y)
+                self._smooth[key] = (fix.x, fix.y, now_s)
+                fixes.append(fix)
+                consumed |= cluster_ids
+        # Could not consume a cluster (e.g. bad residual): let other
+        # references retry with the same subset only once.
+        dedup: List[PerimeterFix] = []
+        for fix in fixes:
+            if any(fix.freq_hz and abs(fix.freq_hz - other.freq_hz)
+                   <= max(25.0, 0.02 * fix.freq_hz) for other in dedup):
+                continue
+            dedup.append(fix)
+        self.fixes += len(dedup)
+        return dedup
+
+    def update(self, dt_s: float, now_s: float,
+               sources: Sequence[MagneticSource]) -> PerimeterFix:
+        fixes = self.update_all(dt_s, now_s, sources)
+        if not fixes:
             self.last_fix = PerimeterFix()
-        return self.last_fix
+            return self.last_fix
+        best = max(fixes, key=lambda f: f.confidence - 4.0 * f.residual_m)
+        self.last_fix = best
+        return best
 
 
 __all__ = [
