@@ -389,12 +389,24 @@ def _select_frame_windows(frame: np.ndarray, label: float,
         if bbox is not None:
             bx, by, bw, bh = bbox
             h, w = frame.shape[:2]
+            bw_n = bw / float(max(1, w))
+            bh_n = bh / float(max(1, h))
             bcx = (bx + bw * 0.5) / float(max(1, w))
             bcy = (by + bh * 0.5) / float(max(1, h))
-            radius = max(0.09, 0.55 * max(bw / max(1, w), bh / max(1, h)) + 0.06)
+            # Prefer window centres inside the annotated weapon box; allow a
+            # small margin so firmware grid alignment still yields overlaps.
+            margin = max(0.05, 0.18 * max(bw_n, bh_n))
             near = [i for i, (cx, cy, _c, _e) in enumerate(meta)
-                    if math.hypot(cx - bcx, cy - bcy) <= radius]
-            near.sort(key=lambda i: score[i], reverse=True)
+                    if abs(cx - bcx) <= bw_n * 0.5 + margin and
+                    abs(cy - bcy) <= bh_n * 0.5 + margin]
+            if not near:
+                nearest = sorted(range(len(meta)),
+                                 key=lambda i: math.hypot(meta[i][0] - bcx,
+                                                          meta[i][1] - bcy))
+                near = nearest[:max(3, max_pos // 2)]
+            near.sort(key=lambda i: (
+                math.hypot(meta[i][0] - bcx, meta[i][1] - bcy) * 0.55 -
+                float(score[i]) * 0.45))
             taken = near[:max_pos]
         else:
             order = list(np.argsort(-score))
@@ -509,9 +521,32 @@ def _frame_training_windows(frame: np.ndarray, label: float,
     return xs, ys
 
 
+def _load_photo_boxes(csv_path) -> dict:
+    """Load normalized ``(cx, cy, w, h)`` weapon boxes keyed by filename."""
+    boxes = {}
+    path = Path(csv_path)
+    if not path.exists():
+        return boxes
+    with open(path, newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            name = str(row.get("filename", "")).strip()
+            if not name:
+                continue
+            try:
+                cx = float(row["cx"])
+                cy = float(row["cy"])
+                bw = float(row["w"])
+                bh = float(row["h"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            boxes[name] = (cx - bw * 0.5, cy - bh * 0.5, bw, bh)
+    return boxes
+
+
 def load_image_folder_dataset(root, rng: random.Random,
                               localizer_state=None, max_images: int = 0,
-                              flat_label: float = 1.0):
+                              flat_label: float = 1.0,
+                              photo_boxes: Optional[dict] = None):
     """Train on photos of armed people (flat folder or weapon/ + negative/).
 
     Layout accepted::
@@ -553,8 +588,16 @@ def load_image_folder_dataset(root, rng: random.Random,
             frame = _read_bgr(path)
             if frame is None:
                 continue
+            bbox = None
+            if label > 0.5 and photo_boxes:
+                norm = photo_boxes.get(path.name)
+                if norm is not None:
+                    h, w = frame.shape[:2]
+                    nx, ny, nw, nh = norm
+                    bbox = (nx * w, ny * h, nw * w, nh * h)
             fx, fy = _select_frame_windows(frame, label, rng,
-                                           localizer_state=localizer_state)
+                                           localizer_state=localizer_state,
+                                           bbox=bbox)
             xs.extend(fx)
             ys.extend(fy)
     pos = int(sum(1 for y in ys if y > 0.5))
@@ -587,6 +630,9 @@ def parse_args(argv=None):
     ap.add_argument("--negative-dir", action="append", default=[],
                     help="flat folder(s) of non-threat/surrendering/unarmed photos "
                          "(hard negatives, e.g. raised hands / dropped weapon)")
+    ap.add_argument("--photo-boxes", default=None,
+                    help="CSV mapping photo filename to normalized weapon bbox "
+                         "(cx,cy,w,h) for precise positive window extraction")
     ap.add_argument("--threshold", type=float, default=None,
                     help="override the trained decision threshold")
     ap.add_argument("--feedback-max-per-label", type=int, default=0,
@@ -635,10 +681,12 @@ def main(argv=None) -> int:
                   f"from {args.feedback_dir}", flush=True)
         else:
             print(f"[weapon] no live feedback in {args.feedback_dir} yet", flush=True)
+    photo_boxes = (_load_photo_boxes(args.photo_boxes)
+                   if args.photo_boxes else {})
     if args.dataset_dir:
         dxs, dys, dpos, dneg = load_image_folder_dataset(
             args.dataset_dir, rng, localizer_state=init_state,
-            max_images=args.dataset_max_images)
+            max_images=args.dataset_max_images, photo_boxes=photo_boxes)
         if dxs:
             xs.extend(dxs)
             ys.extend(dys)
