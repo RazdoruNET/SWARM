@@ -90,7 +90,7 @@ location every `--location-seconds` (default **1800 s = 30 min**):
 4. `assault_payload` — assault with the pyrotechnic toss payload;
 5. `hunt_guided` — patrol/hunt vs armed mannequins (guided);
 6. `hunt_autonomous` — patrol/hunt in dead-hand mode;
-7. `pvo` — **swarm PVO kamikaze mode**: no turret or missiles; the swarm itself launches kamikaze interceptors that ram inbound attack drones (BFS blocking routes, proximity-fuse contact, spent interceptors relaunch from their slot after `respawn_s`), CEM-tunes 8 swarm-PVO parameters (`lead_gain`, `pitch_lead_gain`, `align_cone_deg`, `respawn_s`, `interceptor_speed`, `turn_rate_dps`, `intercept_radius_m`, `priority_weight`); saves `checkpoint_pvo.npz` / `policy_pvo.npz`;
+7. `pvo` — **PVO is a swarm function/mode**, not a separate drone type: the same standard `VirtualDrone` swarm airframes switch to PVO mode (`SwarmMind.update_pvo`, `PvoSwarmScenario`) and ram inbound attack drones along BFS blocking routes; spent airframes relaunch from their normal slot after `respawn_s`; CEM-tunes 8 swarm-PVO parameters (`lead_gain`, `pitch_lead_gain`, `align_cone_deg`, `respawn_s`, `interceptor_speed`, `turn_rate_dps`, `intercept_radius_m`, `priority_weight`); saves `checkpoint_pvo.npz` / `policy_pvo.npz`;
 8. `solo_pvo_onboard` — one drone PVO vs fibre-optic/short-range attackers using onboard mag + vision + acoustic; **ramming only** (no pyro/shock), blocking-cell BFS interception, contact radius 0.48 m, sequential attackers so the single interceptor can cover every approach;
 9. `solo_pvo_perimeter` — the same with joint Perimeter multi-post magnetic fixes, ramming only;
 10. `mag_detector` — CEM training of onboard/perimeter detector thresholds (`models/mag_tuned.json`);
@@ -171,12 +171,14 @@ python train_all_cycle.py --fresh              # reset cycle state and start ove
 ```
 
 **All scenario × location videos (`tools/record_all_training_videos.py`).**
-Records one 30 s, 1600×900@20 fps clip for every scenario in `SCENARIOS`
-(`assault_*`, `hunt_*`, `dog_assault`, `pvo`, `solo_pvo_*`, `mag_detector`,
-`evade_*`, `race_maze`) on every location in `LOCATIONS` (14 × 8 = 112 clips
-at the time of writing). The camera keeps the full-map zoom and follows the
-active swarm/action with small hollow markers and offset captions; trained
-policies are loaded from `models/cycle/policy_<scenario>.npz`. Output goes to
+Records 1600×900@20 fps clips for every scenario in `SCENARIOS` (`assault_*`,
+`hunt_*`, `dog_assault`, `pvo`, `solo_pvo_*`, `mag_detector`, `evade_*`,
+`race_maze`) on every location in `LOCATIONS`. Combat/PVO fights run until
+victory or defeat (bounded by `--max-duration`, default 120 s) with no
+fixed-length padding; non-combat scenarios use `--duration` (default 30 s).
+The camera follows the active swarm/action with small hollow markers, offset
+captions and `--zoom` (default 0.78; wide overview showing ~90% of the scene; smaller is closer, larger is wider);
+trained policies are loaded from `models/cycle/policy_<scenario>.npz`. Output goes to
 `sim/recordings/all/training_<scenario>__<location>.mp4` with
 `batch_report.json` and per-clip logs. `tools/record_all_after_cycle.sh <pid>`
 waits for a running training cycle to exit and then starts the batch.
@@ -549,10 +551,12 @@ shared swarm target / radar / magnetic bearing (`[FC] optical blind ->
 continue counterattack with EM bearing + swarm relay`).
 
 **Air defence / ПВО (`--pvo`).** Training scenario `pvo` uses the **swarm
-kamikaze PVO mode** (`sim/pvo_swarm.py`, `PvoSwarmScenario`): 4 interceptor
-drones launch from the launch room, take BFS blocking routes and ram enemy
-attack drones (contact fuse, no gun/missiles); spent interceptors relaunch
-after a short reload.  The legacy turret/SAM benchmark remains available in
+kamikaze PVO mode** (`sim/pvo_swarm.py`, `PvoSwarmScenario` +
+`SwarmMind.update_pvo`): the same 4 standard swarm drones launch from the
+launch room, take BFS blocking routes and ram enemy attack drones (contact
+fuse, no gun/missiles); spent drones relaunch after a short reload.  PVO is
+not a separate drone type: it is one of the swarm's functions/modes.  The
+legacy turret/SAM benchmark remains available in
 `sim_runner.py --pvo` via `air_defense.PvoScenario`: an AA/SAM complex next
 to the defended core (blue marker in the launch room) detects waves of enemy
 kamikaze drones (`--pvo-enemies`, default 4; red quads with an orange charge).

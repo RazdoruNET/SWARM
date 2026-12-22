@@ -172,7 +172,8 @@ def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                          stop_check=None, client: Optional[int] = None,
                          hud=None,
                          hud_ctx: Optional[Dict[str, str]] = None,
-                         frame_cb=None
+                         frame_cb=None,
+                         stop_on_outcome: bool = False
                          ) -> Optional[Dict[str, float]]:
     scene = cond["scene"]
     seed = int(cond["seed"]) + int(seed_offset)
@@ -199,6 +200,7 @@ def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
         friendly.policy_guidance_fn = _solo_ram_guidance
         friendly.force_autonomous(0.0)
         friendly.swarm_role = "ram"  # PVO vs copters: ramming attacks only
+        friendly.pvo_mode = True
         friendly.payload_run = False
         occluders = set(maze.wall_ids) | set(maze.obstacle_ids)
         tuning = load_tuning()
@@ -480,6 +482,12 @@ def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                     (hud_ctx or {}).get("line3", ""),
                     (hud_ctx or {}).get("line4", ""),
                 ])
+            if stop_on_outcome:
+                if breaches > 0:
+                    break
+                if (intercepts >= enemy_count and
+                        not any(e.alive for e in enemies)):
+                    break
         walls = float(friendly.wall_touches)
         mag_alert_detections = float(suite.magnetic.alerts)
         reward = (30.0 * intercepts - 35.0 * breaches - 1.0 * walls

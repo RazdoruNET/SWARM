@@ -149,7 +149,7 @@ class _FollowCamera:
 
     def __init__(self, maze, width: int, height: int, renderer: int,
                  view: str = "top", render_scale: float = 0.5,
-                 zoom: float = 0.32) -> None:
+                 zoom: float = 0.78) -> None:
         self.width = width
         self.height = height
         self.renderer = renderer
@@ -166,7 +166,14 @@ class _FollowCamera:
         fit_h = (maze.height + 2.0 * margin) / (2.0 * tan_half)
         zoom = max(0.20, min(2.0, float(zoom)))
         self.dist = max(fit_w, fit_h) * dist_mul * zoom
-        self.cam_x, self.cam_y = maze.start_center
+        # Wide overview (default ~90% of the scene) stays centred on the whole
+        # scene instead of following the swarm to a corner and cropping it.
+        self.follow = zoom < 0.70
+        if self.follow:
+            self.cam_x, self.cam_y = maze.start_center
+        else:
+            self.cam_x = 0.5 * (float(maze.x0) + float(maze.x1))
+            self.cam_y = 0.5 * (float(maze.y0) + float(maze.y1))
         self._ceiling_hidden = False
 
     def render(self, client: int, maze,
@@ -178,7 +185,7 @@ class _FollowCamera:
             except Exception:
                 pass
             self._ceiling_hidden = True
-        if focus:
+        if self.follow and focus:
             cx = sum(float(v[0]) for v in focus) / len(focus)
             cy = sum(float(v[1]) for v in focus) / len(focus)
             self.cam_x += (cx - self.cam_x) * 0.35
@@ -263,7 +270,7 @@ class _FramePump:
                  hud_fn: Callable,
                  view: str = "top",
                  render_scale: float = 0.5,
-                 zoom: float = 0.32) -> None:
+                 zoom: float = 0.78) -> None:
         self.sink = sink
         self.width = width
         self.height = height
@@ -309,8 +316,13 @@ class _FramePump:
         if kind in ("pvo", "pvo_swarm"):
             pvo = view.get("pvo")
             pts = [(e.x, e.y, e.z) for e in pvo.enemies if e.alive]
-            pts.extend((it.x, it.y, it.z) for it in
-                       getattr(pvo, "interceptors", []) if it.alive)
+            if pvo is not None and hasattr(pvo, "drones"):
+                pts.extend(tuple(d.position) for d in pvo.drones
+                           if not getattr(d, "shot_down", False))
+            elif pvo is not None:
+                pts.extend((it.x, it.y, it.z) for it in
+                           getattr(pvo, "interceptors", [])
+                           if getattr(it, "alive", True))
             if not pts and pvo is not None:
                 pts = [(pvo.asset_xy[0], pvo.asset_xy[1], 0.35)]
             return pts
@@ -324,8 +336,9 @@ class _FramePump:
                 pts.append(tuple(d.position))
         return pts
 
-    def finish(self) -> None:
-        self.sink.pad_to(self.target_frames)
+    def finish(self, pad: bool = True) -> None:
+        if pad:
+            self.sink.pad_to(self.target_frames)
         self.sink.close()
 
 
@@ -585,16 +598,15 @@ def _markers_pvo(frame, view, vm, pm, w, h) -> None:
     xy = _project((pvo.asset_xy[0], pvo.asset_xy[1], 0.35), vm, pm, w, h)
     if xy is not None:
         _ring(frame, xy, "CORE", (255, 160, 60), 5)
-    interceptors = getattr(pvo, "interceptors", None)
-    if interceptors is not None:
-        for it in interceptors:
-            if not it.alive:
+    pvo_drones = getattr(pvo, "drones", None)
+    if pvo_drones is not None:
+        for d in pvo_drones:
+            if getattr(d, "shot_down", False):
                 continue
-            xy = _project((it.x, it.y, it.z), vm, pm, w, h)
+            xy = _project(d.position, vm, pm, w, h)
             if xy is not None:
-                _ring(frame, xy, f"D{it.interceptor_id}",
-                      (80, 255, 140), 4,
-                      label_dy=-(int(it.interceptor_id) % 3) * 8)
+                _ring(frame, xy, f"D{d.drone_id}:PVO", (80, 255, 140), 4,
+                      label_dy=-(int(d.drone_id) % 3) * 8)
     else:
         tx, ty = pvo.turret_xy
         xy = _project((tx, ty, 0.82), vm, pm, w, h)
@@ -618,14 +630,14 @@ def _markers_pvo(frame, view, vm, pm, w, h) -> None:
 def _hud_pvo(t: float, view: dict) -> Tuple[str, str]:
     pvo = view["pvo"]
     alive = sum(1 for e in pvo.enemies if e.alive)
-    if hasattr(pvo, "interceptors"):
-        ready = sum(1 for it in pvo.interceptors if it.alive)
-        line2 = (f"t={t:4.1f}s KAMIKAZE intercepts={pvo.intercepts} "
+    if hasattr(pvo, "drones"):
+        ready = sum(1 for d in pvo.drones if not d.shot_down)
+        line2 = (f"t={t:4.1f}s PVO intercepts={pvo.intercepts} "
                  f"impacts={pvo.impacts} wave={pvo.wave} enemies={alive} "
-                 f"interceptors={ready}/{pvo.interceptor_count} "
+                 f"drones={ready}/{pvo.interceptor_count} "
                  f"spent={pvo.spent_total} relaunch={pvo.relaunches}")
-        line3 = ("SWARM PVO kamikaze mode: green=D interceptors ram "
-                 "red=E attack drones; blue=CORE")
+        line3 = ("PVO is a swarm function: the same D# airframes in PVO mode "
+                 "ram red=E attack drones; blue=CORE")
     else:
         line2 = (f"t={t:4.1f}s intercepts={pvo.intercepts} "
                  f"impacts={pvo.impacts} wave={pvo.wave} enemies={alive} "
@@ -773,7 +785,8 @@ def _record_combat(client: int, renderer: int, spec: ScenarioSpec,
                    swarm_cfg: SwarmConfig, out_path: Path, width: int,
                    height: int, fps: int, duration: float,
                    view: str = "top", render_scale: float = 0.5,
-                   zoom: float = 0.32) -> None:
+                   zoom: float = 0.78,
+                   max_duration: Optional[float] = None) -> int:
     scene = cond["scene"]
     seed = int(cond["seed"])
     maze = _ensure_scene(client, scene, seed,
@@ -823,8 +836,10 @@ def _record_combat(client: int, renderer: int, spec: ScenarioSpec,
     fallback_engaged = (spec.regime != "guided")
     t = 0.0
     next_fpv = 0.0
+    time_limit = (float(max_duration) if max_duration and max_duration > 0
+                  else float(duration))
     try:
-        while t < duration:
+        while t < time_limit:
             t += PHYSICS_DT
             sc.update_motion(t, PHYSICS_DT)
             sc.update_fire(t, drones)
@@ -856,8 +871,9 @@ def _record_combat(client: int, renderer: int, spec: ScenarioSpec,
                     sc.check_hits(d, t)
                     d.update_contacts(maze, t)
             sc.update_pyro(t, drones)
-            if not sc.has_adversaries():
-                break
+            swarm_alive = any(not getattr(d, "shot_down", False)
+                              for d in drones)
+            outcome = (not sc.has_adversaries()) or not swarm_alive
             if t >= next_fpv:
                 for d in drones:
                     if (getattr(d, "shot_down", False) or
@@ -874,7 +890,10 @@ def _record_combat(client: int, renderer: int, spec: ScenarioSpec,
                 "kind": "combat", "maze": maze, "sc": sc,
                 "drones": drones, "weather": weather.name, "_t": t,
             })
-        pump.finish()
+            if outcome:
+                break
+        pump.finish(pad=False)
+        return int(pump.sink.count)
     except Exception:
         try:
             sink.close()
@@ -902,8 +921,9 @@ def _record_single(spec: ScenarioSpec, cond: dict, args) -> Path:
     width, height = [int(v) for v in str(args.size).lower().split("x")]
     fps = int(args.fps)
     duration = float(args.duration)
+    max_duration = float(getattr(args, "max_duration", 120.0))
     render_scale = float(getattr(args, "render_scale", 0.5))
-    zoom = float(getattr(args, "zoom", 0.32))
+    zoom = float(getattr(args, "zoom", 0.78))
     if kind == "mag_train":
         count = _record_mag_detector(cond, out_path, width, height, fps,
                                      duration)
@@ -929,10 +949,11 @@ def _record_single(spec: ScenarioSpec, cond: dict, args) -> Path:
             pass
     try:
         if kind == "combat":
-            _record_combat(client, renderer, spec, cond, weights, swarm_cfg,
-                           out_path, width, height, fps, duration, view=view,
-                           render_scale=render_scale, zoom=zoom)
-            count = int(round(duration * fps))
+            count = _record_combat(
+                client, renderer, spec, cond, weights, swarm_cfg,
+                out_path, width, height, fps, duration, view=view,
+                render_scale=render_scale, zoom=zoom,
+                max_duration=max_duration)
         elif kind in ("pvo", "pvo_swarm", "pvo_turret"):
             sink = _VideoSink(out_path, width, height, fps)
             pump = _FramePump(
@@ -948,13 +969,14 @@ def _record_single(spec: ScenarioSpec, cond: dict, args) -> Path:
                 except Exception:
                     pvo_tuning = None
             res = run_pvo_episode(
-                cond, enemies=4, duration=duration, client=client,
+                cond, enemies=4, duration=max_duration, client=client,
                 frame_cb=pump, tuning=pvo_tuning,
-                drones=int(getattr(args, "drones", 15)))
+                drones=int(getattr(args, "drones", 4)),
+                stop_on_outcome=True)
             if res is None:
                 raise RuntimeError("pvo episode returned None")
-            pump.finish()
-            count = pump.target_frames
+            pump.finish(pad=False)
+            count = int(pump.sink.count)
         elif kind in ("solo_pvo", "evade_drone", "evade_melee", "race"):
             sink = _VideoSink(out_path, width, height, fps)
             if kind == "solo_pvo":
@@ -987,24 +1009,28 @@ def _record_single(spec: ScenarioSpec, cond: dict, args) -> Path:
 
             if kind == "solo_pvo":
                 res = run_solo_pvo_episode(
-                    spec, weights, cond, swarm_cfg, duration=duration,
-                    drones=1, client=client, frame_cb=wrapped)
+                    spec, weights, cond, swarm_cfg, duration=max_duration,
+                    drones=1, client=client, frame_cb=wrapped,
+                    stop_on_outcome=True)
             elif kind == "evade_drone":
                 res = run_evasion_drone_episode(
-                    spec, weights, cond, swarm_cfg, duration=duration,
-                    drones=1, client=client, frame_cb=wrapped)
+                    spec, weights, cond, swarm_cfg, duration=max_duration,
+                    drones=1, client=client, frame_cb=wrapped,
+                    stop_on_outcome=True)
             elif kind == "evade_melee":
                 res = run_evasion_melee_episode(
-                    spec, weights, cond, swarm_cfg, duration=duration,
-                    drones=1, client=client, frame_cb=wrapped)
+                    spec, weights, cond, swarm_cfg, duration=max_duration,
+                    drones=1, client=client, frame_cb=wrapped,
+                    stop_on_outcome=True)
             else:
                 res = run_race_episode(
                     weights, cond, duration=duration, client=client,
                     frame_cb=wrapped)
             if res is None:
                 raise RuntimeError(f"{kind} episode returned None")
-            pump.finish()
-            count = pump.target_frames
+            outcome_kinds = ("solo_pvo", "evade_drone", "evade_melee")
+            pump.finish(pad=(kind not in outcome_kinds))
+            count = int(pump.sink.count)
         else:
             raise ValueError(f"unknown scenario kind: {kind}")
         print(f"[video] {spec.key} | {cond['name']}: {count} frames "
@@ -1035,7 +1061,10 @@ def parse_args(argv=None):
     ap.add_argument("--out-dir", default=str(_SIM / "recordings" / "all"))
     ap.add_argument("--size", default="1600x900")
     ap.add_argument("--fps", type=int, default=20)
-    ap.add_argument("--duration", type=float, default=30.0)
+    ap.add_argument("--duration", type=float, default=30.0,
+                    help="fixed duration for non-combat scenarios")
+    ap.add_argument("--max-duration", type=float, default=120.0,
+                    help="safety cap for fights recorded until victory/defeat")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--views", default="top",
                     help="comma list of camera views: top,iso,side,reverse "
@@ -1044,9 +1073,9 @@ def parse_args(argv=None):
                     help="internal: camera view for --single")
     ap.add_argument("--render-scale", type=float, default=0.5,
                     help="internal 3D render scale (upscaled to --size)")
-    ap.add_argument("--zoom", type=float, default=0.32,
+    ap.add_argument("--zoom", type=float, default=0.78,
                     help="camera zoom relative to the full-map fit "
-                         "(smaller = closer, 0.32 default)")
+                         "(smaller = closer, 0.78 default ~90%% of scene)")
     ap.add_argument("--drones", type=int, default=4)
     ap.add_argument("--scenarios", default="all",
                     help="comma list of scenario keys or 'all'")
@@ -1093,7 +1122,8 @@ def main(argv=None) -> int:
     log(f"batch start: {len(jobs)} videos "
         f"({len(keys)} scenarios x {len(loc_names)} locations x "
         f"{len(views)} views), "
-        f"workers={max(1, int(args.workers))}, duration={args.duration}s")
+        f"workers={max(1, int(args.workers))}, "
+        f"non-combat={args.duration}s, combat<= {args.max_duration}s")
     while pending or running:
         while pending and len(running) < max(1, int(args.workers)):
             key, loc_name, view = pending.pop(0)
@@ -1107,6 +1137,7 @@ def main(argv=None) -> int:
                 "--single", "--scenario", key, "--location", loc_name,
                 "--out-dir", str(out_dir), "--size", args.size,
                 "--fps", str(args.fps), "--duration", str(args.duration),
+                "--max-duration", str(args.max_duration),
                 "--view", view, "--drones", str(args.drones),
                 "--render-scale", str(args.render_scale),
                 "--zoom", str(args.zoom),

@@ -672,7 +672,8 @@ def run_pvo_episode(cond: dict, enemies: int, duration: float = 25.0,
                     hud_ctx: Optional[Dict[str, str]] = None,
                     frame_cb=None,
                     tuning=None,
-                    drones: int = 4
+                    drones: int = 4,
+                    stop_on_outcome: bool = False
                     ) -> Optional[Dict[str, float]]:
     """Swarm PVO: the drone swarm turns on kamikaze intercept mode."""
     seed = int(cond["seed"]) + int(seed_offset)
@@ -699,21 +700,28 @@ def run_pvo_episode(cond: dict, enemies: int, duration: float = 25.0,
             if frame_cb is not None:
                 frame_cb(t, client, {
                     "kind": "pvo_swarm", "maze": maze, "pvo": pvo,
-                    "drones": [],
+                    "drones": pvo.drones,
                 })
             if hud is not None and time.time() - hud.last_update >= 0.05:
                 hud.last_update = time.time()
                 alive = sum(1 for e in pvo.enemies if e.alive)
-                ready = sum(1 for it in pvo.interceptors if it.alive)
+                ready = sum(1 for d in pvo.drones if not d.shot_down)
                 hud.update([], [
                     (hud_ctx or {}).get("title", "TRAIN CYCLE | pvo"),
-                    (f"t={t:4.1f}/{duration:.1f}s | kamikaze intercepts "
+                    (f"t={t:4.1f}/{duration:.1f}s | PVO kamikaze intercepts "
                      f"{pvo.intercepts} impacts {pvo.impacts} | wave {pvo.wave} "
-                     f"enemies {alive} interceptors {ready}/"
+                     f"enemies {alive} drones {ready}/"
                      f"{pvo.interceptor_count} spent {pvo.spent_total}"),
                     (hud_ctx or {}).get("line3", ""),
                     (hud_ctx or {}).get("line4", ""),
                 ])
+            if stop_on_outcome:
+                wave_goal = max(1, int(enemies))
+                if pvo.impacts > 0:
+                    break
+                if (pvo.intercepts >= wave_goal and
+                        not any(e.alive for e in pvo.enemies)):
+                    break
         reward = 15.0 * pvo.intercepts - 80.0 * pvo.impacts
         return {
             "reward": float(reward),
@@ -727,7 +735,7 @@ def run_pvo_episode(cond: dict, enemies: int, duration: float = 25.0,
             "pvo_relaunches": float(pvo.relaunches),
             "pvo_wave": float(pvo.wave),
             "pvo_interceptors_ready": float(sum(
-                1 for it in pvo.interceptors if it.alive)),
+                1 for d in pvo.drones if not d.shot_down)),
             "time": float(t),
         }
     finally:

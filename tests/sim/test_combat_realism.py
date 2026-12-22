@@ -608,6 +608,8 @@ class CombatRealismTests(unittest.TestCase):
         maze = self._maze(scale=1.5)
         pvo = PvoSwarmScenario(self.client, maze,
                                rng=random.Random(11), enemies=2, drones=4)
+        self.assertTrue(all(isinstance(d, VirtualDrone) for d in pvo.drones))
+        self.assertIs(pvo.interceptors, pvo.drones)
         t = 0.0
         while t < 6.0:
             t += 0.01
@@ -616,6 +618,8 @@ class CombatRealismTests(unittest.TestCase):
         self.assertGreaterEqual(pvo.intercepts, 2)
         self.assertEqual(pvo.impacts, 0)
         self.assertEqual(pvo.missiles_fired, 0)
+        self.assertTrue(pvo.mind.pvo_mode)
+        self.assertTrue(all(d.pvo_mode for d in pvo.drones))
 
     def test_enemies_hear_noisy_drone_and_move_toward_sound(self):
         sc = self._scenario(shooters=0)

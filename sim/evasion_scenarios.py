@@ -304,7 +304,8 @@ def run_evasion_drone_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                               stop_check=None, client: Optional[int] = None,
                               hud=None,
                               hud_ctx: Optional[Dict[str, str]] = None,
-                              frame_cb=None
+                              frame_cb=None,
+                              stop_on_outcome: bool = False
                               ) -> Optional[Dict[str, float]]:
     scene = cond["scene"]
     seed = int(cond["seed"]) + int(seed_offset)
@@ -533,6 +534,8 @@ def run_evasion_drone_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                     (hud_ctx or {}).get("line3", ""),
                     (hud_ctx or {}).get("line4", ""),
                 ])
+            if stop_on_outcome and (hits + strikes) >= attacker_count:
+                break
         walls = float(friendly.wall_touches)
         avg_dist = dist_sum / max(1, dist_steps)
         closing_bonus = 0.7 * max(0.0, 8.0 - avg_dist)
@@ -614,7 +617,8 @@ def run_evasion_melee_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                               stop_check=None, client: Optional[int] = None,
                               hud=None,
                               hud_ctx: Optional[Dict[str, str]] = None,
-                              frame_cb=None
+                              frame_cb=None,
+                              stop_on_outcome: bool = False
                               ) -> Optional[Dict[str, float]]:
     scene = cond["scene"]
     seed = int(cond["seed"]) + int(seed_offset)
@@ -915,6 +919,8 @@ def run_evasion_melee_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                     (hud_ctx or {}).get("line3", ""),
                     (hud_ctx or {}).get("line4", ""),
                 ])
+            if stop_on_outcome and (hits + strikes) >= attacker_count:
+                break
         walls = float(friendly.wall_touches)
         avg_dist = dist_sum / max(1, dist_steps)
         closing_bonus = 0.8 * max(0.0, 3.0 - avg_dist)

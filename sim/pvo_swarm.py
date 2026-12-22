@@ -1,11 +1,13 @@
-"""Swarm PVO mode: the drone swarm switches to kamikaze interception.
+"""Swarm PVO mode: the same swarm airframes switch to kamikaze interception.
 
-Unlike the legacy turret/SAM ``PvoScenario`` in :mod:`air_defense`, this
-scenario has no gun and no missiles.  The defended asset is protected by the
-swarm itself: interceptor drones launch from the launch room, take a BFS
-blocking route toward the inbound enemy kamikaze drones and ram them in
-kamikaze mode.  A spent interceptor is replaced from the launch slot after a
-short reload delay, so the swarm keeps a continuous defensive screen.
+PVO is a function/mode of the swarm, not a separate drone type: every member
+is the standard :class:`VirtualDrone` airframe from the combat swarm, driven
+by :meth:`SwarmMind.update_pvo` while the swarm is assigned to air defence.
+The defended asset is protected by the swarm itself: ordinary swarm drones
+launch from their usual slots, take a BFS blocking route toward inbound enemy
+attack drones and ram them in kamikaze mode.  A spent airframe is relaunched
+from its launch slot after a short reload delay, so the same swarm keeps a
+continuous defensive screen.
 """
 
 from __future__ import annotations
@@ -13,7 +15,6 @@ from __future__ import annotations
 import math
 import random
 from collections import deque
-from dataclasses import dataclass, field
 from typing import Deque, Dict, List, Optional, Sequence, Set, Tuple
 
 import pybullet as p
@@ -26,6 +27,8 @@ from air_defense import (
     PVO_WAVE_DELAY_S,
     EnemyKamikaze,
 )
+from swarm_intellect import SwarmConfig, SwarmMind
+from virtual_drone import VirtualDrone
 
 SWARM_PVO_INTERCEPT_RADIUS_M = 0.60
 SWARM_PVO_INTERCEPTOR_SPEED = 4.0
@@ -45,29 +48,27 @@ PVO_SWARM_TUNING_LOW = (0.20, 0.10, 6.0, 0.8, 2.6, 140.0, 0.40, 0.0)
 PVO_SWARM_TUNING_HIGH = (1.50, 1.20, 45.0, 6.0, 5.6, 720.0, 0.95, 1.0)
 
 
-@dataclass
-class PvoInterceptor:
-    interceptor_id: int
-    body_id: int
-    x: float
-    y: float
-    z: float
-    launch_x: float
-    launch_y: float
-    launch_z: float
-    vx: float = 0.0
-    vy: float = 0.0
-    vz: float = 0.0
-    prev_x: float = 0.0
-    prev_y: float = 0.0
-    prev_z: float = 0.0
-    alive: bool = True
-    spent: bool = False
-    respawn_at: float = -1.0
-    target_id: int = 0
-    route_goal: Optional[Tuple[int, int]] = None
-    replan_at: float = -1.0
-    path: Deque[Tuple[int, int]] = field(default_factory=deque)
+def _pvo_ram_guidance(drone, dt: float,
+                      target: Tuple[float, float, float]
+                      ) -> Tuple[float, float, float, float]:
+    """PVO-mode ram guidance for a standard swarm airframe."""
+    speed = float(getattr(drone, "_pvo_speed", SWARM_PVO_INTERCEPTOR_SPEED))
+    roll, pitch, yaw = drone._steer_upright_xy(
+        float(target[0]), float(target[1]), speed)
+    z = float(drone.position[2]) if drone.position else 0.0
+    if z < 0.35:
+        # Vertical take-off first: avoid tipping onto the floor from the
+        # low launch slots shared with the normal combat swarm.
+        roll *= 0.2
+        pitch *= 0.2
+        throttle = max(drone._autonomous_altitude_throttle(dt, 1000.0), 620.0)
+        return roll, pitch, yaw, throttle
+    # Keep the airframe inside the 1.3 m down-rangefinder window; the 0.60 m
+    # kamikaze contact radius still reaches the 1.25 m enemy cruise altitude.
+    roll = max(-32.0, min(32.0, roll))
+    pitch = max(-32.0, min(32.0, pitch))
+    throttle = drone._autonomous_altitude_throttle(dt, 1000.0)
+    return roll, pitch, yaw, throttle
 
 
 class PvoSwarmScenario:
@@ -96,6 +97,7 @@ class PvoSwarmScenario:
          self.intercept_radius_m, self.priority_weight) = self.tuning
         self.enemy_count = max(1, min(10, int(enemies)))
         self.interceptor_count = max(1, min(40, int(drones)))
+        self.max_attackers_per_target = SWARM_PVO_MAX_ATTACKERS_PER_TARGET
         self.asset_xy: Tuple[float, float] = maze.start_center
         self.asset_cell: Tuple[int, int] = maze.point_to_cell(*self.asset_xy)
         self.reachable_cells = self._reachable_from(self.asset_cell)
@@ -110,12 +112,37 @@ class PvoSwarmScenario:
         self.missiles: List[object] = []
         self.missiles_fired = 0
         self.enemies: List[EnemyKamikaze] = []
-        self.interceptors: List[PvoInterceptor] = []
+        self.drones: List[VirtualDrone] = []
+        self.pvo_launch_positions: Dict[int, Tuple[float, float, float]] = {}
+        self._respawn_at: Dict[int, float] = {}
         self._blasts: List[Tuple[int, float]] = []
         self._entry_cells = self._pick_entry_cells()
+        # Standard swarm airframes use the same 5x ToF rays as in combat;
+        # make sure the scene geometry is visible to those rays regardless of
+        # whether the caller used the racing/combat scene helper or a bare
+        # MazeBuilder instance.
+        for bid in (maze.wall_ids | maze.obstacle_ids | maze.floor_ids):
+            try:
+                p.setCollisionFilterGroupMask(
+                    bid, -1, 1, 5, physicsClientId=client)
+            except Exception:
+                pass
+        # Interface expected by SwarmMind's PVO-mode coordinator.
+        self.mannequins: List[object] = []
+        self.objective_xy = self.asset_xy
+        self.task_type = "pvo"
+        self.pvo_mode = True
         self._build_asset_marker()
-        self._build_interceptors()
+        self._build_swarm()
+        self.mind = SwarmMind(
+            self.maze, self, [d.drone_id for d in self.drones],
+            launch_xy=self.asset_xy, config=SwarmConfig())
         self.spawn_wave(0.0)
+
+    @property
+    def interceptors(self) -> List[VirtualDrone]:
+        """Legacy alias: PVO interceptors are the same swarm drones."""
+        return self.drones
 
     # ---------------------------------------------------------------- geometry
     def _cell_open(self, a: Tuple[int, int], b: Tuple[int, int]) -> bool:
@@ -235,10 +262,6 @@ class PvoSwarmScenario:
         return self._spawn_drone_body(
             x, y, z, (0.78, 0.08, 0.06, 1.0), (0.24, 0.05, 0.05, 1.0))
 
-    def _spawn_interceptor_body(self, x: float, y: float, z: float) -> int:
-        return self._spawn_drone_body(
-            x, y, z, (0.08, 0.72, 0.36, 1.0), (0.05, 0.28, 0.14, 1.0))
-
     def _spawn_blast(self, x: float, y: float, z: float, sim_now: float,
                      radius: float = 0.5) -> None:
         try:
@@ -254,7 +277,8 @@ class PvoSwarmScenario:
         except Exception:
             pass
 
-    def _build_interceptors(self) -> None:
+    def _build_swarm(self) -> None:
+        """Spawn the ordinary swarm airframes; PVO is just their current job."""
         n = self.interceptor_count
         try:
             spawn = list(self.maze.spawn_positions(n))
@@ -268,15 +292,52 @@ class PvoSwarmScenario:
                 rad = 0.35 + 0.18 * (i % 3)
                 spawn.append((ax + rad * math.cos(ang),
                               ay + rad * math.sin(ang), 0.55))
+        seed = int(getattr(self.maze, "seed", 0) or 0)
         for i in range(n):
-            sx, sy = float(spawn[i][0]), float(spawn[i][1])
-            sz = max(0.55, min(1.25, float(spawn[i][2])))
-            body = self._spawn_interceptor_body(sx, sy, sz)
-            it = PvoInterceptor(
-                interceptor_id=i + 1, body_id=body,
-                x=sx, y=sy, z=sz, launch_x=sx, launch_y=sy, launch_z=sz,
-                prev_x=sx, prev_y=sy, prev_z=sz)
-            self.interceptors.append(it)
+            launch = (float(spawn[i][0]), float(spawn[i][1]),
+                      float(spawn[i][2]))
+            d = VirtualDrone(
+                i + 1, self.client, launch,
+                random_seed=(i + 1) * 7919 + seed)
+            d.mission.flags = 0
+            d.policy_weights = None
+            d.policy_guidance_fn = _pvo_ram_guidance
+            d.force_autonomous(0.0)
+            d.swarm_role = "ram"
+            d.clear_payload()
+            d.pvo_mode = True
+            d.kamikaze_mode = False
+            d._pvo_speed = float(self.interceptor_speed)
+            self.pvo_launch_positions[int(d.drone_id)] = launch
+            self.drones.append(d)
+
+    def _relaunch_drone(self, drone: VirtualDrone, sim_now: float) -> None:
+        launch = self.pvo_launch_positions[int(drone.drone_id)]
+        drone.reset(launch, sim_now)
+        drone.policy_weights = None
+        drone.policy_guidance_fn = _pvo_ram_guidance
+        drone.swarm_role = "ram"
+        drone.clear_payload()
+        drone.pvo_mode = True
+        drone.kamikaze_mode = False
+        drone._pvo_speed = float(self.interceptor_speed)
+        drone.force_autonomous(sim_now)
+        self._respawn_at.pop(int(drone.drone_id), None)
+        self.relaunches += 1
+
+    def _relaunch_spent(self, sim_now: float) -> None:
+        for drone in self.drones:
+            did = int(drone.drone_id)
+            if not drone.shot_down:
+                continue
+            respawn_at = self._respawn_at.get(did, -1.0)
+            if respawn_at >= 0.0 and sim_now >= respawn_at:
+                self._relaunch_drone(drone, sim_now)
+
+    def bfs_path(self, a: Tuple[int, int], b: Tuple[int, int]
+                 ) -> List[Tuple[int, int]]:
+        """BFS route used by the SwarmMind PVO coordinator."""
+        return self._bfs(a, b)
 
     # ------------------------------------------------------------------- waves
     def spawn_wave(self, sim_now: float, count: Optional[int] = None) -> None:
@@ -312,8 +373,34 @@ class PvoSwarmScenario:
     def update_motion(self, sim_now: float, dt: float) -> None:
         self._update_blasts(sim_now)
         self._update_enemies(sim_now, dt)
-        self._assign_targets(sim_now)
-        self._update_interceptors(sim_now, dt)
+        self._relaunch_spent(sim_now)
+        for drone in self.drones:
+            if not drone.shot_down:
+                drone._read_pose()
+        # PVO is a swarm function: SwarmMind assigns targets and BFS blocking
+        # routes for the very same airframes used in combat.
+        self.mind.update_pvo(sim_now, dt, self.drones, self)
+        for drone in self.drones:
+            if drone.shot_down:
+                continue
+            drone._pvo_speed = float(self.interceptor_speed)
+            drone.step_control(sim_now, dt, None, drone.training_target)
+        for drone in self.drones:
+            if drone.shot_down:
+                continue
+            hit_enemy = None
+            for e in self.enemies:
+                if not e.alive:
+                    continue
+                dist = math.sqrt(
+                    (e.x - drone.position[0]) ** 2 +
+                    (e.y - drone.position[1]) ** 2 +
+                    (e.z - drone.position[2]) ** 2)
+                if dist <= float(self.intercept_radius_m):
+                    hit_enemy = e
+                    break
+            if hit_enemy is not None:
+                self._kamikaze_intercept(drone, hit_enemy, sim_now)
         alive = [e for e in self.enemies if e.alive]
         if not alive:
             if self.next_wave_at < 0.0:
@@ -404,164 +491,37 @@ class PvoSwarmScenario:
             pass
 
     # ------------------------------------------------------------- interceptors
-    def _assign_targets(self, sim_now: float) -> None:
-        live_enemies = [e for e in self.enemies if e.alive]
-        live_ids = {e.enemy_id for e in live_enemies}
-        available = [it for it in self.interceptors
-                     if it.alive and not it.spent]
-        for it in available:
-            if it.target_id not in live_ids:
-                it.target_id = 0
-                it.route_goal = None
-                it.replan_at = -1.0
-                it.path.clear()
-        claims: Dict[int, int] = {e.enemy_id: 0 for e in live_enemies}
-        for it in available:
-            if it.target_id in claims:
-                claims[it.target_id] += 1
-        live_enemies.sort(key=lambda e: math.hypot(
-            e.x - self.asset_xy[0], e.y - self.asset_xy[1]))
-        # First pass: one interceptor per enemy so every inbound drone is
-        # covered.  Second pass: add backups only with the remaining free
-        # airframes (never starve another target).
-        for e in live_enemies:
-            if claims[e.enemy_id] >= 1:
-                continue
-            free = [it for it in available if it.target_id == 0]
-            if not free:
-                break
-            it = min(free, key=lambda c: math.hypot(c.x - e.x, c.y - e.y))
-            it.target_id = e.enemy_id
-            claims[e.enemy_id] += 1
-        for e in live_enemies:
-            while claims[e.enemy_id] < SWARM_PVO_MAX_ATTACKERS_PER_TARGET:
-                free = [it for it in available if it.target_id == 0]
-                if not free:
-                    break
-                it = min(free, key=lambda c: math.hypot(
-                    c.x - e.x, c.y - e.y))
-                it.target_id = e.enemy_id
-                claims[e.enemy_id] += 1
-
-    def _relaunch_interceptor(self, it: PvoInterceptor, sim_now: float) -> None:
-        it.alive = True
-        it.spent = False
-        it.respawn_at = -1.0
-        it.x, it.y, it.z = it.launch_x, it.launch_y, it.launch_z
-        it.prev_x, it.prev_y, it.prev_z = it.x, it.y, it.z
-        it.vx = it.vy = it.vz = 0.0
-        it.target_id = 0
-        it.route_goal = None
-        it.replan_at = -1.0
-        it.path.clear()
-        try:
-            p.resetBasePositionAndOrientation(
-                it.body_id, (it.x, it.y, it.z),
-                (0.0, 0.0, 0.0, 1.0), physicsClientId=self.client)
-        except Exception:
-            pass
-        self.relaunches += 1
-
-    def _update_interceptors(self, sim_now: float, dt: float) -> None:
-        for it in self.interceptors:
-            if not it.alive:
-                if it.spent and it.respawn_at >= 0.0 and \
-                        sim_now >= it.respawn_at:
-                    self._relaunch_interceptor(it, sim_now)
-                continue
-            target = next((e for e in self.enemies
-                           if e.enemy_id == it.target_id and e.alive), None)
-            if target is not None:
-                lead = 0.12 * self.lead_gain
-                px = target.x + target.vx * lead
-                py = target.y + target.vy * lead
-                tc = self.maze.point_to_cell(px, py)
-                tc = self._clamp_cell(self.maze, tc)
-                fc = self.maze.point_to_cell(it.x, it.y)
-                fc = self._clamp_cell(self.maze, fc)
-                if (tc != it.route_goal or sim_now >= it.replan_at or
-                        not it.path):
-                    path = self._bfs(fc, tc)
-                    if len(path) > 1:
-                        it.path = deque(path[1:])
-                    else:
-                        it.path.clear()
-                    it.route_goal = tc
-                    it.replan_at = sim_now + 0.12
-                while it.path and math.hypot(
-                        self.maze.cell_center(*it.path[0])[0] - it.x,
-                        self.maze.cell_center(*it.path[0])[1] - it.y) < 0.42:
-                    it.path.popleft()
-                if it.path:
-                    wx, wy = self.maze.cell_center(*it.path[0])
-                else:
-                    wx, wy = px, py
-                speed = float(self.interceptor_speed)
-            else:
-                wx, wy = it.launch_x, it.launch_y
-                speed = min(2.0, float(self.interceptor_speed))
-            dx, dy = wx - it.x, wy - it.y
-            dist = math.hypot(dx, dy)
-            it.prev_x, it.prev_y, it.prev_z = it.x, it.y, it.z
-            if dist > 1e-5:
-                step = min(dist, speed * dt)
-                it.x += dx / dist * step
-                it.y += dy / dist * step
-            z_target = SWARM_PVO_CRUISE_Z if target is not None else it.launch_z
-            it.z += (z_target - it.z) * min(1.0, 5.0 * dt)
-            if dt > 0:
-                it.vx = (it.x - it.prev_x) / dt
-                it.vy = (it.y - it.prev_y) / dt
-                it.vz = (it.z - it.prev_z) / dt
-            # Kamikaze contact fuse against any inbound enemy drone.
-            hit_enemy = None
-            for e in self.enemies:
-                if not e.alive:
-                    continue
-                if math.hypot(e.x - it.x, e.y - it.y, e.z - it.z) <= \
-                        float(self.intercept_radius_m):
-                    hit_enemy = e
-                    break
-            if hit_enemy is not None:
-                self._kamikaze_intercept(it, hit_enemy, sim_now)
-                continue
-            yaw = (math.atan2(it.vy, it.vx)
-                   if (abs(it.vx) + abs(it.vy)) > 0.05 else 0.0)
-            try:
-                p.resetBasePositionAndOrientation(
-                    it.body_id, (it.x, it.y, it.z),
-                    p.getQuaternionFromEuler((0.0, 0.0, yaw)),
-                    physicsClientId=self.client)
-            except Exception:
-                pass
-
-    def _kamikaze_intercept(self, it: PvoInterceptor, e: EnemyKamikaze,
+    def _kamikaze_intercept(self, drone: VirtualDrone, e: EnemyKamikaze,
                             sim_now: float) -> None:
         self._spawn_blast(e.x, e.y, e.z, sim_now, radius=0.6)
         self._kill_enemy(e, sim_now)
         self.intercepts += 1
         self.spent_total += 1
-        it.alive = False
-        it.spent = True
-        it.respawn_at = sim_now + float(self.respawn_s)
-        it.target_id = 0
-        it.route_goal = None
-        it.path.clear()
+        self._respawn_at[int(drone.drone_id)] = (
+            sim_now + float(self.respawn_s))
+        # A one-way kamikaze ram consumes the ordinary swarm airframe; it is
+        # relaunched from the same slot after the reload delay.
+        drone.apply_damage(1e6, sim_now)
+        drone.training_target = None
         try:
             p.resetBasePositionAndOrientation(
-                it.body_id, (it.x, it.y, -10.0),
+                drone.body_id,
+                (float(drone.position[0]), float(drone.position[1]), -10.0),
                 (0.0, 0.0, 0.0, 1.0), physicsClientId=self.client)
+            p.resetBaseVelocity(
+                drone.body_id, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0),
+                physicsClientId=self.client)
         except Exception:
             pass
-        print(f"[PVO-SWARM] KAMIKAZE d{it.interceptor_id} intercepted enemy "
+        print(f"[PVO-SWARM] KAMIKAZE d{drone.drone_id} intercepted enemy "
               f"#{e.enemy_id} (total={self.intercepts})", flush=True)
 
     # ------------------------------------------------------------------ output
     def status_text(self) -> str:
         alive = sum(1 for e in self.enemies if e.alive)
-        ready = sum(1 for it in self.interceptors if it.alive)
+        ready = sum(1 for d in self.drones if not d.shot_down)
         return (f"PVO mode=SWARM-KAMIKAZE wave={self.wave} enemies={alive} "
-                f"interceptors={ready}/{self.interceptor_count} "
+                f"drones={ready}/{self.interceptor_count} "
                 f"spent={self.spent_total} intercepted={self.intercepts} "
                 f"impacts={self.impacts}")
 
@@ -582,8 +542,19 @@ class PvoSwarmScenario:
             except Exception:
                 pass
         self._blasts.clear()
-        for it in self.interceptors:
-            self._relaunch_interceptor(it, sim_now)
+        self._respawn_at.clear()
+        for drone in self.drones:
+            launch = self.pvo_launch_positions[int(drone.drone_id)]
+            drone.reset(launch, sim_now)
+            drone.policy_weights = None
+            drone.policy_guidance_fn = _pvo_ram_guidance
+            drone.swarm_role = "ram"
+            drone.clear_payload()
+            drone.pvo_mode = True
+            drone.kamikaze_mode = False
+            drone._pvo_speed = float(self.interceptor_speed)
+            drone.force_autonomous(sim_now)
+        self.mind.reset()
         self.wave = 0
         self.intercepts = 0
         self.impacts = 0

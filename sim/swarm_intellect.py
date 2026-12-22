@@ -43,9 +43,10 @@ radio.  No central planner is involved:
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -88,6 +89,9 @@ from swarm_vision import (
     in_camera_cone,
     grid_line_of_sight,
 )
+
+
+SWARM_PVO_DEFAULT_MAX_ATTACKERS = 2
 
 
 @dataclass
@@ -171,7 +175,8 @@ class SwarmMind:
             self.cqb.register_drone(did)
         self._sweep_state: Dict[int, dict] = {}
         self.objective_xy = getattr(scenario, "objective_xy", maze.start_center)
-        self._mq_by_id = {m.mannequin_id: m for m in scenario.mannequins}
+        self._mq_by_id = {int(m.mannequin_id): m
+                          for m in (getattr(scenario, "mannequins", None) or [])}
 
         self.inboxes: Dict[int, List[dict]] = {d: [] for d in self.drone_ids}
         self.contacts: Dict[int, dict] = {}
@@ -203,6 +208,12 @@ class SwarmMind:
         self._current_assignment: Dict[int, Optional[int]] = {
             d: None for d in self.drone_ids}
         self._len_cache: Dict[Tuple[Tuple[int, int], Tuple[int, int]], int] = {}
+        # PVO mode: the same swarm airframes are assigned to inbound attack
+        # drones (a function of the swarm, not a separate drone type).
+        self.pvo_mode = False
+        self._pvo_target: Dict[int, int] = {
+            d: 0 for d in self.drone_ids}
+        self._pvo_routes: Dict[int, dict] = {}
         self._last_links = 0
         self.stats = {
             "tx_messages": 0,
@@ -267,6 +278,9 @@ class SwarmMind:
         self._recon_by_drone.clear()
         self._next_recon_id = 1
         self._current_assignment = {d: None for d in self.drone_ids}
+        self._pvo_target = {d: 0 for d in self.drone_ids}
+        self._pvo_routes.clear()
+        self.pvo_mode = False
         self._takeover = {}
         self._rtb_counted = {}
         if hasattr(self, "cqb"):
@@ -1110,6 +1124,120 @@ class SwarmMind:
             lease = self.resilience.lease_for(did)
             if lease is not None and hasattr(drone, "altitude_layer_mm"):
                 drone.altitude_layer_mm = lease.altitude_layer_mm
+
+    def update_pvo(self, now: float, dt: float, drones: Sequence[object],
+                   scenario) -> None:
+        """PVO mode: assign the same swarm airframes to intercept inbound drones.
+
+        This is a function of the swarm rather than a separate interceptor
+        class: ordinary :class:`VirtualDrone` members get fair target claims
+        (one per inbound drone first, then backups) and BFS blocking routes to
+        a lead intercept point.  The scenario only resolves the kamikaze
+        contact and airframe relaunch.
+        """
+        self.pvo_mode = True
+        self._last_now = now
+        by_id = {int(getattr(d, "drone_id", -1)): d for d in drones}
+        live_enemies = [e for e in getattr(scenario, "enemies", [])
+                        if getattr(e, "alive", False)]
+        live_ids = {int(e.enemy_id) for e in live_enemies}
+        available = [
+            did for did in self.drone_ids
+            if did in by_id and not getattr(by_id[did], "shot_down", False)]
+        for did in self.drone_ids:
+            target_id = int(self._pvo_target.get(did, 0) or 0)
+            if did not in available or target_id not in live_ids:
+                self._pvo_target[did] = 0
+                if did not in available or target_id not in live_ids:
+                    self._pvo_routes.pop(did, None)
+        claims: Dict[int, int] = {int(e.enemy_id): 0 for e in live_enemies}
+        for did in available:
+            tid = int(self._pvo_target.get(did, 0) or 0)
+            if tid in claims:
+                claims[tid] += 1
+        asset_xy = getattr(scenario, "asset_xy", self.launch_xy)
+        live_enemies.sort(key=lambda e: math.hypot(
+            e.x - asset_xy[0], e.y - asset_xy[1]))
+        max_per = int(getattr(
+            scenario, "max_attackers_per_target",
+            SWARM_PVO_DEFAULT_MAX_ATTACKERS))
+        for e in live_enemies:
+            if claims[int(e.enemy_id)] >= 1:
+                continue
+            free = [did for did in available
+                    if int(self._pvo_target.get(did, 0) or 0) == 0]
+            if not free:
+                break
+            did = min(free, key=lambda d: math.hypot(
+                by_id[d].position[0] - e.x, by_id[d].position[1] - e.y))
+            self._pvo_target[did] = int(e.enemy_id)
+            claims[int(e.enemy_id)] += 1
+        for e in live_enemies:
+            while claims[int(e.enemy_id)] < max_per:
+                free = [did for did in available
+                        if int(self._pvo_target.get(did, 0) or 0) == 0]
+                if not free:
+                    break
+                did = min(free, key=lambda d: math.hypot(
+                    by_id[d].position[0] - e.x,
+                    by_id[d].position[1] - e.y))
+                self._pvo_target[did] = int(e.enemy_id)
+                claims[int(e.enemy_id)] += 1
+
+        enemies_by_id = {int(e.enemy_id): e for e in live_enemies}
+        lead_gain = float(getattr(scenario, "lead_gain", 0.8))
+        launch_positions = getattr(scenario, "pvo_launch_positions", {})
+        for did in self.drone_ids:
+            drone = by_id.get(did)
+            if drone is None or getattr(drone, "shot_down", False):
+                continue
+            if hasattr(drone, "pvo_mode"):
+                drone.pvo_mode = True
+            if hasattr(drone, "swarm_role"):
+                drone.swarm_role = "ram"
+            if hasattr(drone, "kamikaze_mode"):
+                drone.kamikaze_mode = False
+            enemy = enemies_by_id.get(int(self._pvo_target.get(did, 0) or 0))
+            if enemy is not None:
+                lead = 0.12 * lead_gain
+                px = float(enemy.x) + float(enemy.vx) * lead
+                py = float(enemy.y) + float(enemy.vy) * lead
+                target_cell = self._clamp_cell(
+                    self.maze.point_to_cell(px, py))
+                dcell = self._clamp_cell(self.maze.point_to_cell(
+                    drone.position[0], drone.position[1]))
+                st = self._pvo_routes.setdefault(did, {
+                    "goal": None, "path": deque(), "replan_at": -1.0})
+                if (st.get("goal") != target_cell or
+                        now >= float(st.get("replan_at", -1.0)) or
+                        not st.get("path")):
+                    path = scenario.bfs_path(dcell, target_cell)
+                    st["path"] = deque(path[1:]) if len(path) > 1 else deque()
+                    st["goal"] = target_cell
+                    st["replan_at"] = now + 0.12
+                path = st["path"]
+                while path and math.hypot(
+                        self.maze.cell_center(*path[0])[0] - drone.position[0],
+                        self.maze.cell_center(*path[0])[1] - drone.position[1]
+                ) < 0.42:
+                    path.popleft()
+                if path:
+                    wx, wy = self.maze.cell_center(*path[0])
+                else:
+                    wx, wy = px, py
+                if hasattr(drone, "training_target"):
+                    drone.training_target = (wx, wy, float(enemy.z))
+                if hasattr(drone, "training_chase"):
+                    drone.training_chase = True
+                self.mode[did] = "PVO"
+            else:
+                launch = launch_positions.get(did)
+                if launch is not None and hasattr(drone, "training_target"):
+                    drone.training_target = (
+                        float(launch[0]), float(launch[1]), 0.80)
+                if hasattr(drone, "training_chase"):
+                    drone.training_chase = False
+                self.mode[did] = "PVO_HOLD"
 
     def update(self, now: float, dt: float, drones: Dict[int, object], radio) -> None:
         """One control tick of the autonomous swarm (mothership offline)."""

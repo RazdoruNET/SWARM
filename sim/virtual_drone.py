@@ -822,6 +822,8 @@ class VirtualDrone:
         self.autonomous_role = SWARM_ROLE_AUTONOMOUS_SEARCH
         # Mixed-role swarm: 'ram', 'pyro', 'scout', 'shock' or 'emag'.
         self.swarm_role = "ram"
+        # PVO is a swarm function/mode, not a separate airframe type.
+        self.pvo_mode = False
         # Hybrid electromagnetic accelerator launcher (15 shots, then RTB).
         self.emag_launcher_installed = False
         self.emag_magazine = 15
@@ -989,6 +991,11 @@ class VirtualDrone:
         except Exception:
             pass
         return body
+
+    @property
+    def alive(self) -> bool:
+        """True while this airframe is still available (not shot down)."""
+        return not self.shot_down
 
     # ---------------------------------------------------- combat damage/sensors
     def optics_available(self, now: Optional[float] = None) -> bool:
@@ -3185,6 +3192,7 @@ class VirtualDrone:
         self.charge_voltage_mv = self.battery_full_mv
         self.dock_charge_current_ma = DOCK_CHARGE_CURRENT_MA
         self.autonomous_role = SWARM_ROLE_AUTONOMOUS_SEARCH
+        self.pvo_mode = False
         self.ir_fallback_active = False
         self.wall_touches = 0
         self._touching_wall = False
