@@ -50,6 +50,18 @@ ENEMY_TYPES = (
 )
 PERIMETER_PERIOD_S = 0.08
 PERIMETER_NODE_COUNT = 6
+SOLO_PVO_CRUISE_SPEED_MPS = 2.8
+SOLO_PVO_ALT_MM = int(round(ASSET_Z * 1000.0))
+
+
+def _solo_ram_guidance(drone, dt: float,
+                       target: Tuple[float, float, float]
+                       ) -> Tuple[float, float, float, float]:
+    """Fast upright pursuit for the single PVO interceptor."""
+    roll, pitch, yaw = drone._steer_upright_xy(
+        float(target[0]), float(target[1]), SOLO_PVO_CRUISE_SPEED_MPS)
+    throttle = drone._autonomous_altitude_throttle(dt, SOLO_PVO_ALT_MM)
+    return roll, pitch, yaw, throttle
 
 
 @dataclass
@@ -179,8 +191,12 @@ def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
         friendly = VirtualDrone(1, client, (asset_xy[0], asset_xy[1], ASSET_Z),
                                 weather=weather, random_seed=seed * 23 + 5)
         friendly.mission.flags = 0
-        if weights is not None:
-            friendly.policy_weights = np.asarray(weights, dtype=float).copy()
+        # The single-drone PVO interceptor uses an explicit BFS interception
+        # autopilot.  The learned combat policy was trained for mannequin
+        # stand-off attacks and made the drone circle the asset instead of
+        # ramming incoming attack drones.
+        friendly.policy_weights = None
+        friendly.policy_guidance_fn = _solo_ram_guidance
         friendly.force_autonomous(0.0)
         friendly.swarm_role = "ram"  # PVO vs copters: ramming attacks only
         friendly.payload_run = False
@@ -228,6 +244,9 @@ def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
         intercepts = 0
         breaches = 0
         target_id = None
+        route: List[Tuple[int, int]] = []
+        route_goal: Optional[Tuple[int, int]] = None
+        next_plan_at = 0.0
         while t < duration:
             if stop_check is not None and stop_check():
                 return None
@@ -257,16 +276,14 @@ def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                             if fx.error_m > 0.0:
                                 perimeter_errors.append(float(fx.error_m))
                         suite.inject_perimeter_fixes(fixes, t)
-            # Choose the most asset-threatening fused track as the target.
+            # Track bookkeeping for the HUD; movement uses true interception.
             best_track = None
             best_score = -1e18
             for tr in suite.fusion.tracks:
                 if t - tr.last_seen > 1.0 or tr.confidence < 0.12:
                     continue
-                tx, ty, tz = tr.position_at(t)
+                tx, ty, _tz = tr.position_at(t)
                 d_asset = math.hypot(tx - asset_xy[0], ty - asset_xy[1])
-                # Tracks close to the asset are the urgent ones; confidence
-                # and approaching trend bias the selection.
                 score = tr.confidence * (2.0 + 8.0 / (1.0 + d_asset))
                 if tr.approaching:
                     score *= 1.25
@@ -275,19 +292,53 @@ def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                 if score > best_score:
                     best_score = score
                     best_track = tr
-            if best_track is not None:
-                tx, ty, _tz = best_track.position_at(t)
-                friendly.training_target = (tx, ty, ASSET_Z)
+            target_id = best_track.track_id if best_track is not None else None
+
+            # Kamikaze interception: always fly to meet the inbound drone that
+            # is closest to the asset along the maze route.
+            live = [e for e in enemies if e.alive]
+            chosen = None
+            if live:
+                chosen = min(live, key=lambda e: math.hypot(
+                    e.x - asset_xy[0], e.y - asset_xy[1]))
+            if chosen is not None:
+                enemy_cell = (max(0, min(maze.rows - 1, chosen.row)),
+                              max(0, min(maze.cols - 1, chosen.col)))
+                fcell = maze.point_to_cell(friendly.position[0],
+                                           friendly.position[1])
+                fcell = (max(0, min(maze.rows - 1, int(fcell[0]))),
+                         max(0, min(maze.cols - 1, int(fcell[1]))))
+                dist_enemy = math.hypot(chosen.x - friendly.position[0],
+                                        chosen.y - friendly.position[1])
+                if (t >= next_plan_at or enemy_cell != route_goal or
+                        not route):
+                    route = _bfs_path(maze, fcell, enemy_cell)
+                    route_goal = enemy_cell
+                    next_plan_at = t + 0.10
+                    if len(route) > 1:
+                        route = route[1:]
+                    else:
+                        route = []
+                while route and math.hypot(
+                        maze.cell_center(*route[0])[0] - friendly.position[0],
+                        maze.cell_center(*route[0])[1] - friendly.position[1]
+                ) < 0.42:
+                    route.pop(0)
+                if route and dist_enemy > 1.1:
+                    wx, wy = maze.cell_center(*route[0])
+                    friendly.training_target = (wx, wy, ASSET_Z)
+                else:
+                    lead = 0.10
+                    friendly.training_target = (
+                        chosen.x + chosen.vx * lead,
+                        chosen.y + chosen.vy * lead, ASSET_Z)
                 friendly.training_chase = True
-                target_id = best_track.track_id
             else:
-                # Patrol a small orbit around the defended asset.
                 ang = 0.8 * t + 0.4
                 friendly.training_target = (
                     asset_xy[0] + 1.1 * math.cos(ang),
                     asset_xy[1] + 1.1 * math.sin(ang), ASSET_Z)
                 friendly.training_chase = False
-                target_id = None
             friendly.step_control(t, PHYSICS_DT, None, friendly.training_target)
             # Enemy movement along BFS path to the asset; intercept/breach.
             for e in enemies:

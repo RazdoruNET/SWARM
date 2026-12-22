@@ -440,7 +440,7 @@ def append_history(path: Path, row: dict) -> None:
 # ------------------------------------------------------------------- episodes
 def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
                 swarm_cfg: SwarmConfig, *, duration: float = 8.0,
-                drones: int = 5, seed_offset: int = 0,
+                drones: int = 15, seed_offset: int = 0,
                 render_fpv: bool = True,
                 stop_check: Optional[Callable[[], bool]] = None,
                 client: Optional[int] = None,
@@ -608,7 +608,10 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
         reward = (12.0 * hits - 50.0 * breaches - 30.0 * float(sc.drone_losses)
                   - 0.3 * walls + 15.0 * flags
                   - 1.0 * float(sc.gun_hits) + 5.0 * float(sc.pyro_hits)
-                  + 2.0 * float(sc.shock_zaps))
+                  + 2.0 * float(sc.shock_zaps)
+                  + 4.0 * float(sc.emag_hits)
+                  + 15.0 * float(sc.enemies_dead)
+                  + 8.0 * float(sc.enemies_fled))
         return {
             "reward": float(reward),
             "intercepted": hits,
@@ -621,6 +624,11 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
             "pyro_launches": float(sc.pyro_launches),
             "pyro_detonations": float(sc.pyro_detonations),
             "pyro_hits": float(sc.pyro_hits),
+            "emag_shots": float(sc.emag_shots),
+            "emag_hits": float(sc.emag_hits),
+            "emag_recharges": float(sc.emag_recharges),
+            "enemies_dead": float(sc.enemies_dead),
+            "enemies_fled": float(sc.enemies_fled),
             "drone_losses": float(sc.drone_losses),
             "flashbangs": float(sc.flashbangs),
             "smokes": float(sc.smokes),
@@ -1349,7 +1357,7 @@ def parse_args(argv=None):
     ap.add_argument("--population", type=int, default=6)
     ap.add_argument("--elites", type=int, default=2)
     ap.add_argument("--episode-seconds", type=float, default=8.0)
-    ap.add_argument("--drones", type=int, default=5)
+    ap.add_argument("--drones", type=int, default=15)
     ap.add_argument("--pvo-enemies", type=int, default=4)
     ap.add_argument("--seed", type=int, default=31)
     ap.add_argument("--max-steps", type=int, default=0,

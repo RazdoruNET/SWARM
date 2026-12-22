@@ -812,8 +812,16 @@ class VirtualDrone:
         self.battery_policy = SWARM_BATTERY_POLICY_RETURN_TO_CHARGE
         self.charging = False
         self.autonomous_role = SWARM_ROLE_AUTONOMOUS_SEARCH
-        # Mixed-role swarm: 'ram', 'pyro', 'scout' or 'shock'.
+        # Mixed-role swarm: 'ram', 'pyro', 'scout', 'shock' or 'emag'.
         self.swarm_role = "ram"
+        # Hybrid electromagnetic accelerator launcher (15 shots, then RTB).
+        self.emag_launcher_installed = False
+        self.emag_magazine = 15
+        self.emag_ammo = 0
+        self.emag_shots_fired = 0
+        self.emag_cooldown_until = -1e9
+        self.emag_recharging = False
+        self.emag_recharge_until = -1.0
         self.cam_fps_override = None
         # Combat damage and degraded-sensor fallback.
         self.shot_down = False
@@ -3144,6 +3152,9 @@ class VirtualDrone:
         self.dead_hand_since = 0.0
         self.battery_policy = SWARM_BATTERY_POLICY_RETURN_TO_CHARGE
         self.charging = False
+        self.emag_recharging = False
+        self.emag_recharge_until = -1.0
+        self.emag_cooldown_until = -1e9
         self.dock_available = True
         self.dock_phase = "IDLE"
         self.dock_landed = False
@@ -3215,6 +3226,16 @@ class VirtualDrone:
             self.state_enter_time = now
 
     # ------------------------------------------------------ pyro payload
+    def install_emag_launcher(self, magazine: int = 15) -> None:
+        """Install the hybrid electromagnetic accelerator launcher."""
+        self.emag_launcher_installed = True
+        self.emag_magazine = int(max(1, magazine))
+        self.emag_ammo = self.emag_magazine
+        self.emag_shots_fired = 0
+        self.emag_cooldown_until = -1e9
+        self.emag_recharging = False
+        self.emag_recharge_until = -1.0
+
     def install_pyro_payload(self) -> None:
         """Install the special pyrotechnic load (enables the toss attack)."""
         if self.payload_installed and self.payload_body_id >= 0:
@@ -3364,8 +3385,9 @@ def assign_mixed_roles(drone_list, pyro_count: Optional[int] = None
                        ) -> Dict[int, str]:
     """Assign SWARM combat roles.
 
-    The five-drone training mix is 3 pyro, 1 ram and 1 shock.  Pyro drones
-    get the pyrotechnic payload installed automatically.  Scout remains
+    The five-drone training mix is 3 pyro, 1 ram and 1 shock.  Larger swarms
+    scale the mix and add electromagnetic-accelerator (emag) shooters.  Pyro
+    drones get the pyrotechnic payload installed automatically.  Scout remains
     available for explicit sim_runner role overrides but is not auto-assigned.
     """
     drones = list(drone_list)
@@ -3380,9 +3402,15 @@ def assign_mixed_roles(drone_list, pyro_count: Optional[int] = None
         roles = ["ram", "shock", "pyro"]
     elif n == 4:
         roles = ["ram", "shock", "pyro", "pyro"]
+    elif n == 5:
+        roles = ["ram", "shock", "pyro", "pyro", "pyro"]
     else:
-        roles = (["ram", "shock", "pyro", "pyro", "pyro"] +
-                 ["pyro"] * (n - 5))
+        n_ram = max(1, int(round(n * 0.2)))
+        n_shock = max(1, int(round(n * 0.2)))
+        n_emag = max(1, int(round(n * 0.2)))
+        n_pyro = max(0, n - n_ram - n_shock - n_emag)
+        roles = (["ram"] * n_ram + ["shock"] * n_shock +
+                 ["emag"] * n_emag + ["pyro"] * n_pyro)
     if pyro_count is not None:
         want_pyro = max(0, min(n, int(pyro_count)))
         have_pyro = roles.count("pyro")
@@ -3397,5 +3425,7 @@ def assign_mixed_roles(drone_list, pyro_count: Optional[int] = None
         drone.swarm_role = role
         if role == "pyro" and hasattr(drone, "install_pyro_payload"):
             drone.install_pyro_payload()
+        if role == "emag" and hasattr(drone, "install_emag_launcher"):
+            drone.install_emag_launcher()
         assigned[int(getattr(drone, "drone_id", len(assigned) + 1))] = role
     return assigned

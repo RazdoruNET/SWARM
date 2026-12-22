@@ -96,6 +96,20 @@ SMOKE_RADIUS_M = 3.8
 SMOKE_DURATION_S = 6.0
 SMOKE_COOLDOWN_S = 10.0
 DRONE_GUN_DAMAGE = 25.0
+# Hybrid electromagnetic accelerator drone: 15-shot magazine, then recharge.
+EMAG_AMMO_MAX = 15
+EMAG_RANGE_M = 14.0
+EMAG_COOLDOWN_S = 0.30
+EMAG_RECHARGE_S = 6.0
+EMAG_STANDOFF_M = 4.2
+EMAG_TRACER_LIFE_S = 0.14
+EMAG_PROJECTILE_SPEED_MPS = 22.0
+# Enemy morale/durability: humans run after 4-5 drone hits, robot dogs are
+# destroyed after 9-10 hits.
+ENEMY_FLEE_HITS_MIN = 4
+ENEMY_FLEE_HITS_MAX = 5
+ENEMY_KILL_HITS_MIN = 9
+ENEMY_KILL_HITS_MAX = 10
 ROBOT_DOG_DAMAGE = 20.0
 ROBOT_DOG_BURST_SHOTS = 6
 ROBOT_DOG_BURST_COOLDOWN_S = 1.1
@@ -152,6 +166,13 @@ class Mannequin:
     start_dist_m: float = 0.0
     down: bool = False
     down_until: float = 0.0
+    dead: bool = False
+    fleeing: bool = False
+    escaped: bool = False
+    flee_time: float = 0.0
+    escape_cell: Optional[Tuple[int, int]] = None
+    flee_threshold: int = 0
+    kill_threshold: int = 10
     shooter: bool = False
     fire_cooldown: float = 0.0
     burst_left: int = 0
@@ -222,6 +243,13 @@ class TrainingScenario:
         self.pyro_launches = 0
         self.pyro_detonations = 0
         self.pyro_hits = 0
+        self.emag_shots = 0
+        self.emag_hits = 0
+        self.emag_recharges = 0
+        self.emag_tracers: List[Tuple[Tuple[float, float, float],
+                                      Tuple[float, float, float], float]] = []
+        self.enemies_dead = 0
+        self.enemies_fled = 0
         self._blasts: List[Tuple[int, float]] = []
         self.evade_enabled = bool(evade)
         robot_dogs = max(0, min(6, int(robot_dogs)))
@@ -319,6 +347,10 @@ class TrainingScenario:
                 can_surrender=can_surrender,
                 entry_cell=cell,
                 start_dist_m=self._dist_to_objective(cx, cy),
+                flee_threshold=self.rng.randint(ENEMY_FLEE_HITS_MIN,
+                                                 ENEMY_FLEE_HITS_MAX),
+                kill_threshold=self.rng.randint(ENEMY_KILL_HITS_MIN,
+                                                ENEMY_KILL_HITS_MAX),
             )
             if armed_flags[i]:
                 mq.weapon_body_id = self._create_weapon_body(cx, cy, 0.0)
@@ -361,6 +393,9 @@ class TrainingScenario:
                 rifle_auto=True,
                 shooter=True,
                 start_dist_m=self._dist_to_objective(cx, cy),
+                flee_threshold=0,
+                kill_threshold=self.rng.randint(ENEMY_KILL_HITS_MIN,
+                                                ENEMY_KILL_HITS_MAX),
             )
             mq.weapon_body_id = self._create_dog_rifle_body(cx, cy)
             mq.flag_body_id = -1
@@ -1145,6 +1180,11 @@ class TrainingScenario:
         if self.patrol_paused:
             return
         for mq in self.mannequins:
+            if mq.dead:
+                continue
+            if mq.fleeing:
+                self._advance_fleeing(mq, sim_now, dt)
+                continue
             if mq.surrendered:
                 continue
             if sim_now < mq.shock_until:
@@ -1252,13 +1292,125 @@ class TrainingScenario:
                     (mq.row, mq.col) == self.objective_cell and not mq.path):
                 self._destroy_mothership(mq, sim_now)
 
+    def _advance_fleeing(self, mq: Mannequin, sim_now: float,
+                         dt: float) -> None:
+        """A routed human flees along the shortest route away from the core."""
+        if mq.escaped:
+            return
+        if mq.escape_cell is None:
+            self._route_flee(mq)
+        if not mq.path:
+            if (mq.escape_cell is not None and
+                    (mq.row, mq.col) == mq.escape_cell):
+                mq.escaped = True
+                try:
+                    p.resetBasePositionAndOrientation(
+                        mq.body_id, (mq.x, mq.y, -10.0),
+                        (0.0, 0.0, 0.0, 1.0), physicsClientId=self.client)
+                    if mq.weapon_body_id >= 0:
+                        p.resetBasePositionAndOrientation(
+                            mq.weapon_body_id, (mq.x, mq.y, -10.0),
+                            (0.0, 0.0, 0.0, 1.0), physicsClientId=self.client)
+                    if mq.flag_body_id >= 0:
+                        p.resetBasePositionAndOrientation(
+                            mq.flag_body_id, (mq.x, mq.y, -20.0),
+                            (0.0, 0.0, 0.0, 1.0), physicsClientId=self.client)
+                except Exception:
+                    pass
+            return
+        step = max(0.05, mq.speed * 1.9) * dt
+        for _ in range(4):
+            if not mq.path:
+                break
+            nr, nc = mq.path[0]
+            tx, ty = self.maze.cell_center(nr, nc)
+            dx, dy = tx - mq.x, ty - mq.y
+            dist = math.hypot(dx, dy)
+            if dist <= step:
+                mq.x, mq.y = tx, ty
+                mq.row, mq.col = nr, nc
+                mq.path.popleft()
+                step -= dist
+                if step <= 1e-6:
+                    break
+            else:
+                mq.yaw_rad = math.atan2(dy, dx)
+                mq.x += dx / dist * step
+                mq.y += dy / dist * step
+                mq.row = int(math.floor((mq.y - self.maze.y0) / self.maze.cell_size))
+                mq.col = int(math.floor((mq.x - self.maze.x0) / self.maze.cell_size))
+                break
+        try:
+            p.resetBasePositionAndOrientation(
+                mq.body_id, (mq.x, mq.y, 0.0),
+                p.getQuaternionFromEuler((0.0, 0.0, mq.yaw_rad)),
+                physicsClientId=self.client)
+            self._sync_accessories(mq)
+        except Exception:
+            pass
+
+    def _route_flee(self, mq: Mannequin) -> None:
+        candidates = [c for c in self.reachable_cells
+                      if c != self.objective_cell]
+        if not candidates:
+            mq.escape_cell = (mq.row, mq.col)
+            return
+        goal = max(candidates, key=lambda c: self._dist_to_objective(
+            *self.maze.cell_center(*c)))
+        mq.escape_cell = goal
+        path = self.bfs_path((mq.row, mq.col), goal)
+        mq.path = deque(path[1:]) if len(path) > 1 else deque()
+
+    def _rout_mannequin(self, mq: Mannequin, sim_now: float) -> None:
+        if mq.dead or mq.fleeing or mq.surrendered:
+            return
+        mq.fleeing = True
+        mq.flee_time = sim_now
+        mq.shooter = False
+        mq.burst_left = 0
+        mq.investigating = False
+        mq.down = False
+        mq.path.clear()
+        self.enemies_fled += 1
+        self._route_flee(mq)
+        print(f"[ROUT] enemy #{mq.mannequin_id} flees after "
+              f"{mq.hits} drone hits", flush=True)
+
+    def _kill_mannequin(self, mq: Mannequin, sim_now: float) -> None:
+        if mq.dead:
+            return
+        mq.dead = True
+        mq.down = True
+        mq.fleeing = False
+        mq.shooter = False
+        mq.burst_left = 0
+        mq.path.clear()
+        self.enemies_dead += 1
+        try:
+            p.resetBasePositionAndOrientation(
+                mq.body_id, (mq.x, mq.y, -10.0),
+                (0.0, 0.0, 0.0, 1.0), physicsClientId=self.client)
+            if mq.weapon_body_id >= 0:
+                p.resetBasePositionAndOrientation(
+                    mq.weapon_body_id, (mq.x, mq.y, -10.0),
+                    (0.0, 0.0, 0.0, 1.0), physicsClientId=self.client)
+            if mq.flag_body_id >= 0:
+                p.resetBasePositionAndOrientation(
+                    mq.flag_body_id, (mq.x, mq.y, -20.0),
+                    (0.0, 0.0, 0.0, 1.0), physicsClientId=self.client)
+        except Exception:
+            pass
+        print(f"[KILL] enemy #{mq.mannequin_id} destroyed after "
+              f"{mq.hits} drone hits", flush=True)
+
     def teleport_mannequin(self, mq: Mannequin, cell: Tuple[int, int]) -> None:
         self._place_mannequin(mq, cell)
         self._choose_mannequin_destination(mq)
 
     @staticmethod
     def is_threat(mq: Mannequin) -> bool:
-        return bool(mq.armed and not mq.surrendered and not mq.down)
+        return bool(mq.armed and not mq.surrendered and not mq.down and
+                    not mq.dead and not mq.fleeing and not mq.escaped)
 
     def surrender_mannequin(self, mq: Mannequin, sim_now: float,
                             reason: str = "manual") -> bool:
@@ -1448,7 +1600,8 @@ class TrainingScenario:
 
     def update_attack_sprint(self, drone, mq: Optional[Mannequin]) -> None:
         """Arm the one-way ram sprint only on an aimed, unobstructed leg."""
-        if getattr(drone, "swarm_role", "ram") in ("pyro", "scout", "shock"):
+        if getattr(drone, "swarm_role", "ram") in ("pyro", "scout",
+                                                    "shock", "emag"):
             drone.training_sprint = False
             return
         if getattr(drone, "payload_installed", False):
@@ -2206,11 +2359,18 @@ class TrainingScenario:
         return out
 
     def update_role_actions(self, sim_now: float, drones) -> None:
-        """Per-role effects not tied to movement: electroshock zap, etc."""
+        """Per-role effects not tied to movement: shock zap, emag fire, etc."""
+        if self.emag_tracers:
+            self.emag_tracers = [tr for tr in self.emag_tracers
+                                 if tr[2] > sim_now]
         for drone in drones:
             if getattr(drone, "shot_down", False):
                 continue
-            if getattr(drone, "swarm_role", "ram") != "shock":
+            role = getattr(drone, "swarm_role", "ram")
+            if role == "emag":
+                self._update_emag_drone(drone, sim_now)
+                continue
+            if role != "shock":
                 continue
             if sim_now < getattr(drone, "shock_cooldown_until", -1e9):
                 continue
@@ -2236,16 +2396,77 @@ class TrainingScenario:
             print(f"[SHOCK] d{drone.drone_id} stuns attacker "
                   f"#{best.mannequin_id} for {SHOCK_STUN_S:.1f}s", flush=True)
 
+    def _update_emag_drone(self, drone, sim_now: float) -> None:
+        """Electromagnetic-accelerator shooter: fire 15 rounds, then recharge."""
+        if not getattr(drone, "emag_launcher_installed", False):
+            return
+        if int(getattr(drone, "emag_ammo", 0)) <= 0:
+            if not getattr(drone, "emag_recharging", False):
+                drone.emag_recharging = True
+                drone.emag_recharge_until = -1.0
+                print(f"[EMAG] d{drone.drone_id} magazine empty -> RTB recharge",
+                      flush=True)
+            home = getattr(drone, "home_pos", None) or self.maze.start_center
+            d_home = math.hypot(drone.position[0] - float(home[0]),
+                                drone.position[1] - float(home[1]))
+            if d_home <= 0.55:
+                if float(getattr(drone, "emag_recharge_until", -1.0)) < 0.0:
+                    drone.emag_recharge_until = sim_now + EMAG_RECHARGE_S
+                    print(f"[EMAG] d{drone.drone_id} charging "
+                          f"{EMAG_RECHARGE_S:.1f}s", flush=True)
+                elif sim_now >= float(drone.emag_recharge_until):
+                    drone.emag_ammo = int(getattr(drone, "emag_magazine",
+                                                  EMAG_AMMO_MAX))
+                    drone.emag_recharging = False
+                    drone.emag_recharge_until = -1.0
+                    self.emag_recharges += 1
+                    print(f"[EMAG] d{drone.drone_id} recharged "
+                          f"({drone.emag_ammo} rounds)", flush=True)
+            return
+        if sim_now < float(getattr(drone, "emag_cooldown_until", -1e9)):
+            return
+        if not (0.05 < drone.position[2] < 2.0):
+            return
+        best = None
+        best_d = EMAG_RANGE_M
+        for mq in self.mannequins:
+            if not self.is_threat(mq):
+                continue
+            dist = math.hypot(drone.position[0] - mq.x,
+                              drone.position[1] - mq.y)
+            if dist > best_d:
+                continue
+            if not self._clear_line(drone, mq):
+                continue
+            best, best_d = mq, dist
+        if best is None:
+            return
+        drone.emag_ammo = max(0, int(drone.emag_ammo) - 1)
+        drone.emag_shots_fired = int(getattr(drone, "emag_shots_fired", 0)) + 1
+        drone.emag_cooldown_until = sim_now + EMAG_COOLDOWN_S
+        self.emag_shots += 1
+        start = (float(drone.position[0]), float(drone.position[1]),
+                 float(drone.position[2]))
+        end = (float(best.x), float(best.y), 0.85)
+        self.emag_tracers.append((start, end, sim_now + EMAG_TRACER_LIFE_S))
+        self._register_hit(drone, best, sim_now, EMAG_PROJECTILE_SPEED_MPS,
+                           55.0, source="EMAG")
+        if drone.emag_ammo <= 0:
+            drone.emag_recharging = True
+            drone.emag_recharge_until = -1.0
+            print(f"[EMAG] d{drone.drone_id} magazine empty -> RTB recharge",
+                  flush=True)
+
     def _apply_role_attack(self, drone, mq: Optional[Mannequin],
                            sim_now: float, intercepting: bool) -> None:
         role = getattr(drone, "swarm_role", "ram")
         drone.training_intercept = bool(intercepting and role in
-                                        ("ram", "shock", "scout"))
+                                        ("ram", "shock", "scout", "emag"))
         if role == "pyro":
             drone.training_sprint = False
             self.update_payload_attack(drone, mq, sim_now)
             return
-        if role in ("scout", "shock"):
+        if role in ("scout", "shock", "emag"):
             drone.training_sprint = False
             drone.payload_run = False
             if role == "shock":
@@ -2342,6 +2563,39 @@ class TrainingScenario:
                 "replan_at": -1e9,
             }
             self._guidance[did] = state
+        if (role == "emag" and
+                (getattr(drone, "emag_recharging", False) or
+                 getattr(drone, "emag_ammo", 0) <= 0)):
+            home = getattr(drone, "home_pos", None) or self.maze.start_center
+            hx, hy = float(home[0]), float(home[1])
+            gc = self.maze.point_to_cell(hx, hy)
+            gc = (max(0, min(self.maze.rows - 1, int(gc[0]))),
+                  max(0, min(self.maze.cols - 1, int(gc[1]))))
+            key = ("emag_recharge", gc)
+            if (state.get("emag_goal") != key or
+                    sim_now >= float(state.get("emag_replan_at", -1e9))):
+                state["emag_goal"] = key
+                state["emag_waypoints"] = self.fast_intercept_waypoints(
+                    drone, gc, speed_mps=1.7)
+                state["emag_wp_index"] = 0
+                state["emag_replan_at"] = sim_now + 0.25
+            idx, _hold, wp = advance_waypoints(
+                state.get("emag_waypoints") or [],
+                int(state.get("emag_wp_index", 0)),
+                drone.position, sim_now, 0.0)
+            state["emag_wp_index"] = idx
+            drone.training_assess = False
+            drone.training_sprint = False
+            drone.payload_run = False
+            drone.training_face = None
+            drone.cqb_speed_mps = None
+            if wp is not None:
+                apply_waypoint(drone, wp, "recharge")
+            else:
+                drone.training_target = (hx, hy, 0.55)
+                drone.training_chase = True
+            state["target_id"] = None
+            return
         if self._guide_counterattack(drone, sim_now):
             return
 
@@ -2484,27 +2738,29 @@ class TrainingScenario:
         state["hold_until"] = hold_until
         if wp is not None:
             apply_waypoint(drone, wp, state.get("cqb_tactic", ""))
-            if role == "scout" and target_mq is not None:
+            if role in ("scout", "emag") and target_mq is not None:
+                standoff = 2.2 if role == "scout" else EMAG_STANDOFF_M
                 dx = drone.position[0] - target_mq.x
                 dy = drone.position[1] - target_mq.y
                 n = math.hypot(dx, dy) or 1.0
                 drone.training_target = (
-                    target_mq.x + dx / n * 2.2,
-                    target_mq.y + dy / n * 2.2, 0.65)
-                drone.training_chase = False
+                    target_mq.x + dx / n * standoff,
+                    target_mq.y + dy / n * standoff, 0.65)
+                drone.training_chase = n > standoff + 1.0
             self._apply_role_attack(drone, target_mq, sim_now,
                                     state.get("cqb_tactic") == "intercept")
         else:
             # Final leg: chase the moving armed mannequin.  The physical
             # collision staggers the human; it does not remove them.
-            if role == "scout" and target_mq is not None:
+            if role in ("scout", "emag") and target_mq is not None:
+                standoff = 2.2 if role == "scout" else EMAG_STANDOFF_M
                 dx = drone.position[0] - target_mq.x
                 dy = drone.position[1] - target_mq.y
                 n = math.hypot(dx, dy) or 1.0
                 drone.training_target = (
-                    target_mq.x + dx / n * 2.2,
-                    target_mq.y + dy / n * 2.2, 0.65)
-                drone.training_chase = False
+                    target_mq.x + dx / n * standoff,
+                    target_mq.y + dy / n * standoff, 0.65)
+                drone.training_chase = n > standoff + 1.0
             else:
                 drone.training_target = (target_mq.x, target_mq.y, 0.55)
                 drone.training_chase = True
@@ -2522,7 +2778,8 @@ class TrainingScenario:
         # Only RAM/PYRO airframes intentionally strike a human. Scout and shock
         # airframes keep stand-off and still collide physically in the sim, but
         # that contact is not scored as a ramming hit.
-        if str(getattr(drone, "swarm_role", "ram")) in ("scout", "shock"):
+        if str(getattr(drone, "swarm_role", "ram")) in ("scout", "shock",
+                                                         "emag"):
             return
         for mq in self.mannequins:
             if not self.is_threat(mq):
@@ -2578,6 +2835,14 @@ class TrainingScenario:
             self.last_hit_text = (
                 f"PYRO-STAGGERED {tag} #{mq.mannequin_id} "
                 f"d{drone.drone_id} total={self.pyro_hits}")
+        elif source == "EMAG":
+            self.emag_hits += 1
+            push_speed *= 0.35
+            if self.assault:
+                self.intercepted += 1
+            self.last_hit_text = (
+                f"EMAG-HIT {tag} #{mq.mannequin_id} "
+                f"d{drone.drone_id} hits={mq.hits} total={self.emag_hits}")
         elif self.assault:
             self.intercepted += 1
             self.last_hit_text = (
@@ -2599,9 +2864,26 @@ class TrainingScenario:
         # Physical impact: the drone bounces/recover; the human staggers back
         # and remains a threat instead of vanishing or collapsing.
         reg = getattr(drone, "register_collision", None)
-        if reg is not None:
+        if reg is not None and source != "EMAG":
             reg(sim_now)
+        self._handle_enemy_hit_threshold(mq, sim_now, source)
         print(f"[TRAINING] {self.last_hit_text}", flush=True)
+
+    def _handle_enemy_hit_threshold(self, mq: Mannequin, sim_now: float,
+                                    source: str) -> None:
+        if mq.dead:
+            return
+        if mq.is_robot:
+            if mq.hits >= max(1, int(mq.kill_threshold or
+                                     ENEMY_KILL_HITS_MAX)):
+                self._kill_mannequin(mq, sim_now)
+            return
+        if mq.hits >= max(1, int(mq.kill_threshold or ENEMY_KILL_HITS_MAX)):
+            self._kill_mannequin(mq, sim_now)
+            return
+        if (not mq.fleeing and not mq.surrendered and
+                mq.flee_threshold > 0 and mq.hits >= mq.flee_threshold):
+            self._rout_mannequin(mq, sim_now)
 
     def status_text(self) -> str:
         threats = sum(1 for m in self.mannequins if self.is_threat(m))
@@ -2623,7 +2905,9 @@ class TrainingScenario:
                 f"sprints={self.sprint_launches} "
                 f"hit_v={self.last_hit_speed:.1f}/"
                 f"{self.max_hit_speed:.1f}mps "
-                f"pyro={self.pyro_detonations}/{self.pyro_hits} ")
+                f"pyro={self.pyro_detonations}/{self.pyro_hits} "
+                f"emag={self.emag_shots}/{self.emag_hits} "
+                f"kills={self.enemies_dead} fled={self.enemies_fled} ")
         if self.assault:
             progress = 0.0
             for m in self.mannequins:

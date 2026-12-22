@@ -703,7 +703,7 @@ def _record_combat(client: int, renderer: int, spec: ScenarioSpec,
                         else float(cond.get("hunt_spawn_m", 0.0))),
         robot_dogs=n_dogs)
     maze.set_target_position((0.0, 0.0, -10.0))
-    drones_n = 5
+    drones_n = 15
     spawn = maze.spawn_positions(drones_n)
     drones: List[VirtualDrone] = []
     for i in range(drones_n):
