@@ -94,8 +94,8 @@ location every `--location-seconds` (default **1800 s = 30 min**):
 8. `solo_pvo_onboard` — one drone PVO vs fibre-optic/short-range attackers using onboard mag + vision + acoustic; **ramming only** (no pyro/shock), contact radius 0.48 m;
 9. `solo_pvo_perimeter` — the same with joint Perimeter multi-post magnetic fixes, ramming only;
 10. `mag_detector` — CEM training of onboard/perimeter detector thresholds (`models/mag_tuned.json`);
-11. `evade_drone` — evasion from attack drones via magnetic/visual/acoustic sensor fusion;
-12. `evade_melee` — evasion from sticks, clubs, pipes, stones/bricks, fists and legs;
+11. `evade_drone` — counter-attack against attack drones (charge + ram, aerobatic jink) via magnetic/visual/acoustic sensor fusion;
+12. `evade_melee` — counter-attack against sticks, clubs, pipes, stones/bricks, fists and legs (dodge the swing, ram the attacker);
 13. `race_maze` — high-speed maze racing with variable weight 420–700 g and outdoor weather.
 
 Locations rotate through `apartment → stairwell → entrance → outdoor →
@@ -164,7 +164,7 @@ python tools/record_all_training_videos.py --scenarios dog_assault,race_maze \
   and finally a replay of the **generation result** (the selected/kept policy);
 * **`SWARM TRAIN VIEWER` (OpenCV FPV wall)** — live first-person OV2640 view
   of *every* drone in a tile grid (each tile labelled `D<n> FPV`, speed,
-  altitude, `EVADE!` when the drone is jinking under fire) plus a 4-line HUD
+  altitude, `FIGHT!` when the drone is counter-attacking under fire) plus a 4-line HUD
   text panel: scenario/location/generation/stage (CANDIDATE k/N, VALIDATE
   NEW/CURRENT, FINAL RESULT ACCEPTED/KEPT), live sim time, reward and episode
   counters (hits, breaches, flags, walls, gun hits, pyro hits, or PVO
@@ -429,27 +429,42 @@ python sim_runner.py --payload pyro                  # all drones carry the char
 python sim_runner.py --payload pyro --payload-drones 1 --dead-hand
 ```
 
-**Fire-suppression evasion (`--shooters N`).** With `--shooters N` the first N
-armed mannequins open 4-round gunfire bursts (tracer lines, 0.11 s between
-shots, 1.5 s cooldown) at any drone in 14 m line of sight. The gunner model
-extrapolates from a delayed observation (0.65 s reaction delay + 0.24 m
-dispersion), so steady flight is led correctly while sudden acceleration
-breaks the aim. Every round is checked against the actual drone position:
-within 0.17 m it is a `[FIRE] HIT` (`gun_hits`) and removes 25 of the
-drone's 100 hull HP; four hits shoot the drone down (`shot_down`,
+**Counter-attack under fire (`--shooters N`, "fight, not flight").** With
+`--shooters N` the first N armed mannequins open 4-round gunfire bursts
+(tracer lines, 0.11 s between shots, 1.5 s cooldown) at any drone in 14 m line
+of sight. The gunner model extrapolates from a delayed observation (0.65 s
+reaction delay + 0.24 m dispersion), so steady flight is led correctly while
+sudden acceleration breaks the aim. Every round is checked against the actual
+drone position: within 0.17 m it is a `[FIRE] HIT` (`gun_hits`) and removes 25
+of the drone's 100 hull HP; four hits shoot the drone down (`shot_down`,
 `drone_losses`, aircraft falls/disarms and is excluded from guidance), and
-within 1.6 m it is detected as suppression — the drone immediately starts
-**evasive manoeuvres** for 2.4 s: square-wave bank reversals ±34°,
-pitch/altitude jinks (0.2–0.9 m vertical swings) and heading whip (±140 °/s),
-while the ToF virtual bumper still keeps it off the walls. While evading the
-drone abandons its attack run (a deliberate speed/survival trade-off) and
-resumes after 2.4 s without fresh fire. In a controlled test the hit rate
-dropped from 36.7 % (steady flight) to 3.1 % (jinking target); in live
-assault runs the gunner's aim error increases with range and against an
-evading drone. `--no-evade` disables the evasive reaction for comparison,
-hotkey `F` toggles enemy fire at runtime, and the status/CSV show `fire=`,
-`shots`, `gun_hits`, `evades`, `losses` (`gun_shots`, `gun_hits`,
-`evasions`, `drone_losses`).
+within 1.6 m it is detected as suppression. A burst opened at the drone also
+raises a swarm-wide alert with the shooter coordinates.
+
+The swarm **fights back** instead of fleeing:
+
+1. **Dive below the line of fire.** Targeted drones use bidirectional reverse
+   thrust (100% while height allows, 60% near the floor) and compute the
+   braking point from the down ToF and current vertical speed, stopping at
+   ~0.30 m above the floor without touching it.
+2. **Role-based split.** `ram` + `pyro` form the low team; `shock` + `scout`
+   and the remaining `pyro` form the high team (if a ceiling is usable).
+3. **Low team** skims the floor below the gun line, weaves aerobatically,
+   pops up at the final leg and rams / launches the pyro payload at the
+   shooter.
+4. **High team** climbs to the ceiling (25 cm standoff), rolls belly-up, uses
+   reverse thrust to hold altitude **against the ceiling** (the body-down ToF
+   now measures the ceiling), transits overhead with evasive roll/pitch jinks
+   and descends behind the shooter (rear point opposite its weapon facing),
+   enclosing the attacker together with the low team. Outdoor / low-ceiling
+   scenes use the aerobatic high overfly fallback without the inverted hold.
+
+The alert and the shooter focus are shared in both guided and dead-hand
+(`SwarmMind`/ESP-NOW) modes; the counter-attack completes even if the firing
+stops, then the swarm replies to the next shooter. `--no-evade` disables the
+fire reaction for comparison, hotkey `F` toggles enemy fire at runtime, and
+the status/CSV show `fire=`, `shots`, `gun_hits`, `evasions`, `losses`
+(`gun_shots`, `gun_hits`, `evasions`, `drone_losses`).
 
 **Robot dogs with automatic back rifles (`--robot-dogs N`, `robot_dogs`).**
 Quadruped combat robots are armed threats that never surrender/raise a flag.
@@ -674,8 +689,8 @@ Server HUD hotkeys (see `server/hud_dashboard.py`): `A` arm all,
 | `mag_training.py` | CEM training of onboard/perimeter detector thresholds against synthetic attack runs (`models/mag_tuned.json`) |
 | `solo_pvo.py` | Single-drone PVO vs fibre-optic/short-range drones (ramming only, contact 0.48 m), onboard or joint Perimeter mode |
 | `threat_senses.py` | Visual/acoustic/magnetic threat sensors + multi-modal track fusion |
-| `evasion_policy.py` | Evasion policy runtime (15 features → v_fwd/v_right/v_up/yaw) |
-| `evasion_scenarios.py` | Attack-drone and human melee/projectile evasion training scenarios |
+| `evasion_policy.py` | Counter-attack policy runtime (15 features → v_fwd/v_right/v_up/yaw) with trust region |
+| `evasion_scenarios.py` | Attack-drone and human melee/projectile counter-attack training scenarios (charge + ram reward) |
 | `racing_policy.py` | Racing policy runtime (12 features, weight-aware, 50° tilt / 8 m/s) |
 | `racing.py` | Weighted high-speed maze race course and episode runner with weather |
 | `train_all_cycle.py` | Continuous all-scenario training cycle with 30-min location rotation and crash-safe checkpoints/history |

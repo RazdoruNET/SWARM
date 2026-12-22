@@ -1910,6 +1910,26 @@ class VirtualDrone:
                 _clamp(pitch_cmd, -COUNTER_MAX_RATE_DPS, COUNTER_MAX_RATE_DPS),
                 _clamp(yaw_cmd, -MAX_RATE_SETPOINT_DPS, MAX_RATE_SETPOINT_DPS))
 
+    def _counter_righting_command(self, dt: float, tx: float, ty: float,
+                                  z_target_m: float
+                                  ) -> Tuple[float, float, float, float]:
+        """Recover upright after a tumble, then keep pressing the attack."""
+        dx = float(tx) - self.position[0]
+        dy = float(ty) - self.position[1]
+        dist = math.hypot(dx, dy)
+        if dist > 0.05:
+            fwd_h = (dx / dist, dy / dist, 0.0)
+        else:
+            fh = (self.forward[0], self.forward[1], 0.0)
+            fwd_h = fh if math.hypot(fh[0], fh[1]) > 1e-3 else (1.0, 0.0, 0.0)
+        rr, pr, yr = self._quat_attitude_rate_cmds(fwd_h, (0.0, 0.0, 1.0),
+                                                   kp=7.0)
+        self._counter_rate_mode = True
+        self._counter_rate_cmds = (rr, pr, yr)
+        z_hold = max(float(z_target_m), float(self.position[2]) + 0.25)
+        throttle = self._counter_altitude_throttle_z(z_hold, 1.0)
+        return 0.0, 0.0, 0.0, throttle
+
     def _counter_quat_flight(self, dt: float, tx: float, ty: float,
                              z_target_m: float, *, inverted: bool,
                              speed_mps: float) -> float:
@@ -1941,7 +1961,7 @@ class VirtualDrone:
         vy_des = uy2 * spd
         ax = _clamp(5.0 * (vx_des - vel[0]), -6.0, 6.0)
         ay = _clamp(5.0 * (vy_des - vel[1]), -6.0, 6.0)
-        az = _clamp(7.0 * (z_target_m - pos[2]) - 3.5 * vel[2], -8.0, 9.0)
+        az = _clamp(10.0 * (z_target_m - pos[2]) - 3.5 * vel[2], -8.0, 10.0)
         fx, fy, fz = ax, ay, az + 9.81
         mag = math.sqrt(fx * fx + fy * fy + fz * fz) or 1.0
         tdir = (fx / mag, fy / mag, fz / mag)
@@ -1971,6 +1991,10 @@ class VirtualDrone:
         t = self._now - self.evasion_start
         seed = 0.9 * self.drone_id
         tau2 = 2.0 * math.pi
+        if float(self.up[2]) < 0.55:
+            self.counter_phase = "dive"
+            return self._counter_righting_command(
+                dt, tx, ty, COUNTER_DIVE_ALT_MM / 1000.0)
         spread = (((self.drone_id - 1) % 5) - 2) * 0.10
         weave = spread + 0.30 * math.sin(tau2 * 1.5 * t + seed)
         roll_sp, pitch_sp, yaw_sp = self._steer_upright_xy(
@@ -2012,6 +2036,10 @@ class VirtualDrone:
     def _counter_low_guidance(self, dt: float, tx: float, ty: float
                               ) -> Tuple[float, float, float, float]:
         """Floor-skimming charge with an aerobatic weave and a final pop-up."""
+        if float(self.up[2]) < 0.55:
+            self.counter_phase = "low_charge"
+            return self._counter_righting_command(
+                dt, tx, ty, COUNTER_LOW_ALT_MM / 1000.0)
         t = self._now - self.evasion_start
         seed = 0.9 * self.drone_id + 0.4
         tau2 = 2.0 * math.pi
@@ -2046,6 +2074,9 @@ class VirtualDrone:
         t = self._now - self.evasion_start
         seed = 0.9 * self.drone_id + 2.1
         tau2 = 2.0 * math.pi
+        if float(self.up[2]) < 0.55:
+            self.counter_phase = "high_descend"
+            return self._counter_righting_command(dt, tx, ty, 0.65)
         z = float(self.position[2])
         vz = float(self.velocity[2])
         if z <= 0.78 and vz > -1.0:
@@ -2089,6 +2120,13 @@ class VirtualDrone:
         tau2 = 2.0 * math.pi
         ceiling = self.counter_ceiling_z
         phase = self.counter_phase
+        if (float(self.up[2]) < 0.55 and
+                phase in ("idle", "", "dive", "high_climb",
+                          "high_overfly", "high_descend")):
+            if phase in ("idle", "", "dive"):
+                self.counter_phase = ("high_climb"
+                                      if ceiling is not None else "high_overfly")
+            return self._counter_righting_command(dt, tx, ty, 0.80)
         if ceiling is None:
             # No usable ceiling (outdoor / very low ceiling): high aerobatic
             # overfly and rear descent.

@@ -150,6 +150,85 @@ class CombatRealismTests(unittest.TestCase):
         sc._fire_shot(mq, now, [fake])
         self.assertEqual(len(calls), 4)
 
+    def test_counterattack_split_is_role_aware(self):
+        sc = self._scenario()
+        roles = ["ram", "shock", "pyro", "pyro", "pyro"]
+        fakes = [SimpleNamespace(drone_id=i + 1, swarm_role=role,
+                                 shot_down=False)
+                 for i, role in enumerate(roles)]
+        teams = sc._assign_counter_teams(fakes)
+        low = [d.drone_id for d in fakes if teams[id(d)] == "low"]
+        high = [d.drone_id for d in fakes if teams[id(d)] == "high"]
+        self.assertEqual(low, [1, 3, 4])
+        self.assertEqual(high, [2, 5])
+
+    def test_under_fire_dives_with_reverse_thrust_and_charges(self):
+        maze = self._maze()
+        for bid in (maze.wall_ids | maze.obstacle_ids | maze.floor_ids):
+            p.setCollisionFilterGroupMask(bid, -1, 1, 5,
+                                          physicsClientId=self.client)
+        sx, sy = maze.start_center
+        drone = VirtualDrone(1, self.client, (sx, sy, 1.5))
+        drone.force_autonomous(0.0)
+        target = (sx + 2.0, sy + 1.0)
+        drone.training_target = (target[0], target[1], 0.55)
+        self.assertTrue(drone.alert_counterattack(
+            0.0, source_xy=target, duration=3.0, team="low",
+            target_id=42, target_xy=target, rear_xy=(sx + 4.0, sy + 2.0),
+            ceiling_z=None, high_alt_m=2.0, direct=True))
+        initial_dist = math.hypot(target[0] - sx, target[1] - sy)
+        min_z = 9.0
+        min_throttle = 1e9
+        t = 0.0
+        for _ in range(100):
+            t += 0.01
+            drone.step_control(t, 0.01, None, drone.training_target)
+            p.stepSimulation(physicsClientId=self.client)
+            drone._read_pose()
+            min_z = min(min_z, drone.position[2])
+            min_throttle = min(min_throttle, drone.active_throttle)
+        final_dist = math.hypot(target[0] - drone.position[0],
+                                target[1] - drone.position[1])
+        self.assertLess(min_throttle, 0.0)          # reverse thrust used
+        self.assertGreaterEqual(min_z, 0.18)        # braked above the floor
+        self.assertLess(min_z, 0.55)                # below the line of fire
+        self.assertLess(final_dist, initial_dist - 0.1)  # charging attacker
+
+    def test_inverted_ceiling_lane_holds_25cm_standoff(self):
+        fcol = p.createCollisionShape(p.GEOM_BOX, halfExtents=[20, 30, 0.05],
+                                      physicsClientId=self.client)
+        floor = p.createMultiBody(0, fcol, basePosition=[0, 5, -0.05],
+                                  physicsClientId=self.client)
+        ccol = p.createCollisionShape(p.GEOM_BOX, halfExtents=[20, 30, 0.05],
+                                      physicsClientId=self.client)
+        ceil = p.createMultiBody(0, ccol, basePosition=[0, 5, 2.65],
+                                 physicsClientId=self.client)
+        for bid in (floor, ceil):
+            p.setCollisionFilterGroupMask(bid, -1, 1, 5,
+                                          physicsClientId=self.client)
+        drone = VirtualDrone(2, self.client, (0.0, 0.0, 1.8))
+        drone.force_autonomous(0.0)
+        target = (0.0, 1.5)
+        rear = (0.0, 30.0)
+        drone.training_target = (rear[0], rear[1], 0.55)
+        drone.alert_counterattack(
+            0.0, source_xy=target, duration=8.0, team="high",
+            target_id=7, target_xy=target, rear_xy=rear,
+            ceiling_z=2.6, high_alt_m=2.0, direct=False)
+        t = 0.0
+        held = 0
+        for _ in range(500):
+            t += 0.01
+            drone.step_control(t, 0.01, None, drone.training_target)
+            p.stepSimulation(physicsClientId=self.client)
+            drone._read_pose()
+            if (t >= 4.0 and drone.up[2] < -0.8 and
+                    abs(drone.position[2] - (2.6 - 0.25)) < 0.06):
+                held += 1
+        self.assertGreater(held, 50)
+        self.assertLess(drone.up[2], -0.7)
+        self.assertEqual(drone.counter_phase, "high_transit")
+
     def test_flash_and_smoke_disable_optics_then_fallback_recovers(self):
         drone = VirtualDrone(1, self.client, (0.0, 0.0, 0.55))
         self.assertTrue(drone.optics_available(0.0))

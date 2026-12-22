@@ -217,8 +217,19 @@ class SensesEvasionAndPvoTests(unittest.TestCase):
             {"scene": "labyrinth_1", "seed": 7}, duration=2.5)
         self.assertGreater(r["sensor_mag_obs"], 0)
         self.assertGreater(r["sensor_audio_obs"], 0)
-        self.assertEqual(r["evade_runs"], r["evade_hits"] + r["evade_dodges"])
+        self.assertEqual(r["evade_runs"], r["evade_hits"] + r["evade_dodges"] +
+                         r["evade_strikes"])
+        self.assertIn("evade_strikes", r)
         self.assertTrue(math.isfinite(r["reward"]))
+
+    def test_evasion_default_policy_counterattacks_in_open_scene(self):
+        spec = SimpleNamespace(attackers=2)
+        r = run_evasion_drone_episode(
+            spec, evasion_policy.default_evasion_weights(),
+            {"scene": "outdoor", "seed": 44}, duration=8.0)
+        self.assertGreaterEqual(r["evade_strikes"], 1.0)
+        self.assertEqual(r["evade_runs"], r["evade_hits"] + r["evade_dodges"] +
+                         r["evade_strikes"])
 
     def test_evasion_melee_covers_all_attack_types(self):
         self.assertEqual(set(ALL_ATTACK_TYPES),
@@ -344,6 +355,24 @@ class TrainingCycleExtensionTests(unittest.TestCase):
                 train_all_cycle.default_profile_weights("combat")))
             self.assertTrue(
                 train_all_cycle.combat_weights_in_trust_region(ckpt["mean"]))
+
+    def test_saturated_evasion_checkpoint_resets_to_prior(self):
+        with tempfile.TemporaryDirectory() as td:
+            bad = np.full((4, 15), 60.0)
+            path = Path(td) / "checkpoint_evasion.npz"
+            train_all_cycle.save_npz_atomic(
+                path, mean=bad, sigma=np.ones((4, 15)),
+                generation=np.array(7), best_weights=bad,
+                best_reward=np.array(100.0), policy_weights=bad,
+                policy_val_reward=np.array(10.0))
+            ckpt = train_all_cycle.load_scenario_checkpoint(path, "evasion")
+            self.assertIsNotNone(ckpt)
+            self.assertEqual(ckpt["generation"], 7)
+            self.assertTrue(np.allclose(
+                ckpt["policy_weights"],
+                train_all_cycle.default_profile_weights("evasion")))
+            self.assertTrue(
+                evasion_policy.evasion_weights_in_trust_region(ckpt["mean"]))
 
     def test_history_migration_adds_new_fields(self):
         with tempfile.TemporaryDirectory() as td:
