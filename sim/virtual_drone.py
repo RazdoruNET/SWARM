@@ -1982,9 +1982,10 @@ class VirtualDrone:
         mass = max(0.05, self.effective_mass())
         a_brake = max(1.0, self.max_total_thrust * weather_f / mass - 9.81)
         h_to_target = max(0.0, height - target_m)
+        k_brake = 0.65
         v_limit = min(
             COUNTER_DIVE_MAX_MPS,
-            math.sqrt(max(0.0, 2.0 * a_brake * 0.85 * h_to_target)))
+            math.sqrt(max(0.0, 2.0 * a_brake * k_brake * h_to_target)))
         if down_m is None:
             reverse_frac = 1.0
             v_des = -COUNTER_DIVE_MAX_MPS
@@ -1994,7 +1995,13 @@ class VirtualDrone:
                 v_des = -v_limit
             else:
                 v_des = _clamp((target_m - height) * 6.0, -2.0, 2.0)
-        a_z = _clamp(9.0 * (v_des - float(self.velocity[2])), -22.0, 14.0)
+        vz = float(self.velocity[2])
+        a_ff = 0.0
+        if v_des < -1e-3:
+            # Follow the braking envelope: dv_des/dt = a_brake*k*|vz|/v_limit.
+            a_ff = (a_brake * k_brake * max(0.0, -vz) /
+                    max(0.30, v_limit))
+        a_z = _clamp(a_ff + 14.0 * (v_des - vz), -22.0, 12.0)
         if down_m is not None and down_m <= clear_m:
             throttle = float(MOTOR_MAX)
         else:
