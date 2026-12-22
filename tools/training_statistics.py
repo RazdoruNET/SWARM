@@ -91,12 +91,13 @@ SCENARIO_METRICS = {
         "mag_threshold_perimeter", "mag_conf_perimeter", "mag_alerts",
     ],
     "evade_drone": [
-        "evade_hits", "evade_dodges", "evade_runs", "sensor_mag_obs",
-        "sensor_vis_obs", "sensor_audio_obs", "sensor_detect_latency",
+        "evade_hits", "evade_dodges", "evade_strikes", "evade_runs",
+        "sensor_mag_obs", "sensor_vis_obs", "sensor_audio_obs",
+        "sensor_detect_latency",
     ],
     "evade_melee": [
-        "evade_hits", "evade_dodges", "evade_attacks", "sensor_vis_obs",
-        "sensor_audio_obs",
+        "evade_hits", "evade_dodges", "evade_strikes", "evade_attacks",
+        "sensor_vis_obs", "sensor_audio_obs",
     ],
     "race": [
         "race_gates", "race_laps", "race_progress_m", "race_top_speed",

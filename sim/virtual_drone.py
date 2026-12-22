@@ -2046,7 +2046,9 @@ class VirtualDrone:
         t = self._now - self.evasion_start
         seed = 0.9 * self.drone_id + 2.1
         tau2 = 2.0 * math.pi
-        if self.position[2] <= 0.85:
+        z = float(self.position[2])
+        vz = float(self.velocity[2])
+        if z <= 0.78 and vz > -1.0:
             self.counter_phase = "high_attack"
         else:
             self.counter_phase = "high_descend"
@@ -2055,19 +2057,28 @@ class VirtualDrone:
             tx, ty, COUNTER_HIGH_SPEED_MPS, weave)
         roll_sp = _clamp(
             roll_sp + 18.0 * math.sin(tau2 * 2.4 * t + seed), -40.0, 40.0)
-        z_target_m = 0.60
-        h = float(self.position[2]) - z_target_m
-        if h > 0.20:
-            v_des = -min(
-                COUNTER_DIVE_MAX_MPS,
-                math.sqrt(max(0.0, 2.0 * 9.81 * 0.85 * h)))
-            a_z = _clamp(9.0 * (v_des - float(self.velocity[2])),
-                         -22.0, 14.0)
-            throttle = self._thrust_throttle_for_az(a_z, 0.60)
+        z_target_m = 0.65
+        h = max(0.0, z - z_target_m)
+        k_brake = 0.65
+        a_brake = max(1.0, self.max_total_thrust * 1.0 /
+                      max(0.05, self.effective_mass()) - 9.81)
+        v_limit = min(
+            COUNTER_DIVE_MAX_MPS,
+            math.sqrt(max(0.0, 2.0 * a_brake * k_brake * h)))
+        if h > 0.03:
+            v_des = -v_limit
         else:
-            throttle = self._counter_altitude_throttle_z(z_target_m, 1.0)
-        if float(self.position[2]) < 0.35:
+            v_des = _clamp((z_target_m - z) * 6.0, -2.0, 2.0)
+        a_ff = 0.0
+        if v_des < -1e-3:
+            a_ff = (a_brake * k_brake * max(0.0, -vz) /
+                    max(0.30, v_limit))
+        a_z = _clamp(a_ff + 14.0 * (v_des - vz), -22.0, 12.0)
+        reverse_frac = 1.0 if z >= 0.85 else 0.60
+        if z < 0.35:
             throttle = float(MOTOR_MAX)
+        else:
+            throttle = self._thrust_throttle_for_az(a_z, reverse_frac)
         return roll_sp, pitch_sp, yaw_sp, throttle
 
     def _counter_high_guidance(self, dt: float, tx: float, ty: float

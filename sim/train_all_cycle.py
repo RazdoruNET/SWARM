@@ -73,6 +73,7 @@ from evasion_policy import (
     EVASION_SHAPE,
     clip_evasion_weights,
     default_evasion_weights,
+    evasion_weights_in_trust_region,
 )
 from evasion_scenarios import (
     run_evasion_drone_episode,
@@ -193,7 +194,7 @@ HISTORY_FIELDS = [
     "gun_shots", "gun_hits", "evasions",
     "pyro_launches", "pyro_detonations", "pyro_hits",
     "pvo_intercepts", "pvo_impacts", "episode_seconds", "wall_s",
-    "evade_hits", "evade_dodges", "evade_attacks", "evade_runs",
+    "evade_hits", "evade_dodges", "evade_strikes", "evade_attacks", "evade_runs",
     "solo_intercepts", "solo_breaches",
     "mag_alerts", "mag_windows", "sensor_mag_obs", "sensor_vis_obs",
     "sensor_audio_obs", "sensor_perimeter_obs", "sensor_tracks",
@@ -719,11 +720,15 @@ def load_scenario_checkpoint(path: Path,
         mean = np.asarray(data["mean"], dtype=np.float64)
         if mean.size != shape[0] * shape[1]:
             return None
+        trust_fn = None
         if profile == "combat":
+            trust_fn = combat_weights_in_trust_region
+        elif profile == "evasion":
+            trust_fn = evasion_weights_in_trust_region
+        if trust_fn is not None:
             raw_policy = (np.asarray(data["policy_weights"], dtype=np.float64)
                           if "policy_weights" in data.files else mean)
-            if (not combat_weights_in_trust_region(mean) or
-                    not combat_weights_in_trust_region(raw_policy)):
+            if not trust_fn(mean) or not trust_fn(raw_policy):
                 # A diverged CEM run can pin the weights to the clipping
                 # bounds; restart from the hand-tuned prior instead of
                 # resuming a saturated bang-bang controller.
@@ -821,6 +826,7 @@ def _extra_stats_text(spec: ScenarioSpec, st: dict) -> str:
                 f"/{st.get('perimeter_error_m', 0):.2f}m]")
     if kind == "evade_drone":
         return (f" evade[dodge={st.get('evade_dodges', 0):.0f} "
+                f"strike={st.get('evade_strikes', 0):.0f} "
                 f"hit={st.get('evade_hits', 0):.0f} "
                 f"runs={st.get('evade_runs', 0):.0f} "
                 f"senses[{st.get('sensor_mag_obs', 0):.0f}/"
@@ -828,6 +834,7 @@ def _extra_stats_text(spec: ScenarioSpec, st: dict) -> str:
                 f"{st.get('sensor_audio_obs', 0):.0f}]]")
     if kind == "evade_melee":
         return (f" evade[dodge={st.get('evade_dodges', 0):.0f} "
+                f"strike={st.get('evade_strikes', 0):.0f} "
                 f"hit={st.get('evade_hits', 0):.0f} "
                 f"attacks={st.get('evade_attacks', 0):.0f} "
                 f"senses[{st.get('sensor_vis_obs', 0):.0f}/"
@@ -858,7 +865,7 @@ def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
         return clip_profile_weights(W, profile)
     prior = _clip(default_profile_weights(profile))
     sigma_floor = 0.15
-    if profile == "combat":
+    if profile in ("combat", "evasion"):
         sigma_cap = np.maximum(sigma_floor, default_profile_sigma(profile))
     else:
         sigma_cap = None
@@ -1031,6 +1038,7 @@ def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
             "pvo_intercepts": "", "pvo_impacts": "",
             "evade_hits": best_stats.get("evade_hits", ""),
             "evade_dodges": best_stats.get("evade_dodges", ""),
+            "evade_strikes": best_stats.get("evade_strikes", ""),
             "evade_attacks": best_stats.get("evade_attacks", ""),
             "evade_runs": best_stats.get("evade_runs", ""),
             "solo_intercepts": best_stats.get("solo_intercepts", ""),

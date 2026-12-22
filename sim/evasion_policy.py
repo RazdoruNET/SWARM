@@ -1,9 +1,13 @@
-"""Learned multi-modal attack policy (15 features -> 4 commands).
+"""Learned multi-modal counter-attack policy (15 features -> 4 commands).
 
 Features encode the fused threat estimate (bearing/range/approach/type and
 which senses contributed), nearby walls/altitude, and a deterministic jink
 basis.  Outputs command horizontal velocities, climb rate and yaw; the
 scenario converts them through the drone's angle/altitude controllers.
+
+The "fight, not flight" training reward drives the policy toward the threat
+(charge + aerobatic jink + ram), never away from it; a trust region keeps CEM
+from collapsing the linear policy into a saturated bang-bang controller.
 """
 
 from __future__ import annotations
@@ -21,6 +25,14 @@ EVASION_ROW_BOUNDS = [
     (-120.0, 120.0),   # v_right
     (-80.0, 80.0),     # v_up
     (-320.0, 320.0),   # yaw
+]
+# Trust region for CEM: keeps the policy from collapsing into a bang-bang
+# controller (the old fleeing checkpoints saturated at EVASION_ROW_BOUNDS).
+EVASION_TRUST_BOUNDS = [
+    (-12.0, 12.0),
+    (-12.0, 12.0),
+    (-8.0, 8.0),
+    (-90.0, 90.0),
 ]
 
 EVASION_FEATURE_NAMES = (
@@ -109,24 +121,23 @@ def evasion_apply(weights: Sequence[Sequence[float]],
 
 def default_evasion_weights() -> list:
     w = [[0.0] * EVASION_FEATURE_COUNT for _ in range(4)]
-    # Row 0: v_fwd -- charge FORWARD when threat is in front and close,
-    # avoid moving forward into a wall (brake before impact).
-    w[0][0] = 3.2      # threat_fwd -> forward
-    w[0][2] = 0.6      # close range -> strong response
+    # Row 0: v_fwd -- charge the threat as fast as possible, brake only for a
+    # wall directly ahead ("fight, not flight").
+    w[0][0] = 4.0      # threat_fwd -> charge forward
+    w[0][2] = 0.8      # close range -> strong response
+    w[0][3] = 0.8      # closing threat -> press the attack harder
     w[0][10] = -2.5    # front_block -> brake when wall ahead
-    # Row 1: v_right -- dodge toward the threat side (chase laterally), add a
-    # learned/learnable weave component via jink.
-    w[1][1] = 4.2      # threat_right -> chase laterally
+    # Row 1: v_right -- aerobatic lateral jink around the attack bearing.
+    w[1][1] = 4.2      # threat_right -> weave across the threat bearing
     w[1][2] = 0.8
     w[1][13] = 2.2     # jink
     w[1][11] = -1.6    # side_bias -> toward closer wall (less space to dodge away)
-    # Row 2: v_up -- climb against melee/stone attacks, descend slightly
-    # against low-flying drones? keep mostly upward/neutral.
+    # Row 2: v_up -- climb against melee/stone attacks, pop up to attack.
     w[2][6] = 1.6      # is_melee -> climb when melee threat
     w[2][5] = 1.1      # is_projectile -> climb when projectile
     w[2][2] = 0.7      # range close -> climb more when close
     w[2][12] = 0.5
-    # Row 3: yaw -- keep the threat/attack side in the FPV camera (chase).
+    # Row 3: yaw -- keep the threat in the FPV camera and ram it head-on.
     w[3][1] = 70.0     # threat_right -> turn right (cw positive)
     w[3][13] = 25.0
     return w
@@ -135,6 +146,23 @@ def default_evasion_weights() -> list:
 def clip_evasion_weights(W) -> list:
     import numpy as np
     arr = np.asarray(W, dtype=float).reshape(EVASION_SHAPE).copy()
-    for i, (lo, hi) in enumerate(EVASION_ROW_BOUNDS):
+    for i, (lo, hi) in enumerate(EVASION_TRUST_BOUNDS):
         arr[i] = np.clip(arr[i], lo, hi)
     return arr.tolist()
+
+
+def evasion_weights_in_trust_region(weights) -> bool:
+    if weights is None:
+        return False
+    try:
+        rows = [list(map(float, row)) for row in weights]
+    except Exception:
+        return False
+    if len(rows) != len(EVASION_TRUST_BOUNDS):
+        return False
+    for row, (lo, hi) in zip(rows, EVASION_TRUST_BOUNDS):
+        if len(row) != EVASION_FEATURE_COUNT:
+            return False
+        if any(v != v or v < lo or v > hi for v in row):
+            return False
+    return True

@@ -471,7 +471,8 @@ def _markers_evade_drone(frame, view, vm, pm, w, h) -> None:
 
 def _hud_evade_drone(t: float, view: dict) -> Tuple[str, str]:
     tracks = view.get("tracks", 0)
-    line2 = (f"t={t:4.1f}s dodges={view.get('dodges', 0)} "
+    line2 = (f"t={t:4.1f}s strikes={view.get('strikes', 0)} "
+             f"dodges={view.get('dodges', 0)} "
              f"hits={view.get('hits', 0)} runs={view.get('runs', 0)} "
              f"tracks={tracks} senses={view.get('senses', '-')} "
              f"mag_alert={view.get('mag_alerts', 0):.0f} "
@@ -500,7 +501,8 @@ def _markers_evade_melee(frame, view, vm, pm, w, h) -> None:
 def _hud_evade_melee(t: float, view: dict) -> Tuple[str, str]:
     stones = sum(1 for s in view.get("stones", [])
                  if not getattr(s, "resolved", False))
-    line2 = (f"t={t:4.1f}s dodges={view.get('dodges', 0)} "
+    line2 = (f"t={t:4.1f}s strikes={view.get('strikes', 0)} "
+             f"dodges={view.get('dodges', 0)} "
              f"hits={view.get('hits', 0)} attacks={view.get('attacks', 0)} "
              f"stones={stones} senses={view.get('senses', '-')} "
              f"walls={view.get('walls', 0)} weather={view.get('weather', '')}")

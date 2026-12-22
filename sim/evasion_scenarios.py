@@ -44,6 +44,11 @@ ALT_CAP_INDOOR_MM = 1750.0
 ALT_CAP_OUTDOOR_MM = 2400.0
 ATTACK_DRONE_HIT_R = 0.44
 ATTACK_DRONE_RUN_S = 4.8
+ATTACK_DRONE_STRIKE_SPEED_MPS = 0.35
+MELEE_STRIKE_RADIUS_M = 0.55
+MELEE_STRIKE_SPEED_MPS = 0.40
+MELEE_STRIKE_COOLDOWN_S = 1.2
+MELEE_STRIKE_PUSH_M = 0.45
 MELEE_TYPES = ("stick", "club", "pipe", "fist", "leg")
 PROJECTILE_TYPES = ("stone", "brick")
 ALL_ATTACK_TYPES = MELEE_TYPES + PROJECTILE_TYPES
@@ -332,8 +337,11 @@ def run_evasion_drone_episode(spec, weights, cond: dict, swarm_cfg=None, *,
         t = 0.0
         hits = 0
         dodges = 0
+        strikes = 0
         runs = 0
         runs_resolved = 0
+        dist_sum = 0.0
+        dist_steps = 0
         min_separation = 1e9
         detect_latency_sum = 0.0
         detect_count = 0
@@ -358,6 +366,15 @@ def run_evasion_drone_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                     detect_count += 1
             friendly.training_target = (start_xy[0], start_xy[1], FRIENDLY_START_Z)
             friendly.step_control(t, PHYSICS_DT, None, friendly.training_target)
+            nearest = 1e9
+            for a in attackers:
+                if a.resolved:
+                    continue
+                nearest = min(nearest, math.dist((a.x, a.y, a.z),
+                                                 friendly.position))
+            if nearest < 1e8:
+                dist_sum += nearest
+                dist_steps += 1
             # Move attackers along BFS corridors / direct chase.
             for a in attackers:
                 if a.resolved:
@@ -367,6 +384,18 @@ def run_evasion_drone_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                 dz = friendly.position[2] - a.z
                 dist3 = math.sqrt(dx * dx + dy * dy + dz * dz)
                 min_separation = min(min_separation, dist3)
+                v_toward = -(friendly.velocity[0] * dx +
+                             friendly.velocity[1] * dy +
+                             friendly.velocity[2] * dz) / max(0.05, dist3)
+                if (dist3 <= ATTACK_DRONE_HIT_R and
+                        v_toward >= ATTACK_DRONE_STRIKE_SPEED_MPS):
+                    # Counter-ram: the drone charges the attacker head-on.
+                    strikes += 1
+                    runs_resolved += 1
+                    a.resolved = True
+                    a.respawn_at = t + 0.35
+                    a.min_dist = 1e9
+                    continue
                 if dist3 <= ATTACK_DRONE_HIT_R:
                     hits += 1
                     runs_resolved += 1
@@ -446,7 +475,7 @@ def run_evasion_drone_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                 frame_cb(t, client, {
                     "kind": "evade_drone", "maze": maze,
                     "drones": [friendly], "attackers": attackers,
-                    "hits": hits, "dodges": dodges,
+                    "hits": hits, "dodges": dodges, "strikes": strikes,
                     "runs": runs_resolved, "suite": suite,
                     "walls": friendly.wall_touches,
                     "weather": weather.name,
@@ -460,7 +489,8 @@ def run_evasion_drone_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                     src |= tr.sources
                 hud.update([friendly], [
                     (hud_ctx or {}).get("title", "TRAIN CYCLE | evade_drone"),
-                    (f"t={t:4.1f}/{duration:.1f}s | dodges {dodges} hits {hits} "
+                    (f"t={t:4.1f}/{duration:.1f}s | strikes {strikes} "
+                     f"dodges {dodges} hits {hits} "
                      f"runs {runs_resolved} tracks {len(live_tracks)} "
                      f"senses {','.join(sorted(src)) or '-'} "
                      f"mag_alert={suite.magnetic.alerts} "
@@ -469,7 +499,10 @@ def run_evasion_drone_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                     (hud_ctx or {}).get("line4", ""),
                 ])
         walls = float(friendly.wall_touches)
-        reward = (12.0 * dodges - 15.0 * hits - 1.5 * walls
+        avg_dist = dist_sum / max(1, dist_steps)
+        closing_bonus = 0.7 * max(0.0, 8.0 - avg_dist)
+        reward = (8.0 * dodges - 15.0 * hits - 1.5 * walls
+                  + 25.0 * strikes + closing_bonus
                   + 0.4 * float(duration)
                   + 0.06 * float(suite.fusion.total_observations))
         return {
@@ -486,6 +519,7 @@ def run_evasion_drone_episode(spec, weights, cond: dict, swarm_cfg=None, *,
             "pyro_hits": 0.0,
             "evade_hits": float(hits),
             "evade_dodges": float(dodges),
+            "evade_strikes": float(strikes),
             "evade_runs": float(runs_resolved),
             "mag_alerts": float(suite.magnetic.alerts),
             "mag_windows": float(suite.magnetic.windows),
@@ -521,6 +555,7 @@ class HumanAttacker:
     attack_seq: int = 0
     yaw: float = 0.0
     active_kind: str = "human"
+    strike_cooldown_until: float = 0.0
 
 
 @dataclass
@@ -612,7 +647,10 @@ def run_evasion_melee_episode(spec, weights, cond: dict, swarm_cfg=None, *,
         t = 0.0
         hits = 0
         dodges = 0
+        strikes = 0
         attacks = 0
+        dist_sum = 0.0
+        dist_steps = 0
         hits_by_kind: Dict[str, int] = {}
         dodges_by_kind: Dict[str, int] = {}
         kinds_seen: set = set()
@@ -636,12 +674,38 @@ def run_evasion_melee_episode(spec, weights, cond: dict, swarm_cfg=None, *,
             suite.update(friendly, threats, t, PHYSICS_DT, weather)
             friendly.training_target = (cx, cy, 0.95)
             friendly.step_control(t, PHYSICS_DT, None, friendly.training_target)
+            nearest = None
+            for a in attackers:
+                d_h = math.hypot(a.x - friendly.position[0],
+                                 a.y - friendly.position[1])
+                nearest = d_h if nearest is None else min(nearest, d_h)
+            if nearest is not None:
+                dist_sum += nearest
+                dist_steps += 1
             # Update humans and attacks.
             for a in attackers:
                 dx = friendly.position[0] - a.x
                 dy = friendly.position[1] - a.y
                 dist_h = math.hypot(dx, dy)
                 a.yaw = math.atan2(dy, dx)
+                # Counter-ram: a charging drone staggers the attacker.
+                if (t >= a.strike_cooldown_until and
+                        dist_h <= MELEE_STRIKE_RADIUS_M and
+                        0.15 <= friendly.position[2] <= 1.9):
+                    closing = (friendly.velocity[0] *
+                               (a.x - friendly.position[0]) +
+                               friendly.velocity[1] *
+                               (a.y - friendly.position[1])) / max(1e-5, dist_h)
+                    if closing >= MELEE_STRIKE_SPEED_MPS:
+                        strikes += 1
+                        a.strike_cooldown_until = t + MELEE_STRIKE_COOLDOWN_S
+                        a.state = "recover"
+                        a.state_until = t + MELEE_STRIKE_COOLDOWN_S
+                        a.cooldown_until = a.state_until
+                        a.active_kind = "human"
+                        push = MELEE_STRIKE_PUSH_M
+                        a.x -= dx / max(1e-5, dist_h) * push
+                        a.y -= dy / max(1e-5, dist_h) * push
                 if a.state == "approach" and t >= a.cooldown_until:
                     if a.kind in PROJECTILE_TYPES:
                         if dist_h <= 5.5:
@@ -791,7 +855,7 @@ def run_evasion_melee_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                     "kind": "evade_melee", "maze": maze,
                     "drones": [friendly], "attackers": attackers,
                     "stones": stones, "hits": hits, "dodges": dodges,
-                    "attacks": attacks, "suite": suite,
+                    "strikes": strikes, "attacks": attacks, "suite": suite,
                     "walls": friendly.wall_touches,
                     "weather": weather.name,
                 })
@@ -804,7 +868,8 @@ def run_evasion_melee_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                     src |= tr.sources
                 hud.update([friendly], [
                     (hud_ctx or {}).get("title", "TRAIN CYCLE | evade_melee"),
-                    (f"t={t:4.1f}/{duration:.1f}s | dodges {dodges} hits {hits} "
+                    (f"t={t:4.1f}/{duration:.1f}s | strikes {strikes} "
+                     f"dodges {dodges} hits {hits} "
                      f"attacks {attacks} stones {sum(1 for s in stones if not s.resolved)} "
                      f"senses {','.join(sorted(src)) or '-'} "
                      f"walls {friendly.wall_touches}"),
@@ -812,7 +877,10 @@ def run_evasion_melee_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                     (hud_ctx or {}).get("line4", ""),
                 ])
         walls = float(friendly.wall_touches)
-        reward = (11.0 * dodges - 16.0 * hits - 1.4 * walls
+        avg_dist = dist_sum / max(1, dist_steps)
+        closing_bonus = 0.8 * max(0.0, 3.0 - avg_dist)
+        reward = (8.0 * dodges - 16.0 * hits - 1.4 * walls
+                  + 24.0 * strikes + closing_bonus
                   + 0.25 * float(duration)
                   + 0.05 * float(suite.fusion.total_observations))
         return {
@@ -829,6 +897,7 @@ def run_evasion_melee_episode(spec, weights, cond: dict, swarm_cfg=None, *,
             "pyro_hits": 0.0,
             "evade_hits": float(hits),
             "evade_dodges": float(dodges),
+            "evade_strikes": float(strikes),
             "evade_attacks": float(attacks),
             "evade_types": float(len(kinds_seen)),
             "sensor_mag_obs": float(suite.fusion.magnetic_observations),

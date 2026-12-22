@@ -104,7 +104,7 @@ class FpvWall:
                     label += f"  {v:.1f}m/s  z={drone.position[2]:.2f}"
                     is_ev = getattr(drone, "is_evading", None)
                     if callable(is_ev) and is_ev():
-                        label += "  EVADE!"
+                        label += "  FIGHT!"
                 except Exception:
                     pass
             cv2.rectangle(canvas, (x0, y0), (x0 + self.tile_w - 1, y0 + 18),
