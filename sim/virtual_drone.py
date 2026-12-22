@@ -3406,8 +3406,8 @@ def assign_mixed_roles(drone_list, pyro_count: Optional[int] = None
         roles = ["ram", "shock", "pyro", "pyro", "pyro"]
     else:
         n_ram = max(1, int(round(n * 0.2)))
-        n_shock = max(1, int(round(n * 0.2)))
-        n_emag = max(1, int(round(n * 0.2)))
+        n_shock = max(1, int(round(n * 0.13)))
+        n_emag = max(1, int(round(n * 0.33)))
         n_pyro = max(0, n - n_ram - n_shock - n_emag)
         roles = (["ram"] * n_ram + ["shock"] * n_shock +
                  ["emag"] * n_emag + ["pyro"] * n_pyro)

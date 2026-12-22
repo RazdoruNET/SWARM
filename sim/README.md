@@ -46,10 +46,10 @@ every run, so every launch produces a different layout:
 You can force a reproducible layout with `--maze apartment:1234` (any scene
 name followed by `:seed`) or `--maze-seed 1234`.
 
-## Two-regime 5-drone series training (`train_modes.py`)
+## Two-regime swarm series training (`train_modes.py`)
 
 Trains the onboard defense policy separately for the two combat regimes with
-**5 drones** across six different conditions (scene, attacker count, speed,
+**15 drones** by default across six different conditions (scene, attacker count, speed,
 head-start):
 
 * `guided` - mothership ONLINE (central planner + onboard policy);
@@ -90,8 +90,8 @@ location every `--location-seconds` (default **1800 s = 30 min**):
 4. `assault_payload` — assault with the pyrotechnic toss payload;
 5. `hunt_guided` — patrol/hunt vs armed mannequins (guided);
 6. `hunt_autonomous` — patrol/hunt in dead-hand mode;
-7. `pvo` — PVO air-defence **CEM training** of 8 turret/interceptor parameters (`lead_gain`, `pitch_lead_gain`, `align_cone_deg`, `reload_s`, `missile_speed`, `missile_turn_dps`, `fuse_radius_m`, `turret_priority_weight`) vs kamikaze waves; saves `checkpoint_pvo.npz` / `policy_pvo.npz`;
-8. `solo_pvo_onboard` — one drone PVO vs fibre-optic/short-range attackers using onboard mag + vision + acoustic; **ramming only** (no pyro/shock), contact radius 0.48 m;
+7. `pvo` — **swarm PVO kamikaze mode**: no turret or missiles; the swarm itself launches kamikaze interceptors that ram inbound attack drones (BFS blocking routes, proximity-fuse contact, spent interceptors relaunch from their slot after `respawn_s`), CEM-tunes 8 swarm-PVO parameters (`lead_gain`, `pitch_lead_gain`, `align_cone_deg`, `respawn_s`, `interceptor_speed`, `turn_rate_dps`, `intercept_radius_m`, `priority_weight`); saves `checkpoint_pvo.npz` / `policy_pvo.npz`;
+8. `solo_pvo_onboard` — one drone PVO vs fibre-optic/short-range attackers using onboard mag + vision + acoustic; **ramming only** (no pyro/shock), blocking-cell BFS interception, contact radius 0.48 m, sequential attackers so the single interceptor can cover every approach;
 9. `solo_pvo_perimeter` — the same with joint Perimeter multi-post magnetic fixes, ramming only;
 10. `mag_detector` — CEM training of onboard/perimeter detector thresholds (`models/mag_tuned.json`);
 11. `evade_drone` — counter-attack against attack drones (charge + ram, aerobatic jink) via magnetic/visual/acoustic sensor fusion;
@@ -102,9 +102,12 @@ Locations rotate through `apartment → stairwell → entrance → outdoor →
 parking → labyrinth_1 → labyrinth_2 → underground_parking`.  Every location is
 expanded with a per-scene `scale` (1.5× for the first five, 1.6× for the two
 labyrinths, 1.1× on top of the 200×200 m underground parking hall) and the
-cycle trains a 5-drone mixed-role swarm (`assign_mixed_roles`: 3 pyro,
-1 ram, 1 shock) against 7–12 human attackers plus 1–3 quadruped robot dogs
-with back-mounted automatic rifles, with 2–3 human shooters.  The appended
+cycle trains a 15-drone mixed-role swarm (`assign_mixed_roles` scales the
+5-drone base mix 3× and adds electromagnetic-accelerator `emag` shooters; the
+15-drone split is 3 `ram`, 2 `shock`, 5 `emag`, 5 `pyro`; the legacy 5-drone
+mix remains 3 `pyro`, 1 `ram`, 1 `shock`) against 7–12 human attackers plus
+1–3 quadruped robot dogs with back-mounted automatic rifles, with 2–3 human
+shooters.  The appended
 `dog_assault` scenario runs a dedicated squad (3 humans + 4 robot dogs).  The
 `underground_parking` entry keeps the long assault head-start, hunt spawns
 around the launch pad and 70 s PVO episodes so the radar tracks waves across
@@ -115,7 +118,23 @@ the large hall.  Each scenario keeps its own CEM search state
 episode of the current location.  Every generation logs `train best/mean`,
 `val new/cur`, `ACCEPT/keep` and the episode metrics (hits, breaches, flags,
 walls, gun hits, pyro hits, PVO intercepts) plus the combat-realism counters
-`drone_losses`, `flashbangs`, `smokes`, `staggered`, `shock_zaps`.
+`drone_losses`, `flashbangs`, `smokes`, `staggered`, `shock_zaps`,
+`emag_shots/emag_hits`, `enemies_dead/enemies_fled` and `victory`.
+
+**Enemy durability and morale.** Human attackers rout (`[ROUT]`, `fleeing`,
+no longer a threat, run to the farthest exit) after **4–5 drone hits**; robot
+dogs have no morale and are destroyed (`[KILL]`, `dead`) after **9–10 hits**.
+Hit thresholds are assigned per enemy in those ranges.  `emag` shooters carry
+a **15-shot hybrid electromagnetic accelerator** (`EMAG_AMMO_MAX`); when the
+magazine is empty the drone flies back to its launch slot, charges for 6 s
+and rejoins the fight.  The drone stops ramming and is skipped by ram-hit
+scoring while firing from a stand-off (~4.2 m).
+
+`--stop-on-victory` stops the cycle once every selected combat/PVO scenario
+has recorded `victory=1` (all threats neutralized, zero breaches, mothership
+alive, swarm alive; PVO: zero impacts with the wave intercepted; solo PVO:
+zero breaches with an intercept).  `--scenarios key1,key2` restricts the
+cycle to selected scenarios.
 
 **Crash-safe persistence (survives even a hard kill / power loss):** after
 *every* single generation the script atomically replaces (write tmp → fsync →
@@ -131,6 +150,8 @@ exit cleanly; `kill -9`/window close keeps everything completed so far.
 
 ```bash
 python train_all_cycle.py                      # infinite; 30 min per location
+python train_all_cycle.py --location apartment --episode-seconds 10 \
+    --scenarios assault_guided,assault_fire,pvo --stop-on-victory
 python train_all_cycle.py --show               # + PyBullet viewer window with HUD
 python train_all_cycle.py --population 6 --elites 2 --episode-seconds 8
 python train_all_cycle.py --location underground_parking --until 10:00 \
@@ -150,8 +171,14 @@ policies are loaded from `models/cycle/policy_<scenario>.npz`. Output goes to
 `batch_report.json` and per-clip logs. `tools/record_all_after_cycle.sh <pid>`
 waits for a running training cycle to exit and then starts the batch.
 
+The camera supports `--views top,iso,side,reverse` (default `top`): the base
+file name is kept for the top-down view and extra views are written as
+`training_<scenario>__<location>__<view>.mp4` (`mag_detector` only records the
+instrument view).  The frame banner shows the active view name.
+
 ```bash
 python tools/record_all_training_videos.py --workers 4
+python tools/record_all_training_videos.py --views top,iso,side --workers 4
 python tools/record_all_training_videos.py --scenarios dog_assault,race_maze \
     --locations apartment,outdoor --duration 10 --workers 2 --force
 ```
@@ -511,7 +538,12 @@ signals `CTRL_FLAG_OPTICAL_BLIND`, and FC continues counter-attack using
 shared swarm target / radar / magnetic bearing (`[FC] optical blind ->
 continue counterattack with EM bearing + swarm relay`).
 
-**Air defence / ПВО (`--pvo`).** A separate scenario: an AA/SAM complex next
+**Air defence / ПВО (`--pvo`).** Training scenario `pvo` uses the **swarm
+kamikaze PVO mode** (`sim/pvo_swarm.py`, `PvoSwarmScenario`): 15 interceptor
+drones launch from the launch room, take BFS blocking routes and ram enemy
+attack drones (contact fuse, no gun/missiles); spent interceptors relaunch
+after a short reload.  The legacy turret/SAM benchmark remains available in
+`sim_runner.py --pvo` via `air_defense.PvoScenario`: an AA/SAM complex next
 to the defended core (blue marker in the launch room) detects waves of enemy
 kamikaze drones (`--pvo-enemies`, default 4; red quads with an orange charge).
 Enemy drones spawn at the far perimeter cells, follow BFS routes at 2.6–3.3

@@ -7,7 +7,7 @@ Two behaviours share the same mannequin bodies and white-flag logic:
 * building assault (``assault=True`` / ``--assault``): mannequins emulate an
   assault on the building core (the maze launch room).  Attackers spawn at
   far perimeter cells and advance along BFS paths toward the objective; the
-  drone swarm (3 drones) must intercept them before they breach.  Breaches
+  mixed-role drone swarm must intercept them before they breach.  Breaches
   and interceptions are counted and attackers keep coming in waves.
 
 Unarmed decoys are visual-only (collision group mask is zero), so drones

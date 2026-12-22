@@ -490,6 +490,7 @@ def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                   + 0.3 * float(duration))
         return {
             "reward": float(reward),
+            "victory": 1.0 if (breaches == 0 and intercepts > 0) else 0.0,
             "intercepted": float(intercepts),
             "breaches": float(breaches),
             "walls": walls,

@@ -78,11 +78,16 @@ SCENARIO_METRICS = {
     "combat": [
         "intercepted", "breaches", "flags", "gun_shots", "gun_hits",
         "drone_losses", "flashbangs", "smokes", "staggered", "shock_zaps",
-        "pyro_hits",
+        "pyro_hits", "emag_shots", "emag_hits", "enemies_dead",
+        "enemies_fled", "victory",
+    ],
+    "pvo_swarm": [
+        "pvo_intercepts", "pvo_impacts", "pvo_spent", "pvo_relaunches",
+        "victory",
     ],
     "pvo_turret": ["pvo_intercepts", "pvo_impacts"],
     "solo_pvo": [
-        "solo_intercepts", "solo_breaches", "mag_alerts",
+        "solo_intercepts", "solo_breaches", "victory", "mag_alerts",
         "perimeter_fixes", "perimeter_error_m", "sensor_mag_obs",
         "sensor_vis_obs", "sensor_audio_obs", "sensor_perimeter_obs",
     ],

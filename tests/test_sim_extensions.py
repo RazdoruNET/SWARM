@@ -259,6 +259,14 @@ class SensesEvasionAndPvoTests(unittest.TestCase):
                 self.assertGreater(r["sensor_perimeter_obs"], 0)
                 self.assertEqual(r["perimeter_nodes"], 6.0)
                 self.assertGreater(r["perimeter_error_m"], 0.0)
+        # Solo PVO must actually intercept, not just orbit the asset.
+        spec = SimpleNamespace(attackers=2, detection_mode="onboard")
+        r = run_solo_pvo_episode(
+            spec, weights, {"scene": "labyrinth_1", "seed": 7},
+            duration=5.0)
+        self.assertGreaterEqual(r["solo_intercepts"], 1)
+        self.assertEqual(r["solo_breaches"], 0)
+        self.assertEqual(r["victory"], 1.0)
 
 
 class TrainingCycleExtensionTests(unittest.TestCase):

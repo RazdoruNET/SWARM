@@ -74,6 +74,7 @@ ROLE_COLORS = {
     "pyro": (0, 170, 255),
     "scout": (0, 230, 255),
     "shock": (255, 120, 255),
+    "emag": (255, 225, 40),
 }
 
 
@@ -134,20 +135,31 @@ class _VideoSink:
             self._writer.release()
 
 
+_VIEW_PRESETS = {
+    "top": (0.0, -89.0, 0.0, 1.00),
+    "iso": (35.0, -52.0, 0.0, 1.28),
+    "side": (-40.0, -30.0, 0.0, 1.18),
+    "reverse": (180.0, -55.0, 0.0, 1.28),
+}
+
+
 class _FollowCamera:
     """Full-map zoom kept constant; look-at tracks the active swarm centroid."""
 
-    def __init__(self, maze, width: int, height: int, renderer: int) -> None:
+    def __init__(self, maze, width: int, height: int, renderer: int,
+                 view: str = "top") -> None:
         self.width = width
         self.height = height
         self.renderer = renderer
+        self.view = view if view in _VIEW_PRESETS else "top"
+        self.yaw, self.pitch, self.roll, dist_mul = _VIEW_PRESETS[self.view]
         self.fov = 60.0
         aspect = float(width) / float(height)
         margin = max(0.8, 0.06 * max(maze.width, maze.height))
         tan_half = math.tan(math.radians(self.fov * 0.5))
         fit_w = (maze.width + 2.0 * margin) / (2.0 * tan_half * aspect)
         fit_h = (maze.height + 2.0 * margin) / (2.0 * tan_half)
-        self.dist = max(fit_w, fit_h)
+        self.dist = max(fit_w, fit_h) * dist_mul
         self.cam_x, self.cam_y = maze.start_center
         self._ceiling_hidden = False
 
@@ -167,7 +179,7 @@ class _FollowCamera:
             self.cam_y += (cy - self.cam_y) * 0.35
         target = (self.cam_x, self.cam_y, 0.35)
         vm_list = p.computeViewMatrixFromYawPitchRoll(
-            target, self.dist, 0.0, -89.0, 0, 2)
+            target, self.dist, self.yaw, self.pitch, self.roll, 2)
         pm_list = p.computeProjectionMatrixFOV(
             self.fov, float(self.width) / float(self.height), 0.05, 320.0)
         img = p.getCameraImage(
@@ -236,7 +248,8 @@ class _FramePump:
                  duration: float, renderer: int,
                  title_prefix: str,
                  marker_fn: Callable,
-                 hud_fn: Callable) -> None:
+                 hud_fn: Callable,
+                 view: str = "top") -> None:
         self.sink = sink
         self.width = width
         self.height = height
@@ -246,6 +259,7 @@ class _FramePump:
         self.title_prefix = title_prefix
         self.marker_fn = marker_fn
         self.hud_fn = hud_fn
+        self.view = view
         self.target_frames = int(round(duration * fps))
         self.next_t = 0.0
         self.cam: Optional[_FollowCamera] = None
@@ -261,12 +275,13 @@ class _FramePump:
             return
         if self.cam is None:
             self.cam = _FollowCamera(maze, self.width, self.height,
-                                     self.renderer)
+                                     self.renderer, self.view)
         focus = self._focus(view)
         frame, vm, pm = self.cam.render(client, maze, focus)
         self.marker_fn(frame, view, vm, pm, self.width, self.height)
         title = (f"SWARM TRAINING  |  {self.title_prefix}  |  "
-                 f"{self.width}x{self.height}@{self.fps}fps swarm-follow")
+                 f"{self.width}x{self.height}@{self.fps}fps "
+                 f"view={self.view} swarm-follow")
         line2, line3 = self.hud_fn(t, view)
         frame = _banner(frame, title, line2, line3)
         self.sink.write(frame)
@@ -274,9 +289,11 @@ class _FramePump:
     @staticmethod
     def _focus(view: dict) -> List[Tuple[float, float, float]]:
         kind = view.get("kind")
-        if kind == "pvo":
+        if kind in ("pvo", "pvo_swarm"):
             pvo = view.get("pvo")
             pts = [(e.x, e.y, e.z) for e in pvo.enemies if e.alive]
+            pts.extend((it.x, it.y, it.z) for it in
+                       getattr(pvo, "interceptors", []) if it.alive)
             if not pts and pvo is not None:
                 pts = [(pvo.asset_xy[0], pvo.asset_xy[1], 0.35)]
             return pts
@@ -347,8 +364,16 @@ def _markers_combat(frame, view, vm, pm, w, h) -> None:
                       vm, pm, w, h)
         if xy is not None:
             _ring(frame, xy, "CORE", (255, 160, 60), 5)
+    for start, end, _expire in getattr(sc, "emag_tracers", []):
+        a = _project(start, vm, pm, w, h)
+        b = _project(end, vm, pm, w, h)
+        if a is not None and b is not None:
+            cv2.line(frame, a, b, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.line(frame, a, b, (40, 230, 255), 1, cv2.LINE_AA)
     for m in sc.mannequins:
-        if getattr(m, "down", False):
+        if getattr(m, "dead", False) or getattr(m, "escaped", False):
+            continue
+        if getattr(m, "down", False) and not getattr(m, "fleeing", False):
             continue
         z = 0.55 if m.is_robot else 0.95
         if m.surrendered:
@@ -356,7 +381,9 @@ def _markers_combat(frame, view, vm, pm, w, h) -> None:
         xy = _project((m.x, m.y, z), vm, pm, w, h)
         if xy is None:
             continue
-        if m.surrendered:
+        if getattr(m, "fleeing", False):
+            _ring(frame, xy, f"R{m.mannequin_id}", (0, 140, 255), 5)
+        elif m.surrendered:
             _ring(frame, xy, f"F{m.mannequin_id}", (80, 230, 255), 5)
         elif m.is_robot:
             _ring(frame, xy, f"K{m.mannequin_id}", (255, 90, 220), 5)
@@ -372,13 +399,14 @@ def _hud_combat(t: float, view: dict) -> Tuple[str, str]:
     robots = sum(1 for m in sc.mannequins
                  if m.is_robot and sc.is_threat(m))
     line2 = (f"t={t:4.1f}s drones={alive}/{len(drones)} threats={threats} "
-             f"dogs={robots} staggered={sc.stagger_events} "
+             f"dogs={robots} kills={sc.enemies_dead} fled={sc.enemies_fled} "
+             f"emag={sc.emag_shots}/{sc.emag_hits} staggered={sc.stagger_events} "
              f"losses={sc.drone_losses} mothership="
              f"{'OFF' if sc.mothership_destroyed else 'ON'} "
-             f"gun={sc.gun_hits} flash={sc.flashbangs} smoke={sc.smokes} "
-             f"heard={sc.hearing_contacts}")
-    line3 = ("rings: green=RAM orange=PYR yellow=SCT magenta=SHK; "
-             "red=T human, magenta=K robot-dog, blue=CORE; yellow=F flag")
+             f"gun={sc.gun_hits} flash={sc.flashbangs} smoke={sc.smokes}")
+    line3 = ("rings: green=RAM orange=PYR cyan=SCT magenta=SHK "
+             "yellow=EMAG shooter; red=T hostile orange=R routed "
+             "magenta=K robot-dog blue=CORE")
     return line2, line3
 
 
@@ -516,10 +544,21 @@ def _markers_pvo(frame, view, vm, pm, w, h) -> None:
     xy = _project((pvo.asset_xy[0], pvo.asset_xy[1], 0.35), vm, pm, w, h)
     if xy is not None:
         _ring(frame, xy, "CORE", (255, 160, 60), 5)
-    tx, ty = pvo.turret_xy
-    xy = _project((tx, ty, 0.82), vm, pm, w, h)
-    if xy is not None:
-        _ring(frame, xy, "PVO", (0, 220, 255), 5)
+    interceptors = getattr(pvo, "interceptors", None)
+    if interceptors is not None:
+        for it in interceptors:
+            if not it.alive:
+                continue
+            xy = _project((it.x, it.y, it.z), vm, pm, w, h)
+            if xy is not None:
+                _ring(frame, xy, f"D{it.interceptor_id}",
+                      (80, 255, 140), 4,
+                      label_dy=-(int(it.interceptor_id) % 3) * 8)
+    else:
+        tx, ty = pvo.turret_xy
+        xy = _project((tx, ty, 0.82), vm, pm, w, h)
+        if xy is not None:
+            _ring(frame, xy, "PVO", (0, 220, 255), 5)
     for i, e in enumerate(pvo.enemies, 1):
         if not e.alive:
             continue
@@ -527,7 +566,7 @@ def _markers_pvo(frame, view, vm, pm, w, h) -> None:
         if xy is not None:
             _ring(frame, xy, f"E{i}", (70, 70, 255), 5,
                   label_dy=-(i % 3) * 8)
-    for i, m in enumerate(pvo.missiles, 1):
+    for i, m in enumerate(getattr(pvo, "missiles", []), 1):
         if not m.alive:
             continue
         xy = _project((m.x, m.y, m.z), vm, pm, w, h)
@@ -538,11 +577,20 @@ def _markers_pvo(frame, view, vm, pm, w, h) -> None:
 def _hud_pvo(t: float, view: dict) -> Tuple[str, str]:
     pvo = view["pvo"]
     alive = sum(1 for e in pvo.enemies if e.alive)
-    line2 = (f"t={t:4.1f}s intercepts={pvo.intercepts} "
-             f"impacts={pvo.impacts} wave={pvo.wave} enemies={alive} "
-             f"missiles={len(pvo.missiles)} fired={pvo.missiles_fired}")
-    line3 = ("rings: blue=CORE; cyan=PVO turret; red=E kamikaze drone; "
-             "orange=M guided interceptor")
+    if hasattr(pvo, "interceptors"):
+        ready = sum(1 for it in pvo.interceptors if it.alive)
+        line2 = (f"t={t:4.1f}s KAMIKAZE intercepts={pvo.intercepts} "
+                 f"impacts={pvo.impacts} wave={pvo.wave} enemies={alive} "
+                 f"interceptors={ready}/{pvo.interceptor_count} "
+                 f"spent={pvo.spent_total} relaunch={pvo.relaunches}")
+        line3 = ("SWARM PVO kamikaze mode: green=D interceptors ram "
+                 "red=E attack drones; blue=CORE")
+    else:
+        line2 = (f"t={t:4.1f}s intercepts={pvo.intercepts} "
+                 f"impacts={pvo.impacts} wave={pvo.wave} enemies={alive} "
+                 f"missiles={len(pvo.missiles)} fired={pvo.missiles_fired}")
+        line3 = ("rings: blue=CORE; cyan=PVO turret; red=E kamikaze drone; "
+                 "orange=M guided interceptor")
     return line2, line3
 
 
@@ -682,7 +730,8 @@ def _record_mag_detector(location: dict, out_path: Path, width: int,
 def _record_combat(client: int, renderer: int, spec: ScenarioSpec,
                    cond: dict, weights: Optional[np.ndarray],
                    swarm_cfg: SwarmConfig, out_path: Path, width: int,
-                   height: int, fps: int, duration: float) -> None:
+                   height: int, fps: int, duration: float,
+                   view: str = "top") -> None:
     scene = cond["scene"]
     seed = int(cond["seed"])
     maze = _ensure_scene(client, scene, seed,
@@ -729,7 +778,7 @@ def _record_combat(client: int, renderer: int, spec: ScenarioSpec,
         sink, width, height, fps, duration, renderer,
         f"{spec.key}  |  {cond['name']}",
         lambda f, v, vm, pm, w, h: _markers_combat(f, v, vm, pm, w, h),
-        _hud_combat)
+        _hud_combat, view=view)
     fallback_engaged = (spec.regime != "guided")
     t = 0.0
     next_fpv = 0.0
@@ -792,8 +841,16 @@ def _record_combat(client: int, renderer: int, spec: ScenarioSpec,
 
 
 # -------------------------------------------------------------------- single
+def _video_path(out_dir: Path, key: str, loc_name: str,
+                view: str) -> Path:
+    if view == "top":
+        return out_dir / f"training_{key}__{loc_name}.mp4"
+    return out_dir / f"training_{key}__{loc_name}__{view}.mp4"
+
+
 def _record_single(spec: ScenarioSpec, cond: dict, args) -> Path:
-    out_path = Path(args.out_dir) / f"training_{spec.key}__{cond['name']}.mp4"
+    view = str(getattr(args, "view", "top") or "top")
+    out_path = _video_path(Path(args.out_dir), spec.key, cond["name"], view)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     weights = _load_policy(spec)
@@ -828,14 +885,14 @@ def _record_single(spec: ScenarioSpec, cond: dict, args) -> Path:
     try:
         if kind == "combat":
             _record_combat(client, renderer, spec, cond, weights, swarm_cfg,
-                           out_path, width, height, fps, duration)
+                           out_path, width, height, fps, duration, view=view)
             count = int(round(duration * fps))
-        elif kind in ("pvo", "pvo_turret"):
+        elif kind in ("pvo", "pvo_swarm", "pvo_turret"):
             sink = _VideoSink(out_path, width, height, fps)
             pump = _FramePump(
                 sink, width, height, fps, duration, renderer,
                 f"{spec.key}  |  {cond['name']}",
-                _markers_pvo, _hud_pvo)
+                _markers_pvo, _hud_pvo, view=view)
             pvo_tuning = None
             pvo_policy = CYCLE_DIR / f"policy_{spec.key}.npz"
             if pvo_policy.exists():
@@ -845,7 +902,8 @@ def _record_single(spec: ScenarioSpec, cond: dict, args) -> Path:
                     pvo_tuning = None
             res = run_pvo_episode(
                 cond, enemies=4, duration=duration, client=client,
-                frame_cb=pump, tuning=pvo_tuning)
+                frame_cb=pump, tuning=pvo_tuning,
+                drones=int(getattr(args, "drones", 15)))
             if res is None:
                 raise RuntimeError("pvo episode returned None")
             pump.finish()
@@ -862,7 +920,8 @@ def _record_single(spec: ScenarioSpec, cond: dict, args) -> Path:
                 marker_fn, hud_fn = _markers_race, _hud_race
             pump = _FramePump(
                 sink, width, height, fps, duration, renderer,
-                f"{spec.key}  |  {cond['name']}", marker_fn, hud_fn)
+                f"{spec.key}  |  {cond['name']}", marker_fn, hud_fn,
+                view=view)
 
             def wrapped(t, cl, view):
                 if "suite" in view and view["suite"] is not None:
@@ -931,6 +990,12 @@ def parse_args(argv=None):
     ap.add_argument("--fps", type=int, default=20)
     ap.add_argument("--duration", type=float, default=30.0)
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--views", default="top",
+                    help="comma list of camera views: top,iso,side,reverse "
+                         "or 'all'")
+    ap.add_argument("--view", default="top",
+                    help="internal: camera view for --single")
+    ap.add_argument("--drones", type=int, default=15)
     ap.add_argument("--scenarios", default="all",
                     help="comma list of scenario keys or 'all'")
     ap.add_argument("--locations", default="all",
@@ -955,10 +1020,12 @@ def main(argv=None) -> int:
         return 0
     keys = _parse_list(args.scenarios, list(by_key.keys()), "scenarios")
     loc_names = _parse_list(args.locations, list(by_loc.keys()), "locations")
+    views = _parse_list(args.views, list(_VIEW_PRESETS.keys()), "views")
     out_dir = Path(args.out_dir)
     log_dir = out_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
-    jobs = [(k, n) for k in keys for n in loc_names]
+    jobs = [(k, n, v) for k in keys for n in loc_names for v in views
+            if not (v != "top" and (by_key[k].kind or "combat") == "mag_train")]
     pending = list(jobs)
     running = []
     results = {"ok": [], "failed": [], "skipped": []}
@@ -972,12 +1039,13 @@ def main(argv=None) -> int:
             fh.write(line + "\n")
 
     log(f"batch start: {len(jobs)} videos "
-        f"({len(keys)} scenarios x {len(loc_names)} locations), "
+        f"({len(keys)} scenarios x {len(loc_names)} locations x "
+        f"{len(views)} views), "
         f"workers={max(1, int(args.workers))}, duration={args.duration}s")
     while pending or running:
         while pending and len(running) < max(1, int(args.workers)):
-            key, loc_name = pending.pop(0)
-            out_path = out_dir / f"training_{key}__{loc_name}.mp4"
+            key, loc_name, view = pending.pop(0)
+            out_path = _video_path(out_dir, key, loc_name, view)
             if out_path.exists() and not args.force:
                 results["skipped"].append(str(out_path))
                 log(f"skip existing: {out_path.name}")
@@ -987,21 +1055,22 @@ def main(argv=None) -> int:
                 "--single", "--scenario", key, "--location", loc_name,
                 "--out-dir", str(out_dir), "--size", args.size,
                 "--fps", str(args.fps), "--duration", str(args.duration),
+                "--view", view, "--drones", str(args.drones),
             ]
-            log_file = open(log_dir / f"{key}__{loc_name}.log", "w",
+            log_file = open(log_dir / f"{key}__{loc_name}__{view}.log", "w",
                             encoding="utf-8")
             proc = subprocess.Popen(cmd, stdout=log_file,
                                     stderr=subprocess.STDOUT)
-            running.append((key, loc_name, proc, log_file))
+            running.append((key, loc_name, view, proc, log_file))
         done = []
         for entry in running:
-            key, loc_name, proc, log_file = entry
+            key, loc_name, view, proc, log_file = entry
             rc = proc.poll()
             if rc is None:
                 continue
             log_file.close()
             done.append(entry)
-            out_path = out_dir / f"training_{key}__{loc_name}.mp4"
+            out_path = _video_path(out_dir, key, loc_name, view)
             if rc == 0 and out_path.exists() and out_path.stat().st_size > 1000:
                 results["ok"].append(str(out_path))
                 log(f"ok {len(results['ok'])}/{len(jobs)}: "
@@ -1009,8 +1078,9 @@ def main(argv=None) -> int:
             else:
                 results["failed"].append(
                     {"video": str(out_path), "rc": int(rc),
-                     "log": str(log_dir / f'{key}__{loc_name}.log')})
-                log(f"FAILED {key} | {loc_name} rc={rc}")
+                     "log": str(log_dir /
+                                f'{key}__{loc_name}__{view}.log')})
+                log(f"FAILED {key} | {loc_name} | {view} rc={rc}")
         for entry in done:
             running.remove(entry)
         report = {

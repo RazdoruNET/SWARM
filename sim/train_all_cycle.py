@@ -10,7 +10,7 @@ combat training scenario one after another:
 4. ``assault_payload``     - assault with the pyrotechnic toss payload;
 5. ``hunt_guided``         - patrol/hunt vs armed mannequins (guided);
 6. ``hunt_autonomous``     - patrol/hunt in dead-hand mode;
-7. ``pvo``                 - air-defence benchmark (PVO turret vs kamikaze waves).
+7. ``pvo``                 - swarm PVO: kamikaze interception of attack drones.
 
 The location (procedural scene) rotates every ``--location-seconds`` (default
 1800 s = 30 minutes) through apartment / stairwell / entrance / outdoor /
@@ -55,11 +55,11 @@ _SHARED = _HERE.parent / "shared"
 if str(_SHARED) not in sys.path:
     sys.path.insert(0, str(_SHARED))
 
-from air_defense import (
-    PVO_TUNING_DEFAULT,
-    PVO_TUNING_HIGH,
-    PVO_TUNING_LOW,
-    PvoScenario,
+from pvo_swarm import (
+    PVO_SWARM_TUNING_DEFAULT as PVO_TUNING_DEFAULT,
+    PVO_SWARM_TUNING_HIGH as PVO_TUNING_HIGH,
+    PVO_SWARM_TUNING_LOW as PVO_TUNING_LOW,
+    PvoSwarmScenario,
 )
 from viewer_wall import FpvWall
 from maze_builder import MazeBuilder
@@ -139,8 +139,8 @@ SCENARIOS: List[ScenarioSpec] = [
     ScenarioSpec("hunt_autonomous", "autonomous", assault=False, mannequins=4,
                  armed_ratio=0.75, shooters=1,
                  description="hunt armed mannequins (dead-hand)"),
-    ScenarioSpec("pvo", "pvo", description="PVO air-defence CEM training (turret/interceptor)",
-                 kind="pvo_turret", policy_profile="none"),
+    ScenarioSpec("pvo", "pvo", description="PVO swarm kamikaze interception CEM training",
+                 kind="pvo_swarm", policy_profile="none"),
     ScenarioSpec("solo_pvo_onboard", "autonomous", kind="solo_pvo",
                  policy_profile="combat", attackers=2,
                  detection_mode="onboard",
@@ -206,6 +206,8 @@ HISTORY_FIELDS = [
     "mag_threshold_perimeter", "mag_conf_perimeter",
     "drone_losses", "flashbangs", "smokes", "staggered", "shock_zaps",
     "weather",
+    "victory", "threats_left", "emag_shots", "emag_hits",
+    "enemies_dead", "enemies_fled", "pvo_spent", "pvo_relaunches",
 ]
 
 _STOP = False
@@ -572,6 +574,8 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
                     sc.check_hits(d, t)
                     d.update_contacts(maze, t)
             sc.update_pyro(t, drone_list)
+            if not any(sc.is_threat(m) for m in sc.mannequins):
+                break
             if render_fpv and t >= next_fpv:
                 for d in drone_list:
                     if (getattr(d, "shot_down", False) or
@@ -605,6 +609,11 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
         flags = float(sc.white_flag_recognitions)
         hits = float(sc.intercepted if spec.assault else sc.armed_hits)
         breaches = float(sc.breaches if spec.assault else 0.0)
+        threats_left = sum(1 for m in sc.mannequins if sc.is_threat(m))
+        swarm_alive = sum(1 for d in drone_list
+                          if not getattr(d, "shot_down", False))
+        victory = 1.0 if (threats_left == 0 and breaches == 0 and
+                          sc.mothership_alive and swarm_alive > 0) else 0.0
         reward = (12.0 * hits - 50.0 * breaches - 30.0 * float(sc.drone_losses)
                   - 0.3 * walls + 15.0 * flags
                   - 1.0 * float(sc.gun_hits) + 5.0 * float(sc.pyro_hits)
@@ -614,6 +623,9 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
                   + 8.0 * float(sc.enemies_fled))
         return {
             "reward": float(reward),
+            "victory": victory,
+            "threats_left": float(threats_left),
+            "swarm_alive": float(swarm_alive),
             "intercepted": hits,
             "breaches": breaches,
             "walls": walls,
@@ -653,8 +665,10 @@ def run_pvo_episode(cond: dict, enemies: int, duration: float = 25.0,
                     hud: Optional[ShowHud] = None,
                     hud_ctx: Optional[Dict[str, str]] = None,
                     frame_cb=None,
-                    tuning=None
+                    tuning=None,
+                    drones: int = 15
                     ) -> Optional[Dict[str, float]]:
+    """Swarm PVO: the drone swarm turns on kamikaze intercept mode."""
     seed = int(cond["seed"]) + int(seed_offset)
     own_client = client is None
     if own_client:
@@ -666,39 +680,48 @@ def run_pvo_episode(cond: dict, enemies: int, duration: float = 25.0,
             cond["scene"], seed=seed, scale=float(cond.get("scale", 1.0)))
         if hud is not None:
             hud.begin(maze)
-        pvo = PvoScenario(client, maze, rng=random.Random(seed * 3 + 1),
-                          enemies=enemies, tuning=tuning)
+        pvo = PvoSwarmScenario(client, maze, rng=random.Random(seed * 3 + 1),
+                               enemies=enemies, drones=drones, tuning=tuning)
         _viewer_rendering(client, hud, True)
         t = 0.0
-        frame_i = 0
         while t < duration:
             if stop_check is not None and stop_check():
                 return None
             t += PHYSICS_DT
             pvo.update_motion(t, PHYSICS_DT)
-            frame_i += 1
             p.stepSimulation(physicsClientId=client)
             if frame_cb is not None:
                 frame_cb(t, client, {
-                    "kind": "pvo", "maze": maze, "pvo": pvo,
+                    "kind": "pvo_swarm", "maze": maze, "pvo": pvo,
                     "drones": [],
                 })
             if hud is not None and time.time() - hud.last_update >= 0.05:
                 hud.last_update = time.time()
                 alive = sum(1 for e in pvo.enemies if e.alive)
+                ready = sum(1 for it in pvo.interceptors if it.alive)
                 hud.update([], [
                     (hud_ctx or {}).get("title", "TRAIN CYCLE | pvo"),
-                    (f"t={t:4.1f}/{duration:.1f}s | intercepts {pvo.intercepts} "
-                     f"impacts {pvo.impacts} | wave {pvo.wave} enemies {alive} "
-                     f"missiles {len(pvo.missiles)} fired {pvo.missiles_fired}"),
+                    (f"t={t:4.1f}/{duration:.1f}s | kamikaze intercepts "
+                     f"{pvo.intercepts} impacts {pvo.impacts} | wave {pvo.wave} "
+                     f"enemies {alive} interceptors {ready}/"
+                     f"{pvo.interceptor_count} spent {pvo.spent_total}"),
                     (hud_ctx or {}).get("line3", ""),
                     (hud_ctx or {}).get("line4", ""),
                 ])
+        reward = 15.0 * pvo.intercepts - 80.0 * pvo.impacts
         return {
-            "reward": float(10.0 * pvo.intercepts - 10.0 * pvo.impacts),
+            "reward": float(reward),
+            "victory": 1.0 if (
+                pvo.impacts == 0 and pvo.intercepts >= max(1, int(enemies))
+            ) else 0.0,
             "pvo_intercepts": float(pvo.intercepts),
             "pvo_impacts": float(pvo.impacts),
-            "pvo_fired": float(pvo.missiles_fired),
+            "pvo_fired": 0.0,
+            "pvo_spent": float(pvo.spent_total),
+            "pvo_relaunches": float(pvo.relaunches),
+            "pvo_wave": float(pvo.wave),
+            "pvo_interceptors_ready": float(sum(
+                1 for it in pvo.interceptors if it.alive)),
             "time": float(t),
         }
     finally:
@@ -808,6 +831,27 @@ def save_policy_file(path: Path, weights: np.ndarray, spec: ScenarioSpec,
 
 
 # --------------------------------------------------------------- dispatcher
+def scenario_victory(spec: ScenarioSpec, st: dict) -> int:
+    """Unconditional-win flag for the scenario objective."""
+    kind = spec.kind or "combat"
+    if "victory" in st:
+        return int(bool(st.get("victory", 0)))
+    if kind == "evade_drone":
+        return int(float(st.get("evade_hits", 1)) == 0.0 and
+                   float(st.get("evade_strikes", 0)) >= max(
+                       1, int(getattr(spec, "attackers", 1))))
+    if kind == "evade_melee":
+        return int(float(st.get("evade_hits", 1)) == 0.0 and
+                   float(st.get("evade_strikes", 0)) >= max(
+                       1, int(getattr(spec, "attackers", 1))))
+    if kind == "race":
+        return int(float(st.get("race_progress_m", 0)) >= 15.0 and
+                   float(st.get("race_crashes", 99)) <= 2.0)
+    if kind == "mag_train":
+        return int(float(st.get("mag_score", 0)) >= 5.0)
+    return 0
+
+
 def run_scenario_episode(spec: ScenarioSpec, weights, cond: dict,
                          swarm_cfg: SwarmConfig, **kwargs):
     kind = spec.kind or "combat"
@@ -847,6 +891,11 @@ def _extra_stats_text(spec: ScenarioSpec, st: dict) -> str:
                 f"attacks={st.get('evade_attacks', 0):.0f} "
                 f"senses[{st.get('sensor_vis_obs', 0):.0f}/"
                 f"{st.get('sensor_audio_obs', 0):.0f}]]")
+    if kind == "pvo_swarm":
+        return (f" pvo[int={st.get('pvo_intercepts', 0):.0f} "
+                f"impact={st.get('pvo_impacts', 0):.0f} "
+                f"spent={st.get('pvo_spent', 0):.0f} "
+                f"relaunch={st.get('pvo_relaunches', 0):.0f}]")
     if kind == "race":
         return (f" race[gates={st.get('race_gates', 0):.0f} "
                 f"laps={st.get('race_laps', 0):.0f} "
@@ -1081,13 +1130,20 @@ def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
             "staggered": best_stats.get("staggered", ""),
             "shock_zaps": best_stats.get("shock_zaps", ""),
             "weather": best_stats.get("weather", ""),
+            "victory": scenario_victory(
+                spec, val_candidate if accepted else val_current),
+            "threats_left": best_stats.get("threats_left", ""),
+            "emag_shots": best_stats.get("emag_shots", ""),
+            "emag_hits": best_stats.get("emag_hits", ""),
+            "enemies_dead": best_stats.get("enemies_dead", ""),
+            "enemies_fled": best_stats.get("enemies_fled", ""),
             "episode_seconds": round(args.episode_seconds, 1),
             "wall_s": round(wall_s, 1),
         },
     }
 
 
-PVO_INIT_SIGMA = np.array([0.35, 0.30, 4.0, 0.40, 4.0, 80.0, 0.20, 0.30],
+PVO_INIT_SIGMA = np.array([0.35, 0.30, 7.0, 0.70, 0.60, 80.0, 0.15, 0.30],
                            dtype=np.float64)
 
 
@@ -1107,7 +1163,7 @@ def run_pvo_stage(spec: ScenarioSpec, cond: dict, args,
                   hud: Optional[ShowHud] = None,
                   hud_footer: str = ""
                   ) -> Optional[dict]:
-    """CEM training of the PVO turret/interceptor parameters."""
+    """CEM training of the swarm kamikaze PVO parameters."""
     t0 = time.time()
     cycle_dir = models_dir / "cycle"
     cycle_dir.mkdir(parents=True, exist_ok=True)
@@ -1177,10 +1233,10 @@ def run_pvo_stage(spec: ScenarioSpec, cond: dict, args,
         stats = run_pvo_episode(
             train_cond, args.pvo_enemies, duration=duration, seed_offset=0,
             tuning=cand, stop_check=stop_requested, client=client, hud=hud,
-            hud_ctx=ctx)
+            hud_ctx=ctx, drones=getattr(args, "drones", 15))
         if stats is None:
             return None
-        reward = 10.0 * stats["pvo_intercepts"] - 10.0 * stats["pvo_impacts"]
+        reward = float(stats["reward"])
         results.append((reward, stats, cand))
 
     results.sort(key=lambda item: item[0], reverse=True)
@@ -1201,10 +1257,11 @@ def run_pvo_stage(spec: ScenarioSpec, cond: dict, args,
             val_cond, args.pvo_enemies, duration=duration, seed_offset=0,
             tuning=tuning, stop_check=stop_requested, client=client, hud=hud,
             hud_ctx={"title": f"TRAIN CYCLE | pvo | {cond['name']} | VALIDATE",
-                     "line3": f"gen {gen} validation", "line4": hud_footer})
+                     "line3": f"gen {gen} validation", "line4": hud_footer},
+            drones=getattr(args, "drones", 15))
         if st is None:
             return None
-        return 10.0 * st["pvo_intercepts"] - 10.0 * st["pvo_impacts"]
+        return float(st["reward"])
 
     cand_val = _val(new_mean)
     if cand_val is None:
@@ -1253,6 +1310,13 @@ def run_pvo_stage(spec: ScenarioSpec, cond: dict, args,
             "pyro_launches": "", "pyro_detonations": "", "pyro_hits": "",
             "pvo_intercepts": round(avg_int, 1),
             "pvo_impacts": round(avg_imp, 1),
+            "victory": int(avg_imp <= 0.0 and avg_int >= max(
+                1, int(args.pvo_enemies))),
+            "pvo_spent": round(float(np.mean([r[1].get("pvo_spent", 0)
+                                              for r in results[:elites_n]])), 1),
+            "pvo_relaunches": round(float(np.mean([
+                r[1].get("pvo_relaunches", 0)
+                for r in results[:elites_n]])), 1),
             "episode_seconds": duration,
             "wall_s": round(wall_s, 1),
         },
@@ -1358,6 +1422,11 @@ def parse_args(argv=None):
     ap.add_argument("--elites", type=int, default=2)
     ap.add_argument("--episode-seconds", type=float, default=8.0)
     ap.add_argument("--drones", type=int, default=15)
+    ap.add_argument("--scenarios", default="all",
+                    help="comma list of scenario keys or 'all'")
+    ap.add_argument("--stop-on-victory", action="store_true",
+                    help="stop once every selected combat/PVO scenario has "
+                         "recorded an unconditional victory")
     ap.add_argument("--pvo-enemies", type=int, default=4)
     ap.add_argument("--seed", type=int, default=31)
     ap.add_argument("--max-steps", type=int, default=0,
@@ -1389,7 +1458,19 @@ def main(argv=None) -> int:
     cycle_dir.mkdir(parents=True, exist_ok=True)
     state_path = cycle_dir / "cycle_state.json"
     history_path = cycle_dir / "cycle_history.csv"
-    ckpt_paths = {s.key: cycle_dir / f"checkpoint_{s.key}.npz" for s in SCENARIOS}
+    scenarios = list(SCENARIOS)
+    if str(args.scenarios or "all").strip().lower() != "all":
+        wanted = [x.strip() for x in str(args.scenarios).split(",")
+                  if x.strip()]
+        known = {s.key for s in scenarios}
+        bad = [x for x in wanted if x not in known]
+        if bad:
+            raise SystemExit(f"unknown scenarios: {bad}; known: {sorted(known)}")
+        scenarios = [s for s in scenarios if s.key in set(wanted)]
+        print(f"[cycle] scenario filter: {[s.key for s in scenarios]}",
+              flush=True)
+    ckpt_paths = {s.key: cycle_dir / f"checkpoint_{s.key}.npz"
+                  for s in scenarios}
 
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
@@ -1475,7 +1556,7 @@ def main(argv=None) -> int:
             return 2
 
     state = load_state(state_path)
-    scenario_idx = int(state.get("scenario_idx", 0)) % len(SCENARIOS)
+    scenario_idx = int(state.get("scenario_idx", 0)) % len(scenarios)
     if args.location:
         location_idx = 0
         location_start_epoch = time.time()
@@ -1484,6 +1565,22 @@ def main(argv=None) -> int:
         location_start_epoch = float(state.get("location_start_epoch", time.time()))
     total_steps = int(state.get("total_steps", 0))
     session_started = float(state.get("session_started_epoch", time.time()))
+    victory_kinds = {"combat", "pvo_swarm", "solo_pvo"}
+    victory_targets = {s.key for s in scenarios
+                       if (s.kind or "combat") in victory_kinds}
+    victorious: set = set()
+    if args.stop_on_victory and victory_targets:
+        # Resume: consider already recorded wins for the selected scenarios.
+        try:
+            with open(history_path, "r", newline="", encoding="utf-8") as fh:
+                for old_row in csv.DictReader(fh):
+                    if (old_row.get("scenario") in victory_targets and
+                            str(old_row.get("victory", "0")) in ("1", "1.0")):
+                        victorious.add(old_row["scenario"])
+        except Exception:
+            pass
+        print(f"[cycle] victory targets: {sorted(victory_targets)}; "
+              f"already won: {sorted(victorious)}", flush=True)
     now = time.time()
     if (not args.location and args.location_seconds > 0 and
             now - location_start_epoch >= args.location_seconds):
@@ -1492,14 +1589,14 @@ def main(argv=None) -> int:
         location_start_epoch += blocks * args.location_seconds
     if state:
         print(f"[cycle] RESUMING: step={total_steps} "
-              f"scenario={SCENARIOS[scenario_idx].key} "
+              f"scenario={scenarios[scenario_idx].key} "
               f"location={locations[location_idx]['name']} "
               f"(next location change in "
               f"{max(0.0, location_start_epoch + args.location_seconds - now):.0f}s)",
               flush=True)
     else:
         print(f"[cycle] starting new all-scenario training cycle: "
-              f"scenarios={[s.key for s in SCENARIOS]} "
+              f"scenarios={[s.key for s in scenarios]} "
               f"locations={[c['name'] for c in locations]} "
               f"location_seconds={args.location_seconds:.0f}", flush=True)
 
@@ -1513,7 +1610,7 @@ def main(argv=None) -> int:
             "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
             "status": status,
             "pid": os.getpid(),
-            "scenario": SCENARIOS[scenario_idx].key,
+            "scenario": scenarios[scenario_idx].key,
             "location": locations[location_idx]["name"],
             "single_location": bool(args.location),
             "stop_at_epoch": stop_at_epoch,
@@ -1530,7 +1627,7 @@ def main(argv=None) -> int:
         else:
             timer = "location rotation off"
         return (f"step {total_steps + 1} | scenario {scenario_idx + 1}/"
-                f"{len(SCENARIOS)} | location {location_idx + 1}/"
+                f"{len(scenarios)} | location {location_idx + 1}/"
                 f"{len(locations)} | {timer} | elapsed {elapsed():.0f}s")
 
     save_state("started")
@@ -1551,7 +1648,7 @@ def main(argv=None) -> int:
                       f"block) -> {locations[location_idx]['name']} "
                       f"(scene={locations[location_idx]['scene']})", flush=True)
                 save_state()
-            spec = SCENARIOS[scenario_idx]
+            spec = scenarios[scenario_idx]
             cond = locations[location_idx]
             print(f"[cycle] step={total_steps + 1} scenario={spec.key} "
                   f"regime={spec.regime} location={cond['name']} "
@@ -1600,6 +1697,16 @@ def main(argv=None) -> int:
                 break
             result["row"]["step"] = total_steps + 1
             append_history(history_path, result["row"])
+            if int(result["row"].get("victory", 0) or 0) == 1:
+                victorious.add(spec.key)
+                print(f"[cycle] VICTORY recorded for {spec.key} "
+                      f"({len(victorious & victory_targets)}/"
+                      f"{len(victory_targets)})", flush=True)
+            if (args.stop_on_victory and victory_targets and
+                    victory_targets <= victorious):
+                print("[cycle] ALL VICTORY TARGETS ACHIEVED — stopping cleanly",
+                      flush=True)
+                break
             # Viewer: replay the final result of this generation (selected
             # policy) so the accepted/kept outcome is visible on screen.
             if (show_client is not None and
@@ -1628,7 +1735,7 @@ def main(argv=None) -> int:
                     stop_check=stop_requested)
                 time.sleep(0.8)
             total_steps += 1
-            scenario_idx = (scenario_idx + 1) % len(SCENARIOS)
+            scenario_idx = (scenario_idx + 1) % len(scenarios)
             save_state()
             if args.max_steps and total_steps >= args.max_steps:
                 print(f"[cycle] --max-steps {args.max_steps} reached", flush=True)

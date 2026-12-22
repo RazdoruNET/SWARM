@@ -427,6 +427,108 @@ class CombatRealismTests(unittest.TestCase):
         # Muzzle sits at the back-mounted rifle height, not human chest height.
         self.assertLess(sc._muzzle_pos(dog)[2], 0.9)
 
+
+    def test_enemy_routs_at_4_5_hits_and_robot_dies_at_9_10(self):
+        sc = self._scenario(robot_dogs=1)
+        human = next(m for m in sc.mannequins if not m.is_robot)
+        dog = next(m for m in sc.mannequins if m.is_robot)
+        self.assertGreaterEqual(human.flee_threshold, 4)
+        self.assertLessEqual(human.flee_threshold, 5)
+        self.assertGreaterEqual(dog.kill_threshold, 9)
+        self.assertLessEqual(dog.kill_threshold, 10)
+        human.flee_threshold, human.kill_threshold = 4, 10
+        drone = _ImpactDrone()
+        drone.position = (human.x - 0.4, human.y, 0.55)
+        for i in range(4):
+            sc._register_hit(drone, human, float(i + 1), 1.0, 0.5,
+                             source="RAM")
+        self.assertEqual(human.hits, 4)
+        self.assertTrue(human.fleeing)
+        self.assertFalse(sc.is_threat(human))
+        self.assertEqual(sc.enemies_fled, 1)
+        dog.kill_threshold = 9
+        drone.position = (dog.x - 0.4, dog.y, 0.55)
+        for i in range(9):
+            sc._register_hit(drone, dog, float(i + 10), 1.0, 0.5,
+                             source="RAM")
+        self.assertEqual(dog.hits, 9)
+        self.assertTrue(dog.dead)
+        self.assertFalse(sc.is_threat(dog))
+        self.assertEqual(sc.enemies_dead, 1)
+
+    def test_emag_shooter_fires_15_rounds_then_recharges(self):
+        from types import SimpleNamespace
+        from training_scenario import EMAG_AMMO_MAX, EMAG_RECHARGE_S
+        sc = self._scenario()
+        mq = sc.mannequins[0]
+        mq.flee_threshold = 0
+        mq.kill_threshold = 999
+        home = (mq.x + 2.0, mq.y, 0.8)
+        drone = SimpleNamespace(
+            drone_id=1, body_id=-1, swarm_role="emag",
+            emag_launcher_installed=True, emag_magazine=EMAG_AMMO_MAX,
+            emag_ammo=EMAG_AMMO_MAX, emag_shots_fired=0,
+            emag_cooldown_until=-1e9, emag_recharging=False,
+            emag_recharge_until=-1.0, position=home, home_pos=home,
+            forward=(1.0, 0.0, 0.0))
+        sc._clear_line = lambda d, m: True
+        t = 0.0
+        for _ in range(EMAG_AMMO_MAX):
+            sc.update_role_actions(t, [drone])
+            t += 0.31
+        self.assertEqual(drone.emag_ammo, 0)
+        self.assertEqual(sc.emag_shots, EMAG_AMMO_MAX)
+        self.assertEqual(sc.emag_hits, EMAG_AMMO_MAX)
+        self.assertTrue(drone.emag_recharging)
+        sc.update_role_actions(5.0, [drone])
+        self.assertAlmostEqual(drone.emag_recharge_until,
+                               5.0 + EMAG_RECHARGE_S, places=3)
+        sc.update_role_actions(5.0 + EMAG_RECHARGE_S + 0.1, [drone])
+        self.assertEqual(drone.emag_ammo, EMAG_AMMO_MAX)
+        self.assertFalse(drone.emag_recharging)
+        self.assertEqual(sc.emag_recharges, 1)
+
+    def test_fifteen_drone_role_mix_includes_emag_shooters(self):
+        from virtual_drone import assign_mixed_roles
+
+        class FakeDrone:
+            def __init__(self, i):
+                self.drone_id = i
+                self.pyro_payload = False
+                self.emag_launcher = False
+
+            def install_pyro_payload(self):
+                self.pyro_payload = True
+
+            def install_emag_launcher(self):
+                self.emag_launcher = True
+
+        drones = [FakeDrone(i) for i in range(1, 16)]
+        assigned = assign_mixed_roles(drones)
+        counts = {r: list(assigned.values()).count(r)
+                  for r in ("ram", "shock", "emag", "pyro")}
+        self.assertEqual(sum(counts.values()), 15)
+        self.assertGreaterEqual(counts["emag"], 1)
+        self.assertGreaterEqual(counts["ram"], 1)
+        self.assertEqual(counts["pyro"] + counts["emag"] +
+                         counts["ram"] + counts["shock"], 15)
+        self.assertTrue(all(d.emag_launcher for d in drones
+                            if d.swarm_role == "emag"))
+
+    def test_swarm_pvo_kamikaze_intercepts_without_impacts(self):
+        from pvo_swarm import PvoSwarmScenario
+        maze = self._maze(scale=1.5)
+        pvo = PvoSwarmScenario(self.client, maze,
+                               rng=random.Random(11), enemies=2, drones=10)
+        t = 0.0
+        while t < 6.0:
+            t += 0.01
+            pvo.update_motion(t, 0.01)
+            p.stepSimulation(physicsClientId=self.client)
+        self.assertGreaterEqual(pvo.intercepts, 2)
+        self.assertEqual(pvo.impacts, 0)
+        self.assertEqual(pvo.missiles_fired, 0)
+
     def test_enemies_hear_noisy_drone_and_move_toward_sound(self):
         sc = self._scenario(shooters=0)
         mq = sc.mannequins[0]
