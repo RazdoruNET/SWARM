@@ -1,4 +1,4 @@
-"""Learned multi-modal evasion policy (15 features -> 4 commands).
+"""Learned multi-modal attack policy (15 features -> 4 commands).
 
 Features encode the fused threat estimate (bearing/range/approach/type and
 which senses contributed), nearby walls/altitude, and a deterministic jink
@@ -109,24 +109,24 @@ def evasion_apply(weights: Sequence[Sequence[float]],
 
 def default_evasion_weights() -> list:
     w = [[0.0] * EVASION_FEATURE_COUNT for _ in range(4)]
-    # Row 0: v_fwd -- back away when the threat is in front and close,
-    # avoid moving forward into a wall.
-    w[0][0] = -3.2     # threat_fwd
+    # Row 0: v_fwd -- charge FORWARD when threat is in front and close,
+    # avoid moving forward into a wall (brake before impact).
+    w[0][0] = 3.2      # threat_fwd -> forward
     w[0][2] = 0.6      # close range -> strong response
-    w[0][10] = -2.5    # front_block
-    # Row 1: v_right -- dodge away laterally from the threat side, add a
+    w[0][10] = -2.5    # front_block -> brake when wall ahead
+    # Row 1: v_right -- dodge toward the threat side (chase laterally), add a
     # learned/learnable weave component via jink.
-    w[1][1] = -4.2     # threat_right
+    w[1][1] = 4.2      # threat_right -> chase laterally
     w[1][2] = 0.8
     w[1][13] = 2.2     # jink
-    w[1][11] = -1.6    # side_bias -> away from closer wall
-    # Row 2: v_up -- climb away from melee/stone attacks, descend slightly
+    w[1][11] = -1.6    # side_bias -> toward closer wall (less space to dodge away)
+    # Row 2: v_up -- climb against melee/stone attacks, descend slightly
     # against low-flying drones? keep mostly upward/neutral.
-    w[2][6] = 1.6      # is_melee
-    w[2][5] = 1.1      # is_projectile
-    w[2][2] = 0.7      # range close
+    w[2][6] = 1.6      # is_melee -> climb when melee threat
+    w[2][5] = 1.1      # is_projectile -> climb when projectile
+    w[2][2] = 0.7      # range close -> climb more when close
     w[2][12] = 0.5
-    # Row 3: yaw -- keep the threat/attack side in the FPV camera.
+    # Row 3: yaw -- keep the threat/attack side in the FPV camera (chase).
     w[3][1] = 70.0     # threat_right -> turn right (cw positive)
     w[3][13] = 25.0
     return w
