@@ -1244,7 +1244,7 @@ def run_pvo_stage(spec: ScenarioSpec, cond: dict, args,
         stats = run_pvo_episode(
             train_cond, args.pvo_enemies, duration=duration, seed_offset=0,
             tuning=cand, stop_check=stop_requested, client=client, hud=hud,
-            hud_ctx=ctx, drones=getattr(args, "drones", 15))
+            hud_ctx=ctx, drones=getattr(args, "drones", 4))
         if stats is None:
             return None
         reward = float(stats["reward"])
@@ -1269,7 +1269,7 @@ def run_pvo_stage(spec: ScenarioSpec, cond: dict, args,
             tuning=tuning, stop_check=stop_requested, client=client, hud=hud,
             hud_ctx={"title": f"TRAIN CYCLE | pvo | {cond['name']} | VALIDATE",
                      "line3": f"gen {gen} validation", "line4": hud_footer},
-            drones=getattr(args, "drones", 15))
+            drones=getattr(args, "drones", 4))
         if st is None:
             return None
         return float(st["reward"])
