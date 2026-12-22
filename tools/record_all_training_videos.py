@@ -138,9 +138,9 @@ class _VideoSink:
 
 _VIEW_PRESETS = {
     "top": (0.0, -89.0, 0.0, 1.00),
-    "iso": (35.0, -52.0, 0.0, 1.28),
-    "side": (-40.0, -30.0, 0.0, 1.18),
-    "reverse": (180.0, -55.0, 0.0, 1.28),
+    "iso": (35.0, -52.0, 0.0, 1.15),
+    "side": (-40.0, -30.0, 0.0, 1.08),
+    "reverse": (180.0, -55.0, 0.0, 1.15),
 }
 
 
@@ -148,7 +148,8 @@ class _FollowCamera:
     """Full-map zoom kept constant; look-at tracks the active swarm centroid."""
 
     def __init__(self, maze, width: int, height: int, renderer: int,
-                 view: str = "top", render_scale: float = 0.5) -> None:
+                 view: str = "top", render_scale: float = 0.5,
+                 zoom: float = 0.5) -> None:
         self.width = width
         self.height = height
         self.renderer = renderer
@@ -163,7 +164,8 @@ class _FollowCamera:
         tan_half = math.tan(math.radians(self.fov * 0.5))
         fit_w = (maze.width + 2.0 * margin) / (2.0 * tan_half * aspect)
         fit_h = (maze.height + 2.0 * margin) / (2.0 * tan_half)
-        self.dist = max(fit_w, fit_h) * dist_mul
+        zoom = max(0.20, min(2.0, float(zoom)))
+        self.dist = max(fit_w, fit_h) * dist_mul * zoom
         self.cam_x, self.cam_y = maze.start_center
         self._ceiling_hidden = False
 
@@ -222,13 +224,16 @@ def _ring(frame: np.ndarray, xy: Tuple[int, int], label: str,
           color: Tuple[int, int, int], radius: int = 4,
           label_dy: int = 0) -> None:
     x, y = xy
-    cv2.circle(frame, (x, y), radius + 1, (0, 0, 0), 2, cv2.LINE_AA)
-    cv2.circle(frame, (x, y), radius, color, 1, cv2.LINE_AA)
-    tx, ty = x + radius + 3, y - radius - 4 + label_dy
+    r = max(1, int(round(float(radius) * 0.55)))
+    cv2.circle(frame, (x, y), r + 1, (28, 28, 28), 1, cv2.LINE_AA)
+    cv2.circle(frame, (x, y), r, color, 1, cv2.LINE_AA)
+    if not label:
+        return
+    tx, ty = x + r + 2, y - r - 2 + label_dy
     cv2.putText(frame, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX,
-                0.38, (0, 0, 0), 2, cv2.LINE_AA)
+                0.25, (0, 0, 0), 1, cv2.LINE_AA)
     cv2.putText(frame, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX,
-                0.38, color, 1, cv2.LINE_AA)
+                0.25, color, 1, cv2.LINE_AA)
 
 
 def _banner(frame: np.ndarray, title: str, line2: str, line3: str) -> np.ndarray:
@@ -257,7 +262,8 @@ class _FramePump:
                  marker_fn: Callable,
                  hud_fn: Callable,
                  view: str = "top",
-                 render_scale: float = 0.5) -> None:
+                 render_scale: float = 0.5,
+                 zoom: float = 0.5) -> None:
         self.sink = sink
         self.width = width
         self.height = height
@@ -269,6 +275,7 @@ class _FramePump:
         self.hud_fn = hud_fn
         self.view = view
         self.render_scale = render_scale
+        self.zoom = zoom
         self.target_frames = int(round(duration * fps))
         self.next_t = 0.0
         self.cam: Optional[_FollowCamera] = None
@@ -285,13 +292,13 @@ class _FramePump:
         if self.cam is None:
             self.cam = _FollowCamera(maze, self.width, self.height,
                                      self.renderer, self.view,
-                                     self.render_scale)
+                                     self.render_scale, self.zoom)
         focus = self._focus(view)
         frame, vm, pm = self.cam.render(client, maze, focus)
         self.marker_fn(frame, view, vm, pm, self.width, self.height)
         title = (f"SWARM TRAINING  |  {self.title_prefix}  |  "
                  f"{self.width}x{self.height}@{self.fps}fps "
-                 f"view={self.view} swarm-follow")
+                 f"view={self.view} zoom={self.zoom:.2f} swarm-follow")
         line2, line3 = self.hud_fn(t, view)
         frame = _banner(frame, title, line2, line3)
         self.sink.write(frame)
@@ -765,7 +772,8 @@ def _record_combat(client: int, renderer: int, spec: ScenarioSpec,
                    cond: dict, weights: Optional[np.ndarray],
                    swarm_cfg: SwarmConfig, out_path: Path, width: int,
                    height: int, fps: int, duration: float,
-                   view: str = "top", render_scale: float = 0.5) -> None:
+                   view: str = "top", render_scale: float = 0.5,
+                   zoom: float = 0.5) -> None:
     scene = cond["scene"]
     seed = int(cond["seed"])
     maze = _ensure_scene(client, scene, seed,
@@ -811,7 +819,7 @@ def _record_combat(client: int, renderer: int, spec: ScenarioSpec,
         sink, width, height, fps, duration, renderer,
         f"{spec.key}  |  {cond['name']}",
         lambda f, v, vm, pm, w, h: _markers_combat(f, v, vm, pm, w, h),
-        _hud_combat, view=view, render_scale=render_scale)
+        _hud_combat, view=view, render_scale=render_scale, zoom=zoom)
     fallback_engaged = (spec.regime != "guided")
     t = 0.0
     next_fpv = 0.0
@@ -895,6 +903,7 @@ def _record_single(spec: ScenarioSpec, cond: dict, args) -> Path:
     fps = int(args.fps)
     duration = float(args.duration)
     render_scale = float(getattr(args, "render_scale", 0.5))
+    zoom = float(getattr(args, "zoom", 0.5))
     if kind == "mag_train":
         count = _record_mag_detector(cond, out_path, width, height, fps,
                                      duration)
@@ -922,7 +931,7 @@ def _record_single(spec: ScenarioSpec, cond: dict, args) -> Path:
         if kind == "combat":
             _record_combat(client, renderer, spec, cond, weights, swarm_cfg,
                            out_path, width, height, fps, duration, view=view,
-                           render_scale=render_scale)
+                           render_scale=render_scale, zoom=zoom)
             count = int(round(duration * fps))
         elif kind in ("pvo", "pvo_swarm", "pvo_turret"):
             sink = _VideoSink(out_path, width, height, fps)
@@ -930,7 +939,7 @@ def _record_single(spec: ScenarioSpec, cond: dict, args) -> Path:
                 sink, width, height, fps, duration, renderer,
                 f"{spec.key}  |  {cond['name']}",
                 _markers_pvo, _hud_pvo, view=view,
-                render_scale=render_scale)
+                render_scale=render_scale, zoom=zoom)
             pvo_tuning = None
             pvo_policy = CYCLE_DIR / f"policy_{spec.key}.npz"
             if pvo_policy.exists():
@@ -959,7 +968,7 @@ def _record_single(spec: ScenarioSpec, cond: dict, args) -> Path:
             pump = _FramePump(
                 sink, width, height, fps, duration, renderer,
                 f"{spec.key}  |  {cond['name']}", marker_fn, hud_fn,
-                view=view, render_scale=render_scale)
+                view=view, render_scale=render_scale, zoom=zoom)
 
             def wrapped(t, cl, view):
                 if "suite" in view and view["suite"] is not None:
@@ -1035,6 +1044,9 @@ def parse_args(argv=None):
                     help="internal: camera view for --single")
     ap.add_argument("--render-scale", type=float, default=0.5,
                     help="internal 3D render scale (upscaled to --size)")
+    ap.add_argument("--zoom", type=float, default=0.5,
+                    help="camera zoom relative to the full-map fit "
+                         "(smaller = closer, 0.5 default)")
     ap.add_argument("--drones", type=int, default=4)
     ap.add_argument("--scenarios", default="all",
                     help="comma list of scenario keys or 'all'")
@@ -1097,6 +1109,7 @@ def main(argv=None) -> int:
                 "--fps", str(args.fps), "--duration", str(args.duration),
                 "--view", view, "--drones", str(args.drones),
                 "--render-scale", str(args.render_scale),
+                "--zoom", str(args.zoom),
             ]
             log_file = open(log_dir / f"{key}__{loc_name}__{view}.log", "w",
                             encoding="utf-8")

@@ -518,8 +518,8 @@ class TrainingScenario:
         bx, by = self.base_xy
         try:
             pad = p.createVisualShape(
-                p.GEOM_CYLINDER, radius=0.42, length=0.035,
-                rgbaColor=(0.12, 0.72, 0.42, 1.0),
+                p.GEOM_CYLINDER, radius=0.30, length=0.03,
+                rgbaColor=(0.10, 0.48, 0.30, 0.85),
                 physicsClientId=self.client)
             body = p.createMultiBody(
                 baseMass=0.0, baseCollisionShapeIndex=-1,
@@ -532,13 +532,13 @@ class TrainingScenario:
                        else (0.25, 0.80, 0.95, 1.0) if kind == "taser"
                        else (0.95, 0.35, 0.12, 1.0))
                 vis = p.createVisualShape(
-                    p.GEOM_BOX, halfExtents=(0.09, 0.09, 0.07),
+                    p.GEOM_BOX, halfExtents=(0.055, 0.055, 0.045),
                     rgbaColor=list(col), physicsClientId=self.client)
                 crate = p.createMultiBody(
                     baseMass=0.0, baseCollisionShapeIndex=-1,
                     baseVisualShapeIndex=vis,
-                    basePosition=[bx + 0.30 * math.cos(ang),
-                                  by + 0.30 * math.sin(ang), 0.09],
+                    basePosition=[bx + 0.24 * math.cos(ang),
+                                  by + 0.24 * math.sin(ang), 0.06],
                     physicsClientId=self.client)
                 self.base_body_ids.append(crate)
         except Exception:
