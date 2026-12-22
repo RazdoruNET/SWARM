@@ -50,7 +50,7 @@ ENEMY_TYPES = (
 )
 PERIMETER_PERIOD_S = 0.08
 PERIMETER_NODE_COUNT = 6
-SOLO_PVO_CRUISE_SPEED_MPS = 2.8
+SOLO_PVO_CRUISE_SPEED_MPS = 3.4
 SOLO_PVO_ALT_MM = int(round(ASSET_Z * 1000.0))
 
 
@@ -116,7 +116,7 @@ def _pick_spawn_cells(maze, asset_cell: Tuple[int, int], rng: random.Random,
     for cell, d in hops.items():
         cx, cy = maze.cell_center(*cell)
         r = math.hypot(cx - maze.start_center[0], cy - maze.start_center[1])
-        if 4.2 <= r <= 14.0 and 2 <= d <= 14:
+        if 5.0 <= r <= 15.0 and 2 <= d <= 14:
             spawn.append(cell)
     if not spawn:
         cells = [c for c in hops if c != asset_cell]
@@ -232,6 +232,23 @@ def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
             e._client = client  # type: ignore[attr-defined]
             _place_enemy(e, maze, cell)
             enemies.append(e)
+        # A single interceptor defends several sectors better when attackers
+        # arrive one at a time rather than simultaneously from opposite doors.
+        for i, e in enumerate(enemies):
+            if i == 0:
+                continue
+            e.alive = False
+            e.respawn_at = -1.0
+            if e.body_id >= 0:
+                try:
+                    p.resetBasePositionAndOrientation(
+                        e.body_id, [0.0, 0.0, -10.0],
+                        (0.0, 0.0, 0.0, 1.0), physicsClientId=client)
+                except Exception:
+                    pass
+        active_idx = 0
+        spawn_cursor = 1
+        next_spawn_at = 0.0
         if hud is not None:
             try:
                 dist = max(maze.width, maze.height) * 0.82 + 2.0
@@ -294,26 +311,34 @@ def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                     best_track = tr
             target_id = best_track.track_id if best_track is not None else None
 
-            # Kamikaze interception: always fly to meet the inbound drone that
-            # is closest to the asset along the maze route.
+            # Kamikaze interception: take a blocking cell on the attacker's
+            # final approach to the asset and meet it head-on there.
             live = [e for e in enemies if e.alive]
-            chosen = None
-            if live:
-                chosen = min(live, key=lambda e: math.hypot(
-                    e.x - asset_xy[0], e.y - asset_xy[1]))
+            chosen = live[0] if live else None
             if chosen is not None:
-                enemy_cell = (max(0, min(maze.rows - 1, chosen.row)),
-                              max(0, min(maze.cols - 1, chosen.col)))
+                chosen_cell = maze.point_to_cell(chosen.x, chosen.y)
+                chosen_cell = (max(0, min(maze.rows - 1, int(chosen_cell[0]))),
+                               max(0, min(maze.cols - 1, int(chosen_cell[1]))))
+                intercept_cell = None
+                for cell in reversed(list(chosen.path)):
+                    cx, cy = maze.cell_center(*cell)
+                    if math.hypot(cx - asset_xy[0],
+                                  cy - asset_xy[1]) >= 1.35:
+                        intercept_cell = cell
+                        break
+                if intercept_cell is None:
+                    intercept_cell = (chosen.path[0] if chosen.path
+                                      else chosen_cell)
                 fcell = maze.point_to_cell(friendly.position[0],
                                            friendly.position[1])
                 fcell = (max(0, min(maze.rows - 1, int(fcell[0]))),
                          max(0, min(maze.cols - 1, int(fcell[1]))))
                 dist_enemy = math.hypot(chosen.x - friendly.position[0],
                                         chosen.y - friendly.position[1])
-                if (t >= next_plan_at or enemy_cell != route_goal or
+                if (t >= next_plan_at or intercept_cell != route_goal or
                         not route):
-                    route = _bfs_path(maze, fcell, enemy_cell)
-                    route_goal = enemy_cell
+                    route = _bfs_path(maze, fcell, intercept_cell)
+                    route_goal = intercept_cell
                     next_plan_at = t + 0.10
                     if len(route) > 1:
                         route = route[1:]
@@ -324,28 +349,27 @@ def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                         maze.cell_center(*route[0])[1] - friendly.position[1]
                 ) < 0.42:
                     route.pop(0)
-                if route and dist_enemy > 1.1:
+                if route:
                     wx, wy = maze.cell_center(*route[0])
                     friendly.training_target = (wx, wy, ASSET_Z)
                 else:
-                    lead = 0.10
-                    friendly.training_target = (
-                        chosen.x + chosen.vx * lead,
-                        chosen.y + chosen.vy * lead, ASSET_Z)
+                    ix, iy = maze.cell_center(*intercept_cell)
+                    if math.hypot(ix - friendly.position[0],
+                                  iy - friendly.position[1]) > 0.30:
+                        friendly.training_target = (ix, iy, ASSET_Z)
+                    else:
+                        lead = 0.09
+                        friendly.training_target = (
+                            chosen.x + chosen.vx * lead,
+                            chosen.y + chosen.vy * lead, ASSET_Z)
                 friendly.training_chase = True
             else:
-                ang = 0.8 * t + 0.4
-                friendly.training_target = (
-                    asset_xy[0] + 1.1 * math.cos(ang),
-                    asset_xy[1] + 1.1 * math.sin(ang), ASSET_Z)
-                friendly.training_chase = False
+                friendly.training_target = (asset_xy[0], asset_xy[1], ASSET_Z)
+                friendly.training_chase = True
             friendly.step_control(t, PHYSICS_DT, None, friendly.training_target)
             # Enemy movement along BFS path to the asset; intercept/breach.
             for e in enemies:
                 if not e.alive:
-                    if e.respawn_at >= 0.0 and t >= e.respawn_at:
-                        cell = rng.choice(spawn_cells)
-                        _place_enemy(e, maze, cell)
                     continue
                 dist_asset = math.hypot(e.x - asset_xy[0], e.y - asset_xy[1])
                 dist_friend = math.sqrt(
@@ -355,11 +379,14 @@ def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                 if dist_friend <= RAM_INTERCEPT_RADIUS_M:
                     intercepts += 1
                     friendly.register_collision(t)
+                    # A kamikaze ram is scored instantaneously; keep the
+                    # interceptor responsive for the next inbound drone.
+                    friendly.collision_recover_until = t + 0.08
                     print(f"[RAM] d{friendly.drone_id} rams enemy "
                           f"{e.enemy_id} ({e.kind}) at {dist_friend:.2f} m",
                           flush=True)
                     e.alive = False
-                    e.respawn_at = t + 1.0
+                    e.respawn_at = -1.0
                     if e.body_id >= 0:
                         try:
                             p.resetBasePositionAndOrientation(
@@ -371,7 +398,7 @@ def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                 if dist_asset <= BREACH_RADIUS_M:
                     breaches += 1
                     e.alive = False
-                    e.respawn_at = t + 1.2
+                    e.respawn_at = -1.0
                     if e.body_id >= 0:
                         try:
                             p.resetBasePositionAndOrientation(
@@ -406,6 +433,15 @@ def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                             physicsClientId=client)
                     except Exception:
                         pass
+            if not any(e.alive for e in enemies):
+                if next_spawn_at <= 0.0:
+                    next_spawn_at = t + 1.0
+                if t >= next_spawn_at:
+                    active_idx = (active_idx + 1) % len(enemies)
+                    cell = spawn_cells[spawn_cursor % len(spawn_cells)]
+                    spawn_cursor += 1
+                    _place_enemy(enemies[active_idx], maze, cell)
+                    next_spawn_at = 0.0
             try:
                 p.stepSimulation(physicsClientId=client)
             except p.error:
