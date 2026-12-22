@@ -712,12 +712,14 @@ def run_evasion_melee_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                             a.state = "windup"
                             a.state_until = t + 0.55
                             a.active_kind = a.kind
+                            kinds_seen.add(a.kind)
                     else:
                         reach = MELEE_REACH.get(a.kind, 1.4)
                         if dist_h <= reach * 0.92:
                             a.state = "windup"
                             a.state_until = t + MELEE_WINDUP.get(a.kind, 0.4)
                             a.active_kind = a.kind
+                            kinds_seen.add(a.kind)
                 if a.state == "approach":
                     speed = 1.15
                     if dist_h > 0.75:
