@@ -149,7 +149,7 @@ class _FollowCamera:
 
     def __init__(self, maze, width: int, height: int, renderer: int,
                  view: str = "top", render_scale: float = 0.5,
-                 zoom: float = 0.5) -> None:
+                 zoom: float = 0.32) -> None:
         self.width = width
         self.height = height
         self.renderer = renderer
@@ -263,7 +263,7 @@ class _FramePump:
                  hud_fn: Callable,
                  view: str = "top",
                  render_scale: float = 0.5,
-                 zoom: float = 0.5) -> None:
+                 zoom: float = 0.32) -> None:
         self.sink = sink
         self.width = width
         self.height = height
@@ -773,7 +773,7 @@ def _record_combat(client: int, renderer: int, spec: ScenarioSpec,
                    swarm_cfg: SwarmConfig, out_path: Path, width: int,
                    height: int, fps: int, duration: float,
                    view: str = "top", render_scale: float = 0.5,
-                   zoom: float = 0.5) -> None:
+                   zoom: float = 0.32) -> None:
     scene = cond["scene"]
     seed = int(cond["seed"])
     maze = _ensure_scene(client, scene, seed,
@@ -903,7 +903,7 @@ def _record_single(spec: ScenarioSpec, cond: dict, args) -> Path:
     fps = int(args.fps)
     duration = float(args.duration)
     render_scale = float(getattr(args, "render_scale", 0.5))
-    zoom = float(getattr(args, "zoom", 0.5))
+    zoom = float(getattr(args, "zoom", 0.32))
     if kind == "mag_train":
         count = _record_mag_detector(cond, out_path, width, height, fps,
                                      duration)
@@ -1044,9 +1044,9 @@ def parse_args(argv=None):
                     help="internal: camera view for --single")
     ap.add_argument("--render-scale", type=float, default=0.5,
                     help="internal 3D render scale (upscaled to --size)")
-    ap.add_argument("--zoom", type=float, default=0.5,
+    ap.add_argument("--zoom", type=float, default=0.32,
                     help="camera zoom relative to the full-map fit "
-                         "(smaller = closer, 0.5 default)")
+                         "(smaller = closer, 0.32 default)")
     ap.add_argument("--drones", type=int, default=4)
     ap.add_argument("--scenarios", default="all",
                     help="comma list of scenario keys or 'all'")
