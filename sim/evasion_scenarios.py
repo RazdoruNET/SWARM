@@ -202,8 +202,11 @@ def _alt_target_from_vup(drone: VirtualDrone, v_up: float,
 
 
 def _evasion_guidance_factory(weights, suite: ThreatSensorSuite,
-                              jink_seed: float, alt_cap_mm: float):
+                              jink_seed: float, alt_cap_mm: float,
+                              *, maze=None, client: Optional[int] = None,
+                              occluders: Optional[set] = None):
     W = np.asarray(weights, dtype=float).reshape(EVASION_SHAPE)
+    nav = {"t": -1e9, "cell": None, "tcell": None, "path": []}
 
     def guidance(drone: VirtualDrone, dt: float, _target):
         now = drone._now
@@ -213,6 +216,36 @@ def _evasion_guidance_factory(weights, suite: ThreatSensorSuite,
         _vf, _vr, v_up, yaw, pitch, roll = evasion_apply(W, feats)
         alt = _alt_target_from_vup(drone, v_up, alt_cap_mm)
         thr = drone._autonomous_altitude_throttle(dt, alt)
+        # Counter-attack navigation: when a wall blocks the line to the
+        # attacker, route around it along the maze graph instead of pushing
+        # into the corner; the learned policy keeps the altitude/jink/attack
+        # control once the line is clear.
+        if (maze is not None and client is not None and track is not None and
+                getattr(track, "category", "") != "projectile"):
+            tp = track.position_at(now)
+            if not _los_clear(client, occluders or set(),
+                              drone.position, tp):
+                cell = _clamp_cell(
+                    maze, maze.point_to_cell(drone.position[0],
+                                             drone.position[1]))
+                tcell = _clamp_cell(maze, maze.point_to_cell(tp[0], tp[1]))
+                if (now - nav["t"] > 0.20 or nav["cell"] != cell or
+                        nav["tcell"] != tcell):
+                    nav["path"] = _bfs_path(maze, cell, tcell)
+                    nav["t"] = now
+                    nav["cell"] = cell
+                    nav["tcell"] = tcell
+                wp = None
+                for c in nav["path"][1:]:
+                    cx, cy = maze.cell_center(*c)
+                    if math.hypot(cx - drone.position[0],
+                                  cy - drone.position[1]) > 0.35:
+                        wp = (cx, cy)
+                        break
+                if wp is not None:
+                    r2, p2, y2 = drone._steer_upright_xy(
+                        wp[0], wp[1], 2.6, weave_angle=0.5 * jink)
+                    return r2, p2, y2, thr
         return roll, pitch, yaw, thr
 
     return guidance
@@ -307,7 +340,9 @@ def run_evasion_drone_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                    else ALT_CAP_OUTDOOR_MM)
         guidance = _evasion_guidance_factory(weights, suite,
                                              jink_seed=0.7 + seed * 0.13,
-                                             alt_cap_mm=alt_cap)
+                                             alt_cap_mm=alt_cap,
+                                             maze=maze, client=client,
+                                             occluders=occluders)
         friendly.policy_guidance_fn = guidance
         friendly.training_target = (start_xy[0], start_xy[1], FRIENDLY_START_Z)
 
@@ -501,8 +536,8 @@ def run_evasion_drone_episode(spec, weights, cond: dict, swarm_cfg=None, *,
         walls = float(friendly.wall_touches)
         avg_dist = dist_sum / max(1, dist_steps)
         closing_bonus = 0.7 * max(0.0, 8.0 - avg_dist)
-        reward = (8.0 * dodges - 15.0 * hits - 1.5 * walls
-                  + 25.0 * strikes + closing_bonus
+        reward = (4.0 * dodges - 15.0 * hits - 1.5 * walls
+                  + 30.0 * strikes + closing_bonus
                   + 0.4 * float(duration)
                   + 0.06 * float(suite.fusion.total_observations))
         return {
@@ -615,7 +650,9 @@ def run_evasion_melee_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                    else ALT_CAP_OUTDOOR_MM)
         guidance = _evasion_guidance_factory(weights, suite,
                                              jink_seed=1.1 + seed * 0.21,
-                                             alt_cap_mm=alt_cap)
+                                             alt_cap_mm=alt_cap,
+                                             maze=maze, client=client,
+                                             occluders=occluders)
         friendly.policy_guidance_fn = guidance
         friendly.training_target = (cx, cy, 0.95)
 
@@ -881,8 +918,8 @@ def run_evasion_melee_episode(spec, weights, cond: dict, swarm_cfg=None, *,
         walls = float(friendly.wall_touches)
         avg_dist = dist_sum / max(1, dist_steps)
         closing_bonus = 0.8 * max(0.0, 3.0 - avg_dist)
-        reward = (8.0 * dodges - 16.0 * hits - 1.4 * walls
-                  + 24.0 * strikes + closing_bonus
+        reward = (4.0 * dodges - 16.0 * hits - 1.4 * walls
+                  + 28.0 * strikes + closing_bonus
                   + 0.25 * float(duration)
                   + 0.05 * float(suite.fusion.total_observations))
         return {
