@@ -71,6 +71,10 @@ GUN_HIT_RADIUS_M = 0.17
 GUN_SUPPRESS_NEAR_M = 1.6
 GUN_TRACK_TAU_S = 0.42
 GUN_OBS_DELAY_S = 0.65
+# Counter-attack under fire: alert hold, team split and rear-envelopment
+# geometry (see VirtualDrone._counterattack_guidance).
+COUNTER_ALERT_HOLD_S = 3.0
+COUNTER_REAR_OFFSET_M = 1.8
 TRACER_LIFE_S = 0.16
 
 # Realistic physical collision / special-forces tactics.
@@ -229,6 +233,8 @@ class TrainingScenario:
         self.gun_hits = 0
         self.suppressed_events = 0
         self.evasions = 0
+        self._counter_shooter: Optional[Mannequin] = None
+        self._counter_alert_until = -1e9
         self.tracers: List[Tuple[Tuple[float, float, float],
                                  Tuple[float, float, float], float]] = []
         self.mothership_online = True
@@ -662,6 +668,8 @@ class TrainingScenario:
         self.gun_hits = 0
         self.suppressed_events = 0
         self.evasions = 0
+        self._counter_shooter = None
+        self._counter_alert_until = -1e9
         self.tracers.clear()
         for mq in self.mannequins:
             mq.burst_left = 0
@@ -1533,19 +1541,120 @@ class TrainingScenario:
         wx, wy = self._local_to_world(mq, 0.46, -0.16)
         return (wx, wy, 1.05)
 
-    def _suppress_drone(self, drone, mq: Mannequin, sim_now: float) -> None:
-        """Drone detects incoming fire and starts evasive manoeuvring."""
-        if hasattr(drone, "is_evading") and drone.is_evading(sim_now):
+    def _assign_counter_teams(self, drones) -> Dict[int, str]:
+        """Split the live swarm into a low charge team and a high envelopment team."""
+        live = [d for d in drones if not getattr(d, "shot_down", False)]
+        if not live:
+            return {}
+        n = len(live)
+        low_target = max(1, (n + 1) // 2)
+        low: List[object] = []
+        high: List[object] = []
+        pyro: List[object] = []
+        for d in live:
+            role = getattr(d, "swarm_role", "ram")
+            if role in ("shock", "scout"):
+                high.append(d)
+            elif role == "pyro":
+                pyro.append(d)
+            else:
+                low.append(d)
+        while len(low) < low_target and pyro:
+            low.append(pyro.pop(0))
+        high.extend(pyro)
+        if n >= 2 and not high and len(low) >= 2:
+            high.append(low.pop())
+        if not low and high:
+            low.append(high.pop(0))
+        out: Dict[int, str] = {}
+        for d in low:
+            out[id(d)] = "low"
+        for d in high:
+            out[id(d)] = "high"
+        return out
+
+    def _counter_rear_point(self, mq: Mannequin) -> Tuple[float, float]:
+        """Point behind the shooter (opposite its weapon facing) for envelopment."""
+        yaw = float(getattr(mq, "yaw_rad", 0.0))
+        ux, uy = math.cos(yaw), math.sin(yaw)
+        if abs(ux) + abs(uy) < 1e-3:
+            vx = mq.x - self.objective_xy[0]
+            vy = mq.y - self.objective_xy[1]
+            n = math.hypot(vx, vy)
+            if n > 1e-3:
+                ux, uy = vx / n, vy / n
+            else:
+                ux, uy = 1.0, 0.0
+        rx = mq.x - ux * COUNTER_REAR_OFFSET_M
+        ry = mq.y - uy * COUNTER_REAR_OFFSET_M
+        x0 = float(getattr(self.maze, "x0", -1e9))
+        x1 = float(getattr(self.maze, "x1", 1e9))
+        y0 = float(getattr(self.maze, "y0", -1e9))
+        y1 = float(getattr(self.maze, "y1", 1e9))
+        return (min(max(rx, x0 + 0.2), x1 - 0.2),
+                min(max(ry, y0 + 0.2), y1 - 0.2))
+
+    def _broadcast_counterattack(self, sim_now: float, drones) -> None:
+        """Share the under-fire alert, team split and rear point with the swarm."""
+        shooter = self._counter_shooter
+        if shooter is None or sim_now >= self._counter_alert_until:
+            for d in drones:
+                active = getattr(d, "counterattack_active", None)
+                if callable(active) and active(sim_now):
+                    continue
+                if (hasattr(d, "clear_counterattack") and
+                        getattr(d, "counter_team", None) is not None):
+                    d.clear_counterattack()
             return
+        if not self.is_threat(shooter):
+            for d in drones:
+                if hasattr(d, "clear_counterattack"):
+                    d.clear_counterattack()
+            return
+        live = [d for d in drones if not getattr(d, "shot_down", False)]
+        teams = self._assign_counter_teams(live)
+        rear = self._counter_rear_point(shooter)
+        ceiling = None
+        high_alt = 2.0
+        if getattr(self.maze, "ceiling_collision_id", None) is not None:
+            wh = float(getattr(self.maze, "wall_height", 0.0))
+            if wh >= 2.0:
+                ceiling = wh
+            else:
+                high_alt = max(0.75, wh - 0.25)
+        for d in live:
+            if not hasattr(d, "alert_counterattack"):
+                continue
+            d.alert_counterattack(
+                sim_now, source_xy=(float(shooter.x), float(shooter.y)),
+                duration=COUNTER_ALERT_HOLD_S,
+                team=teams.get(id(d), "low"),
+                target_id=int(shooter.mannequin_id),
+                target_xy=(float(shooter.x), float(shooter.y)),
+                rear_xy=rear, ceiling_z=ceiling, high_alt_m=high_alt,
+                direct=False)
+
+    def _suppress_drone(self, drone, mq: Mannequin, sim_now: float) -> None:
+        """The drone detects incoming fire; it fights back instead of fleeing."""
         self.suppressed_events += 1
         if not self.evade_enabled:
             return
-        if (hasattr(drone, "trigger_evasion") and
-                drone.trigger_evasion(
-                    sim_now, source_xy=(float(mq.x), float(mq.y)))):
+        self._counter_shooter = mq
+        self._counter_alert_until = max(
+            self._counter_alert_until, sim_now + COUNTER_ALERT_HOLD_S)
+        fresh = False
+        if hasattr(drone, "alert_counterattack"):
+            fresh = drone.alert_counterattack(
+                sim_now, source_xy=(float(mq.x), float(mq.y)),
+                duration=COUNTER_ALERT_HOLD_S, direct=True)
+        elif hasattr(drone, "trigger_evasion"):
+            fresh = drone.trigger_evasion(
+                sim_now, duration=COUNTER_ALERT_HOLD_S,
+                source_xy=(float(mq.x), float(mq.y)))
+        if fresh:
             self.evasions += 1
-            print(f"[FIRE] d{drone.drone_id} detects gunfire from mannequin "
-                  f"#{mq.mannequin_id} -> EVASIVE MANOEUVRE", flush=True)
+            print(f"[FIRE] d{getattr(drone, 'drone_id', '?')} under fire from "
+                  f"#{mq.mannequin_id} -> COUNTER-ATTACK", flush=True)
 
     def _select_gun_target(self, mq: Mannequin, drones):
         best = None
@@ -1902,6 +2011,8 @@ class TrainingScenario:
             who = "robot-dog" if mq.is_robot else "mannequin"
             print(f"[FIRE] {who} #{mq.mannequin_id} opens fire on "
                   f"d{target.drone_id} at {best_dist:.1f} m", flush=True)
+            self._suppress_drone(target, mq, sim_now)
+        self._broadcast_counterattack(sim_now, drones)
 
     def _fire_shot(self, mq: Mannequin, sim_now: float, drones) -> None:
         target = next((d for d in drones if d.drone_id == mq.track_id), None)
@@ -2143,6 +2254,75 @@ class TrainingScenario:
         self.update_payload_attack(drone, mq, sim_now)
         self.update_attack_sprint(drone, mq)
 
+    def _guide_counterattack(self, drone, sim_now: float) -> bool:
+        """Counter-attack target/waypoint: shooter focus, rear route for HIGH."""
+        active = getattr(drone, "counterattack_active", None)
+        if not callable(active) or not active(sim_now):
+            return False
+        tid = getattr(drone, "counter_target_id", None)
+        mq = next((m for m in self.mannequins
+                   if m.mannequin_id == tid), None)
+        if mq is None or not self.is_threat(mq):
+            return False
+        did = int(drone.drone_id)
+        state = self._guidance.get(did)
+        if state is None:
+            state = {
+                "target_id": None, "target_cell": None,
+                "waypoints": [], "wp_index": 0, "hold_until": 0.0,
+                "cqb_tactic": "", "replan_at": -1e9,
+            }
+            self._guidance[did] = state
+        team = getattr(drone, "counter_team", None) or "low"
+        phase = getattr(drone, "counter_phase", "")
+        high_ferry = (team == "high" and phase in (
+            "idle", "", "dive", "high_climb", "high_flip",
+            "high_transit", "high_rear_flip", "high_overfly"))
+        if high_ferry:
+            rear = getattr(drone, "counter_rear_xy", None)
+            if rear is None:
+                rear = (mq.x, mq.y)
+            rr, cc = self.maze.point_to_cell(rear[0], rear[1])
+            rr = max(0, min(self.maze.rows - 1, int(rr)))
+            cc = max(0, min(self.maze.cols - 1, int(cc)))
+            goal_cell = (rr, cc)
+            chase_xy = (float(rear[0]), float(rear[1]))
+        else:
+            goal_cell = (mq.row, mq.col)
+            chase_xy = (float(mq.x), float(mq.y))
+        key = (goal_cell, -1 if high_ferry else mq.mannequin_id)
+        if (state.get("ca_key") != key or
+                sim_now >= float(state.get("ca_replan_at", -1e9))):
+            state["ca_key"] = key
+            state["ca_waypoints"] = self.fast_intercept_waypoints(
+                drone, goal_cell)
+            state["ca_wp_index"] = 0
+            state["ca_replan_at"] = sim_now + 0.25
+        idx, _hold, wp = advance_waypoints(
+            state.get("ca_waypoints") or [],
+            int(state.get("ca_wp_index", 0)),
+            drone.position, sim_now, 0.0)
+        state["ca_wp_index"] = idx
+        if wp is not None:
+            apply_waypoint(drone, wp, "intercept")
+        else:
+            drone.training_target = (chase_xy[0], chase_xy[1], 0.55)
+            drone.training_chase = True
+            try:
+                drone.training_face = None
+                drone.cqb_speed_mps = None
+            except Exception:
+                pass
+        drone.training_assess = False
+        if high_ferry:
+            drone.training_sprint = False
+            drone.payload_run = False
+            if not getattr(drone, "payload_loop_active", False):
+                self.update_payload_attack(drone, None, sim_now)
+        else:
+            self._apply_role_attack(drone, mq, sim_now, False)
+        return True
+
     def guide_drone(self, drone, sim_now: float) -> None:
         """Set ``drone.training_target`` to the next waypoint / mannequin."""
         if getattr(drone, "shot_down", False):
@@ -2162,6 +2342,8 @@ class TrainingScenario:
                 "replan_at": -1e9,
             }
             self._guidance[did] = state
+        if self._guide_counterattack(drone, sim_now):
+            return
 
         # Automatically triggered white-flag mannequin: drops its weapon when
         # the drone gets close enough to engage it.

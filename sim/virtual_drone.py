@@ -142,9 +142,24 @@ PAYLOAD_LOOP_THROTTLE = 700.0
 PAYLOAD_LOOP_INVERTED_THROTTLE = 120.0
 PAYLOAD_APPROACH_TILT_DEG = 30.0
 PAYLOAD_APPROACH_ALT_MM = 1300.0
-# Fire suppression evasion: after detecting incoming fire the drone jinks
-# (serpentine roll/pitch/yaw + altitude changes) for a few seconds.
+# Fire suppression counter-attack: when the swarm is shot at, the targeted
+# drones dive below the line of fire (bidirectional reverse thrust + braking
+# before the floor) and the swarm splits into a low ram/pyro team and a high
+# aerobatic team that passes overhead and descends from the rear.
 EVASION_DURATION_S = 2.4
+COUNTER_ALERT_HOLD_S = 3.0
+COUNTER_DIRECT_HOLD_S = 1.1
+COUNTER_DIVE_ALT_MM = 300.0
+COUNTER_DIVE_CLEARANCE_MM = 190.0
+COUNTER_DIVE_MAX_MPS = 3.6
+COUNTER_LOW_ALT_MM = 300.0
+COUNTER_LOW_POP_DIST_M = 2.2
+COUNTER_LOW_SPEED_MPS = 2.2
+COUNTER_HIGH_SPEED_MPS = 2.5
+COUNTER_HIGH_OVERFLY_ALT_M = 2.0
+COUNTER_CEILING_STANDOFF_M = 0.25
+COUNTER_MAX_RATE_DPS = 480.0
+COUNTER_HIGH_USABLE_CEILING_M = 2.0
 
 BUMPER_D0_MM = 450.0
 BUMPER_D_MIN_MM = 30.0
@@ -229,6 +244,64 @@ def qrot(q: Sequence[float], v: Sequence[float]) -> Tuple[float, float, float]:
 
 def qconj(q: Sequence[float]) -> Tuple[float, float, float, float]:
     return (-q[0], -q[1], -q[2], q[3])
+
+
+def qmul(a: Sequence[float], b: Sequence[float]) -> Tuple[float, float, float, float]:
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return (
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    )
+
+
+def q_rotvec(q: Sequence[float]) -> Tuple[float, float, float]:
+    """Shortest-angle rotation vector (axis * angle) of quaternion (x,y,z,w)."""
+    x, y, z, w = q
+    if w < 0.0:
+        x, y, z, w = -x, -y, -z, -w
+    n = math.sqrt(x * x + y * y + z * z)
+    if n < 1e-9:
+        return (0.0, 0.0, 0.0)
+    k = 2.0 * math.atan2(n, w) / n
+    return (x * k, y * k, z * k)
+
+
+def quat_from_basis(x: Sequence[float], y: Sequence[float],
+                    z: Sequence[float]) -> Tuple[float, float, float, float]:
+    """Quaternion (x,y,z,w) from orthonormal body axes in world coords."""
+    m00, m10, m20 = x[0], x[1], x[2]
+    m01, m11, m21 = y[0], y[1], y[2]
+    m02, m12, m22 = z[0], z[1], z[2]
+    trace = m00 + m11 + m22
+    if trace > 0.0:
+        s = 0.5 / math.sqrt(trace + 1.0)
+        qw = 0.25 / s
+        qx = (m21 - m12) * s
+        qy = (m02 - m20) * s
+        qz = (m10 - m01) * s
+    elif m00 > m11 and m00 > m22:
+        s = 2.0 * math.sqrt(max(1e-12, 1.0 + m00 - m11 - m22))
+        qw = (m21 - m12) / s
+        qx = 0.25 * s
+        qy = (m01 + m10) / s
+        qz = (m02 + m20) / s
+    elif m11 > m22:
+        s = 2.0 * math.sqrt(max(1e-12, 1.0 + m11 - m00 - m22))
+        qw = (m02 - m20) / s
+        qx = (m01 + m10) / s
+        qy = 0.25 * s
+        qz = (m12 + m21) / s
+    else:
+        s = 2.0 * math.sqrt(max(1e-12, 1.0 + m22 - m00 - m11))
+        qw = (m10 - m01) / s
+        qx = (m02 + m20) / s
+        qy = (m12 + m21) / s
+        qz = 0.25 * s
+    n = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw) or 1.0
+    return (qx / n, qy / n, qz / n, qw / n)
 
 
 def _default_mission_target() -> MissionTargetPacket:
@@ -433,7 +506,9 @@ class PidMixer:
             _clamp(yaw_cmd, -MAX_RATE_SETPOINT_DPS, MAX_RATE_SETPOINT_DPS),
             yaw_rate_dps, dt)
 
-        t = _clamp(throttle_cmd, MOTOR_IDLE, MOTOR_MAX)
+        reverse = throttle_cmd < 0.0
+        t = (_clamp(throttle_cmd, -float(MOTOR_MAX), 0.0) if reverse
+             else _clamp(throttle_cmd, MOTOR_IDLE, MOTOR_MAX))
         # M1 FR CW, M2 FL CCW, M3 RR CCW, M4 RL CW.
         # In this simulator pitch + means nose-up: raise the front motors.
         m1 = t - roll_out + pitch_out - yaw_out
@@ -442,10 +517,13 @@ class PidMixer:
         m4 = t + roll_out - pitch_out - yaw_out
         out: List[int] = []
         for raw in (m1, m2, m3, m4):
-            v = _clamp(raw, 0.0, float(MOTOR_MAX))
-            if v < MOTOR_IDLE:
-                v = MOTOR_IDLE
-            out.append(int(v + 0.5))
+            if reverse:
+                v = _clamp(raw, -float(MOTOR_MAX), float(MOTOR_MAX))
+            else:
+                v = _clamp(raw, 0.0, float(MOTOR_MAX))
+                if v < MOTOR_IDLE:
+                    v = MOTOR_IDLE
+            out.append(int(v + (0.5 if v >= 0.0 else -0.5)))
         return out
 
 
@@ -710,11 +788,22 @@ class VirtualDrone:
         self.payload_loop_active = False
         self.payload_loop_start = 0.0
         self.payload_loop_angle = 0.0
-        # Fire-suppression evasion state.
+        # Fire-suppression counter-attack state ("fight, not flight").
         self.evading_until = -1e9
         self.evasion_start = -1e9
         self.evasion_source: Optional[Tuple[float, float]] = None
         self.evasion_events = 0
+        self.under_fire_until = -1e9
+        self.counter_team: Optional[str] = None
+        self.counter_phase: str = "idle"
+        self.counter_target_id: Optional[int] = None
+        self.counter_target_xy: Optional[Tuple[float, float]] = None
+        self.counter_rear_xy: Optional[Tuple[float, float]] = None
+        self.counter_ceiling_z: Optional[float] = None
+        self.counter_high_alt_m: float = COUNTER_HIGH_OVERFLY_ALT_M
+        self._counter_rate_mode: bool = False
+        self._counter_rate_cmds: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+        self._counter_release_pending: bool = False
         self._now = 0.0
         self.policy_weights = None       # learned linear defense policy (3 x 10)
         self.white_flag = WhiteFlagDetection()
@@ -1627,64 +1716,497 @@ class VirtualDrone:
         throttle_cmd = self._autonomous_altitude_throttle(dt, 500.0)
         return roll_sp, pitch_sp, yaw_sp, throttle_cmd
 
-    def _evasion_guidance(self, dt: float) -> Tuple[float, float, float, float]:
-        """Weaving jink away from incoming fire: breaks the shooter's lead."""
-        t = self._now - self.evasion_start
-        seed = 0.7 * self.drone_id
-        tau2 = 2.0 * math.pi
-        alt_mm = 680.0 + 220.0 * math.tanh(
-            3.0 * math.sin(tau2 * 0.75 * t + 1.1 + seed))
-        throttle_cmd = self._autonomous_altitude_throttle(dt, alt_mm)
-        source = self.evasion_source
-        if source is not None:
-            ax = self.position[0] - float(source[0])
-            ay = self.position[1] - float(source[1])
-            n = math.hypot(ax, ay)
-            if n > 0.15:
-                ax /= n
-                ay /= n
-                # Weave ±~50° around the escape vector so the gunner's
-                # delayed lead keeps missing while the drone still clearly
-                # moves away instead of drifting in a random circle.
-                jink = (0.85 * math.sin(tau2 * 0.70 * t + seed) +
-                        0.25 * math.sin(tau2 * 1.35 * t + seed * 1.7))
-                ang = math.atan2(ay, ax) + jink
-                mx, my = math.cos(ang), math.sin(ang)
-                speed = 1.25 + 0.25 * math.tanh(
-                    3.0 * math.sin(tau2 * 0.90 * t + seed))
-                yaw_des = math.degrees(math.atan2(-my, mx))
-                yaw_err = _wrap_deg(yaw_des - self.yaw_cw_deg)
-                v_fwd = speed * (mx * self.forward[0] + my * self.forward[1])
-                v_right = -speed * (mx * self.left[0] + my * self.left[1])
-                pitch_sp = _clamp(-v_fwd * 10.0, -18.0, 18.0)
-                roll_sp = _clamp(v_right * 10.0, -24.0, 24.0)
-                yaw_sp = _clamp(yaw_err * 2.5, -90.0, 90.0)
-                return roll_sp, pitch_sp, yaw_sp, throttle_cmd
-        roll_sp = 22.0 * math.tanh(4.0 * math.sin(tau2 * 0.85 * t + seed))
-        pitch_sp = (-4.0 + 11.0 * math.tanh(
-            4.0 * math.sin(tau2 * 0.65 * t + seed * 0.7 + 1.0)))
-        yaw_sp = 70.0 * math.tanh(3.0 * math.sin(tau2 * 0.50 * t + seed + 2.0))
-        return (_clamp(roll_sp, -24.0, 24.0),
-                _clamp(pitch_sp, -18.0, 18.0),
-                _clamp(yaw_sp, -100.0, 100.0),
-                throttle_cmd)
-
-    def trigger_evasion(self, now: float,
-                        duration: float = EVASION_DURATION_S,
-                        source_xy: Optional[Tuple[float, float]] = None) -> bool:
-        """Start/refresh evasive manoeuvring after incoming fire detection."""
+    # --------------------------------------------- counter-attack under fire
+    def trigger_counterattack(self, now: float,
+                              source_xy: Optional[Tuple[float, float]] = None,
+                              *, duration: float = COUNTER_ALERT_HOLD_S,
+                              direct: bool = False) -> bool:
+        """Start/refresh the fight-back state (never a retreat from fire)."""
         fresh = now >= self.evading_until - 0.05
+        if source_xy is not None:
+            self.evasion_source = (float(source_xy[0]), float(source_xy[1]))
         if fresh:
             self.evasion_start = now
-            self.evasion_source = (
-                (float(source_xy[0]), float(source_xy[1]))
-                if source_xy is not None else None)
+            self.evasion_events += 1
+            self.counter_phase = "idle"
         self.evading_until = max(self.evading_until, now + duration)
+        if direct:
+            self.under_fire_until = max(
+                self.under_fire_until, now + COUNTER_DIRECT_HOLD_S)
         return fresh
+
+    def alert_counterattack(self, now: float,
+                            source_xy: Optional[Tuple[float, float]] = None,
+                            *, duration: float = COUNTER_ALERT_HOLD_S,
+                            team: Optional[str] = None,
+                            target_id: Optional[int] = None,
+                            target_xy: Optional[Tuple[float, float]] = None,
+                            rear_xy: Optional[Tuple[float, float]] = None,
+                            ceiling_z: Optional[float] = None,
+                            high_alt_m: Optional[float] = None,
+                            direct: bool = False) -> bool:
+        """Swarm broadcast: this drone joins the counter-attack split."""
+        fresh = self.trigger_counterattack(
+            now, source_xy=source_xy, duration=duration, direct=direct)
+        if team is not None and self.counter_team != team:
+            self.counter_team = team
+            self.counter_phase = "idle"
+        if target_id is not None:
+            self.counter_target_id = int(target_id)
+        if target_xy is not None:
+            self.counter_target_xy = (float(target_xy[0]), float(target_xy[1]))
+        if rear_xy is not None:
+            self.counter_rear_xy = (float(rear_xy[0]), float(rear_xy[1]))
+        self.counter_ceiling_z = (
+            None if ceiling_z is None else float(ceiling_z))
+        if high_alt_m is not None:
+            self.counter_high_alt_m = float(high_alt_m)
+        return fresh
+
+    def trigger_evasion(self, now: float,
+                        duration: float = COUNTER_ALERT_HOLD_S,
+                        source_xy: Optional[Tuple[float, float]] = None) -> bool:
+        """Compatibility entry point: incoming fire starts the fight-back."""
+        return self.alert_counterattack(
+            now, source_xy=source_xy, duration=duration, direct=True)
 
     def is_evading(self, now: Optional[float] = None) -> bool:
         t = self._now if now is None else now
         return t < self.evading_until
+
+    def under_fire(self, now: Optional[float] = None) -> bool:
+        t = self._now if now is None else now
+        return t < self.under_fire_until
+
+    def _counter_in_progress(self) -> bool:
+        return self.counter_phase in (
+            "dive", "low_charge", "high_climb", "high_flip",
+            "high_transit", "high_rear_flip", "high_descend",
+            "high_overfly")
+
+    def counterattack_active(self, now: Optional[float] = None) -> bool:
+        t = self._now if now is None else now
+        return t < self.evading_until or self._counter_in_progress()
+
+    def clear_counterattack(self) -> None:
+        """Drop the fight-back state and return to normal guidance."""
+        if (self.counter_phase in ("high_flip", "high_transit",
+                                   "high_rear_flip")
+                and float(self.up[2]) < 0.6):
+            # Finish the roll back upright before releasing the controls.
+            self.counter_phase = "high_rear_flip"
+            self._counter_release_pending = True
+            return
+        self.evading_until = -1e9
+        self.under_fire_until = -1e9
+        self.counter_team = None
+        self.counter_phase = "idle"
+        self.counter_target_id = None
+        self.counter_target_xy = None
+        self.counter_rear_xy = None
+        self.counter_ceiling_z = None
+        self._counter_rate_mode = False
+        self._counter_rate_cmds = (0.0, 0.0, 0.0)
+        self._counter_release_pending = False
+
+    def _thrust_throttle_for_az(self, a_z_world: float,
+                                reverse_frac: float = 1.0) -> float:
+        """Collective throttle for a desired world-Z acceleration.
+
+        The motor model is bidirectional, so a negative value is reverse
+        thrust.  When the airframe is inverted, the required upward force
+        naturally maps to a negative (reverse) throttle.
+        """
+        weather_f = (self.weather.thrust_factor()
+                     if self.weather is not None else 1.0)
+        mass = max(0.05, self.effective_mass())
+        up_z = float(self.up[2])
+        if abs(up_z) < 0.25:
+            up_z = 0.25 if up_z >= 0.0 else -0.25
+        max_total = max(0.1, self.max_total_thrust * weather_f)
+        q = mass * (a_z_world + 9.81) * 1000.0 / (max_total * up_z)
+        if q >= 0.0:
+            return _clamp(q, float(MOTOR_IDLE), float(MOTOR_MAX))
+        return _clamp(q, -float(MOTOR_MAX) * max(0.0, reverse_frac), 0.0)
+
+    def _steer_upright_xy(self, tx: float, ty: float, speed_mps: float,
+                          weave_angle: float = 0.0
+                          ) -> Tuple[float, float, float]:
+        """Upright horizontal pursuit -> (roll, pitch, yaw) setpoints."""
+        pos = self.position
+        vel = self.velocity
+        dx = float(tx) - pos[0]
+        dy = float(ty) - pos[1]
+        dist = math.hypot(dx, dy)
+        if dist > 1e-4:
+            ux, uy = dx / dist, dy / dist
+        else:
+            ux = uy = 0.0
+        if weave_angle:
+            ca, sa = math.cos(weave_angle), math.sin(weave_angle)
+            ux, uy = ux * ca - uy * sa, ux * sa + uy * ca
+        scale = min(1.0, max(0.25, dist / 0.8))
+        spd = speed_mps * scale
+        vx_des = ux * spd
+        vy_des = uy * spd
+        ex = vx_des - vel[0]
+        ey = vy_des - vel[1]
+        fwd, left = self.forward, self.left
+        e_fwd = ex * fwd[0] + ey * fwd[1]
+        e_right = -(ex * left[0] + ey * left[1])
+        pitch_sp = _clamp(-e_fwd * 10.0, -34.0, 34.0)
+        roll_sp = _clamp(e_right * 10.0, -34.0, 34.0)
+        yaw_des = math.degrees(math.atan2(-dy, dx))
+        yaw_err = _wrap_deg(yaw_des - self.yaw_cw_deg)
+        yaw_sp = _clamp(yaw_err * 3.2, -150.0, 150.0)
+        return roll_sp, pitch_sp, yaw_sp
+
+    def _counter_altitude_throttle_z(self, z_target_m: float,
+                                     reverse_frac: float = 1.0) -> float:
+        z = float(self.position[2])
+        vz = float(self.velocity[2])
+        a_z = _clamp(8.0 * (z_target_m - z) - 4.0 * vz, -12.0, 14.0)
+        return self._thrust_throttle_for_az(a_z, reverse_frac)
+
+    def _quat_attitude_rate_cmds(self, fwd_h: Sequence[float],
+                                 up_des: Sequence[float],
+                                 kp: float = 6.0
+                                 ) -> Tuple[float, float, float]:
+        """Body-rate commands (mixer convention) toward a desired attitude."""
+        ux, uy, uz = (float(up_des[0]), float(up_des[1]), float(up_des[2]))
+        n = math.sqrt(ux * ux + uy * uy + uz * uz)
+        if n < 1e-6:
+            ux, uy, uz = 0.0, 0.0, 1.0
+        else:
+            ux, uy, uz = ux / n, uy / n, uz / n
+        z = (ux, uy, uz)
+        fx, fy, fz = float(fwd_h[0]), float(fwd_h[1]), 0.0
+        dot = fx * z[0] + fy * z[1] + fz * z[2]
+        x = (fx - dot * z[0], fy - dot * z[1], fz - dot * z[2])
+        xn = math.sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2])
+        if xn < 1e-5:
+            # Any vector perpendicular to z works as a fallback heading.
+            if abs(z[2]) < 0.9:
+                x = (z[1], -z[0], 0.0)
+            else:
+                x = (1.0, 0.0, 0.0)
+            dot = x[0] * z[0] + x[1] * z[1] + x[2] * z[2]
+            x = (x[0] - dot * z[0], x[1] - dot * z[1], x[2] - dot * z[2])
+            xn = math.sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]) or 1.0
+        x = (x[0] / xn, x[1] / xn, x[2] / xn)
+        y = (z[1] * x[2] - z[2] * x[1],
+             z[2] * x[0] - z[0] * x[2],
+             z[0] * x[1] - z[1] * x[0])
+        q_des = quat_from_basis(x, y, z)
+        q_cur = tuple(self.orientation)
+        q_err = qmul(q_des, qconj(q_cur))
+        rotvec_w = q_rotvec(q_err)
+        omega_w = (kp * rotvec_w[0], kp * rotvec_w[1], kp * rotvec_w[2])
+        omega_b = qrot(qconj(q_cur), omega_w)
+        roll_cmd = math.degrees(omega_b[0])
+        pitch_cmd = -math.degrees(omega_b[1])
+        yaw_cmd = -math.degrees(omega_b[2])
+        return (_clamp(roll_cmd, -COUNTER_MAX_RATE_DPS, COUNTER_MAX_RATE_DPS),
+                _clamp(pitch_cmd, -COUNTER_MAX_RATE_DPS, COUNTER_MAX_RATE_DPS),
+                _clamp(yaw_cmd, -MAX_RATE_SETPOINT_DPS, MAX_RATE_SETPOINT_DPS))
+
+    def _counter_quat_flight(self, dt: float, tx: float, ty: float,
+                             z_target_m: float, *, inverted: bool,
+                             speed_mps: float) -> float:
+        """Attitude/collective command for the aerobatic ceiling lane.
+
+        Builds the desired thrust vector from horizontal velocity PD and
+        vertical altitude PD, then tracks the resulting attitude in rate mode
+        (needed because level flight is 180 deg rolled).
+        """
+        t = self._now - self.evasion_start
+        seed = 0.9 * self.drone_id + 1.3
+        tau2 = 2.0 * math.pi
+        pos = self.position
+        vel = self.velocity
+        dx = float(tx) - pos[0]
+        dy = float(ty) - pos[1]
+        dist = math.hypot(dx, dy)
+        if dist > 1e-4:
+            ux, uy = dx / dist, dy / dist
+        else:
+            ux = uy = 0.0
+        jink = (0.55 * math.sin(tau2 * 1.45 * t + seed) +
+                0.25 * math.sin(tau2 * 2.60 * t + seed * 0.8))
+        ca, sa = math.cos(jink), math.sin(jink)
+        ux2, uy2 = ux * ca - uy * sa, ux * sa + uy * ca
+        scale = min(1.0, max(0.30, dist / 0.8)) if dist > 0.0 else 0.0
+        spd = speed_mps * scale
+        vx_des = ux2 * spd
+        vy_des = uy2 * spd
+        ax = _clamp(5.0 * (vx_des - vel[0]), -6.0, 6.0)
+        ay = _clamp(5.0 * (vy_des - vel[1]), -6.0, 6.0)
+        az = _clamp(7.0 * (z_target_m - pos[2]) - 3.5 * vel[2], -8.0, 9.0)
+        fx, fy, fz = ax, ay, az + 9.81
+        mag = math.sqrt(fx * fx + fy * fy + fz * fz) or 1.0
+        tdir = (fx / mag, fy / mag, fz / mag)
+        if inverted:
+            up_des = (-tdir[0], -tdir[1], -tdir[2])
+        else:
+            up_des = tdir
+        if dist > 0.15:
+            fwd_h = (ux, uy, 0.0)
+        else:
+            fh = (self.forward[0], self.forward[1], 0.0)
+            if math.hypot(fh[0], fh[1]) < 1e-3:
+                fh = (1.0, 0.0, 0.0)
+            fwd_h = fh
+        rr, pr, yr = self._quat_attitude_rate_cmds(fwd_h, up_des)
+        self._counter_rate_mode = True
+        self._counter_rate_cmds = (rr, pr, yr)
+        return self._thrust_throttle_for_az(az, reverse_frac=1.0)
+
+    def _counter_dive_guidance(self, dt: float, tx: float, ty: float
+                               ) -> Tuple[float, float, float, float]:
+        """Reverse-thrust dive below the line of fire with a brake to the floor."""
+        down_mm = self.tof_mm[SWARM_TOF_DOWN]
+        down_m = (float(down_mm) / 1000.0
+                  if down_mm != SWARM_TOF_NONE else None)
+        height = down_m if down_m is not None else float(self.position[2])
+        t = self._now - self.evasion_start
+        seed = 0.9 * self.drone_id
+        tau2 = 2.0 * math.pi
+        spread = (((self.drone_id - 1) % 5) - 2) * 0.10
+        weave = spread + 0.30 * math.sin(tau2 * 1.5 * t + seed)
+        roll_sp, pitch_sp, yaw_sp = self._steer_upright_xy(
+            tx, ty, 1.8, weave)
+        target_m = COUNTER_DIVE_ALT_MM / 1000.0
+        clear_m = COUNTER_DIVE_CLEARANCE_MM / 1000.0
+        weather_f = (self.weather.thrust_factor()
+                     if self.weather is not None else 1.0)
+        mass = max(0.05, self.effective_mass())
+        a_brake = max(1.0, self.max_total_thrust * weather_f / mass - 9.81)
+        h_to_target = max(0.0, height - target_m)
+        v_limit = min(
+            COUNTER_DIVE_MAX_MPS,
+            math.sqrt(max(0.0, 2.0 * a_brake * 0.85 * h_to_target)))
+        if down_m is None:
+            reverse_frac = 1.0
+            v_des = -COUNTER_DIVE_MAX_MPS
+        else:
+            reverse_frac = 1.0 if height >= 0.85 else 0.60
+            if h_to_target > 0.03:
+                v_des = -v_limit
+            else:
+                v_des = _clamp((target_m - height) * 6.0, -2.0, 2.0)
+        a_z = _clamp(9.0 * (v_des - float(self.velocity[2])), -22.0, 14.0)
+        if down_m is not None and down_m <= clear_m:
+            throttle = float(MOTOR_MAX)
+        else:
+            throttle = self._thrust_throttle_for_az(a_z, reverse_frac)
+        self.counter_phase = "dive"
+        return roll_sp, pitch_sp, yaw_sp, throttle
+
+    def _counter_low_guidance(self, dt: float, tx: float, ty: float
+                              ) -> Tuple[float, float, float, float]:
+        """Floor-skimming charge with an aerobatic weave and a final pop-up."""
+        t = self._now - self.evasion_start
+        seed = 0.9 * self.drone_id + 0.4
+        tau2 = 2.0 * math.pi
+        attacker = self.counter_target_xy or self.evasion_source
+        if attacker is not None:
+            dist_att = math.hypot(attacker[0] - self.position[0],
+                                  attacker[1] - self.position[1])
+        else:
+            dist_att = math.hypot(float(tx) - self.position[0],
+                                  float(ty) - self.position[1])
+        weave = (0.40 * math.sin(tau2 * 1.6 * t + seed) +
+                 0.18 * math.sin(tau2 * 2.7 * t + seed * 1.7))
+        roll_sp, pitch_sp, yaw_sp = self._steer_upright_xy(
+            tx, ty, COUNTER_LOW_SPEED_MPS, weave)
+        roll_sp = _clamp(
+            roll_sp + 12.0 * math.sin(tau2 * 2.1 * t + seed), -40.0, 40.0)
+        low_m = COUNTER_LOW_ALT_MM / 1000.0
+        z_target_m = low_m
+        if dist_att <= COUNTER_LOW_POP_DIST_M:
+            frac = 1.0 - max(0.0, dist_att) / COUNTER_LOW_POP_DIST_M
+            z_target_m = low_m + frac * (0.65 - low_m)
+        throttle = self._counter_altitude_throttle_z(z_target_m, 1.0)
+        down = self.tof_mm[SWARM_TOF_DOWN]
+        if down != SWARM_TOF_NONE and down < COUNTER_DIVE_CLEARANCE_MM:
+            throttle = float(MOTOR_MAX)
+        self.counter_phase = "low_charge"
+        return roll_sp, pitch_sp, yaw_sp, throttle
+
+    def _counter_high_descend(self, dt: float, tx: float, ty: float
+                              ) -> Tuple[float, float, float, float]:
+        self._counter_rate_mode = False
+        t = self._now - self.evasion_start
+        seed = 0.9 * self.drone_id + 2.1
+        tau2 = 2.0 * math.pi
+        if self.position[2] <= 0.85:
+            self.counter_phase = "high_attack"
+        else:
+            self.counter_phase = "high_descend"
+        weave = 0.35 * math.sin(tau2 * 2.0 * t + seed)
+        roll_sp, pitch_sp, yaw_sp = self._steer_upright_xy(
+            tx, ty, COUNTER_HIGH_SPEED_MPS, weave)
+        roll_sp = _clamp(
+            roll_sp + 18.0 * math.sin(tau2 * 2.4 * t + seed), -40.0, 40.0)
+        z_target_m = 0.60
+        h = float(self.position[2]) - z_target_m
+        if h > 0.20:
+            v_des = -min(
+                COUNTER_DIVE_MAX_MPS,
+                math.sqrt(max(0.0, 2.0 * 9.81 * 0.85 * h)))
+            a_z = _clamp(9.0 * (v_des - float(self.velocity[2])),
+                         -22.0, 14.0)
+            throttle = self._thrust_throttle_for_az(a_z, 0.60)
+        else:
+            throttle = self._counter_altitude_throttle_z(z_target_m, 1.0)
+        if float(self.position[2]) < 0.35:
+            throttle = float(MOTOR_MAX)
+        return roll_sp, pitch_sp, yaw_sp, throttle
+
+    def _counter_high_guidance(self, dt: float, tx: float, ty: float
+                               ) -> Tuple[float, float, float, float]:
+        self._counter_rate_mode = False
+        t = self._now - self.evasion_start
+        seed = 0.9 * self.drone_id + 2.1
+        tau2 = 2.0 * math.pi
+        ceiling = self.counter_ceiling_z
+        phase = self.counter_phase
+        if ceiling is None:
+            # No usable ceiling (outdoor / very low ceiling): high aerobatic
+            # overfly and rear descent.
+            alt = max(0.80, float(self.counter_high_alt_m))
+            if phase in ("idle", "", "dive", "high_overfly"):
+                self.counter_phase = "high_overfly"
+                weave = 0.55 * math.sin(tau2 * 1.5 * t + seed)
+                roll_sp, pitch_sp, yaw_sp = self._steer_upright_xy(
+                    tx, ty, COUNTER_HIGH_SPEED_MPS, weave)
+                # Mandatory aerobatics: barrel-roll weave + pitch jinks.
+                roll_sp = _clamp(
+                    roll_sp + 34.0 * math.sin(tau2 * 1.8 * t + seed * 1.3),
+                    -55.0, 55.0)
+                pitch_sp = _clamp(
+                    pitch_sp + 9.0 * math.sin(tau2 * 2.6 * t + seed * 0.7),
+                    -38.0, 38.0)
+                throttle = self._counter_altitude_throttle_z(alt, 1.0)
+                rear = self.counter_rear_xy
+                if (rear is not None and
+                        math.hypot(self.position[0] - rear[0],
+                                   self.position[1] - rear[1]) < 0.80
+                        and float(self.position[2]) > 0.55):
+                    self.counter_phase = "high_descend"
+                    return self._counter_high_descend(dt, tx, ty)
+                return roll_sp, pitch_sp, yaw_sp, throttle
+            if phase in ("high_descend", "high_attack"):
+                return self._counter_high_descend(dt, tx, ty)
+            self.counter_phase = "high_overfly"
+            return self._counter_high_guidance(dt, tx, ty)
+
+        hold_z = max(0.55, float(ceiling) - COUNTER_CEILING_STANDOFF_M)
+        preflip_z = max(0.55, float(ceiling) - 0.55)
+        if phase in ("idle", "", "dive", "high_overfly"):
+            phase = "high_climb"
+            self.counter_phase = phase
+        if phase == "high_climb":
+            weave = 0.45 * math.sin(tau2 * 1.5 * t + seed)
+            roll_sp, pitch_sp, yaw_sp = self._steer_upright_xy(
+                tx, ty, COUNTER_HIGH_SPEED_MPS, weave)
+            roll_sp = _clamp(
+                roll_sp + 24.0 * math.sin(tau2 * 1.9 * t + seed * 1.3),
+                -42.0, 42.0)
+            pitch_sp = _clamp(
+                pitch_sp + 6.0 * math.sin(tau2 * 2.3 * t + seed * 0.7),
+                -36.0, 36.0)
+            throttle = self._counter_altitude_throttle_z(preflip_z, 1.0)
+            if (float(self.position[2]) >= preflip_z - 0.05 and
+                    float(self.velocity[2]) >= -0.4):
+                self.counter_phase = "high_flip"
+            return roll_sp, pitch_sp, yaw_sp, throttle
+        if phase in ("high_flip", "high_transit", "high_rear_flip"):
+            inverted = phase != "high_rear_flip"
+            if phase == "high_flip" and float(self.up[2]) <= -0.70:
+                self.counter_phase = "high_transit"
+                phase = "high_transit"
+            if phase == "high_transit":
+                rear = self.counter_rear_xy
+                if (rear is not None and
+                        math.hypot(self.position[0] - rear[0],
+                                   self.position[1] - rear[1]) < 0.80):
+                    self.counter_phase = "high_rear_flip"
+                    phase = "high_rear_flip"
+                    inverted = False
+            if phase == "high_rear_flip" and float(self.up[2]) >= 0.70:
+                self.counter_phase = "high_descend"
+                if getattr(self, "_counter_release_pending", False):
+                    self.clear_counterattack()
+                    return (0.0, 0.0, 0.0,
+                            self._counter_altitude_throttle_z(0.75, 1.0))
+                return self._counter_high_descend(dt, tx, ty)
+            z_target = hold_z
+            if phase == "high_transit":
+                z_target += 0.04 * math.sin(tau2 * 1.7 * t + seed)
+            throttle = self._counter_quat_flight(
+                dt, tx, ty, z_target, inverted=inverted,
+                speed_mps=COUNTER_HIGH_SPEED_MPS)
+            return 0.0, 0.0, 0.0, throttle
+        if phase in ("high_descend", "high_attack"):
+            return self._counter_high_descend(dt, tx, ty)
+        self.counter_phase = "high_climb"
+        return self._counter_high_guidance(dt, tx, ty)
+
+    def _counter_by_role(self) -> str:
+        if self.swarm_role in ("ram", "pyro"):
+            return "low"
+        return "high"
+
+    def _counter_should_fall_through(self) -> bool:
+        phase = self.counter_phase
+        if phase in ("low_attack", "high_attack"):
+            return True
+        team = self.counter_team or self._counter_by_role()
+        if team == "low":
+            return bool(self.training_sprint or self.payload_run or
+                        self.payload_loop_active)
+        return False
+
+    def _counterattack_guidance(self, dt: float,
+                                target: Optional[Sequence[float]] = None
+                                ) -> Tuple[float, float, float, float]:
+        """Fight back under fire: dive, split, charge / ceiling envelopment."""
+        self._counter_rate_mode = False
+        pos = self.position
+        tx = ty = None
+        if target is not None:
+            try:
+                tx, ty = float(target[0]), float(target[1])
+            except Exception:
+                tx = ty = None
+        if tx is None:
+            ref = self.counter_target_xy or self.evasion_source
+            if ref is not None:
+                tx, ty = float(ref[0]), float(ref[1])
+        if tx is None:
+            tx, ty = float(pos[0]), float(pos[1])
+        team = self.counter_team or self._counter_by_role()
+        phase = self.counter_phase
+        # Phase A: targeted drones drop under the line of fire first.
+        if (self.under_fire() and float(self.up[2]) > 0.25 and
+                phase in ("idle", "", "dive", "brake") and
+                float(pos[2]) > COUNTER_DIVE_ALT_MM / 1000.0 + 0.06):
+            return self._counter_dive_guidance(dt, tx, ty)
+        if phase in ("idle", "", "dive", "brake"):
+            if team == "low":
+                self.counter_phase = "low_charge"
+            elif self.counter_ceiling_z is not None:
+                self.counter_phase = "high_climb"
+            else:
+                self.counter_phase = "high_overfly"
+        if team == "low":
+            return self._counter_low_guidance(dt, tx, ty)
+        return self._counter_high_guidance(dt, tx, ty)
+
+    def _evasion_guidance(self, dt: float) -> Tuple[float, float, float, float]:
+        """Backward-compatible wrapper: incoming fire now starts a counter-attack."""
+        return self._counterattack_guidance(dt, None)
 
     def _return_home_guidance(self, dt: float) -> Tuple[float, float, float, float]:
         """Autopilot to the charge dock pad (defaults to launch/home position)."""
@@ -1728,8 +2250,13 @@ class VirtualDrone:
         """Velocity/waypoint autopilot used by the mannequin training scenario."""
         if self.policy_guidance_fn is not None:
             return self.policy_guidance_fn(self, dt, target)
-        if self._now < self.evading_until:
-            return self._evasion_guidance(dt)
+        self._counter_rate_mode = False
+        if self.counterattack_active():
+            if self._counter_should_fall_through():
+                if self.counter_phase == "low_charge":
+                    self.counter_phase = "low_attack"
+            else:
+                return self._counterattack_guidance(dt, target)
         if self._now < self.collision_recover_until:
             throttle_cmd = self._autonomous_altitude_throttle(dt, 500.0)
             return 0.0, 0.0, 0.0, throttle_cmd
@@ -2055,10 +2582,14 @@ class VirtualDrone:
                     det = self.detection
                     det_fresh = det.found and (now - det.timestamp) <= 0.9
                     training_waypoint = self.training_target
-                    if training_waypoint is not None:
+                    if (training_waypoint is not None or
+                            self.counterattack_active()):
                         self.local_guidance = True
+                        target_wp = (training_waypoint
+                                     if training_waypoint is not None else
+                                     (self.position[0], self.position[1], 0.55))
                         roll_sp, pitch_sp, yaw_sp, throttle_cmd = self._training_guidance(
-                            dt, training_waypoint)
+                            dt, target_wp)
                     elif det_fresh:
                         self.local_guidance = True
                         target_flag = True
@@ -2095,7 +2626,8 @@ class VirtualDrone:
                             if abs(diff) > 12.0:
                                 yaw_sp = _clamp(diff * 1.5, -55.0, 55.0)
                     roll_sp, pitch_sp = add_bumper(True, roll_sp, pitch_sp)
-                    if floor_guard and throttle_cmd < FLOOR_GUARD_THROTTLE:
+                    if (floor_guard and throttle_cmd < FLOOR_GUARD_THROTTLE and
+                            float(self.up[2]) > 0.3):
                         throttle_cmd = FLOOR_GUARD_THROTTLE
                     roll_sp, pitch_sp = self._apply_neighbor_avoidance(
                         radio, now, True, roll_sp, pitch_sp,
@@ -2103,16 +2635,25 @@ class VirtualDrone:
                     self.active_throttle = throttle_cmd
                     sprint = (self.training_sprint and not self.training_assess and
                               (not self.payload_installed or self.payload_released))
-                    motors_target = self.mixer.update(
-                        dt, True, True, throttle_cmd, roll_sp, pitch_sp, yaw_sp,
-                        self.roll_deg, self.pitch_deg, self.roll_rate_dps,
-                        self.pitch_rate_dps, self.yaw_rate_dps,
-                        pitch_limit=max(
-                            ATTACK_SPRINT_ANGLE_DEG if sprint else
-                            MAX_ANGLE_SETPOINT_DEG,
-                            self.angle_limit_deg),
-                        roll_limit=max(MAX_ANGLE_SETPOINT_DEG,
-                                       self.angle_limit_deg))
+                    if self._counter_rate_mode:
+                        rr, pr, yr = self._counter_rate_cmds
+                        motors_target = self.mixer.update(
+                            dt, True, False, throttle_cmd, rr, pr, yr,
+                            self.roll_deg, self.pitch_deg,
+                            self.roll_rate_dps, self.pitch_rate_dps,
+                            self.yaw_rate_dps,
+                            rate_limit=COUNTER_MAX_RATE_DPS)
+                    else:
+                        motors_target = self.mixer.update(
+                            dt, True, True, throttle_cmd, roll_sp, pitch_sp, yaw_sp,
+                            self.roll_deg, self.pitch_deg, self.roll_rate_dps,
+                            self.pitch_rate_dps, self.yaw_rate_dps,
+                            pitch_limit=max(
+                                ATTACK_SPRINT_ANGLE_DEG if sprint else
+                                MAX_ANGLE_SETPOINT_DEG,
+                                self.angle_limit_deg),
+                            roll_limit=max(MAX_ANGLE_SETPOINT_DEG,
+                                           self.angle_limit_deg))
 
         elif self.state == SWARM_STATE_RETURN_TO_CHARGE:
             motors_active = True
@@ -2317,9 +2858,11 @@ class VirtualDrone:
             self.mixer.reset()
 
         # ------------------------------------------------ rigid-body forces
-        # Fixed propulsion hardware: motor 0..1000 maps to 0..max_total_thrust/4.
+        # Bidirectional propulsion: signed motor commands map to signed thrust
+        # (negative = reverse thrust, used for the counter-attack dive / inverted
+        # ceiling hold).
         motor_thrust = self.max_total_thrust / 4000.0
-        thrusts = [motor_thrust * max(0.0, self.motors_actual[i])
+        thrusts = [motor_thrust * self.motors_actual[i]
                    for i in range(MOTOR_COUNT)]
         total_thrust = sum(thrusts) * self.weather.thrust_factor()
         up = self.up
@@ -2575,6 +3118,17 @@ class VirtualDrone:
         self.evasion_start = -1e9
         self.evasion_source: Optional[Tuple[float, float]] = None
         self.evasion_events = 0
+        self.under_fire_until = -1e9
+        self.counter_team = None
+        self.counter_phase = "idle"
+        self.counter_target_id = None
+        self.counter_target_xy = None
+        self.counter_rear_xy = None
+        self.counter_ceiling_z = None
+        self.counter_high_alt_m = COUNTER_HIGH_OVERFLY_ALT_M
+        self._counter_rate_mode = False
+        self._counter_rate_cmds = (0.0, 0.0, 0.0)
+        self._counter_release_pending = False
         self.shot_down = False
         self.hull_hp = DRONE_HULL_HP
         self.damage_events = 0

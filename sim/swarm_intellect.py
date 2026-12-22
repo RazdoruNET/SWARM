@@ -1209,6 +1209,15 @@ class SwarmMind:
 
             mqid = assignment.get(did)
             mq = self._mq_by_id.get(mqid) if mqid is not None else None
+            ca_active = False
+            active_fn = getattr(drone, "counterattack_active", None)
+            if callable(active_fn):
+                ca_active = bool(active_fn(now))
+            if ca_active:
+                ctid = getattr(drone, "counter_target_id", None)
+                cmq = self._mq_by_id.get(ctid) if ctid is not None else None
+                if cmq is not None and self.scenario.is_threat(cmq):
+                    mq = cmq
             target_available = mq is not None and (
                 self.scenario.is_threat(mq) or
                 (mq.surrendered and not mq.recognized))
@@ -1242,7 +1251,18 @@ class SwarmMind:
                     drone.training_assess = False
                     drone.autonomous_role = SWARM_ROLE_AUTONOMOUS_TRACK
                     self.mode[did] = "EVADE" if evading else "ENGAGE"
-                    cell = self._clamp_cell(self.maze.point_to_cell(mq.x, mq.y))
+                    goal_xy = (mq.x, mq.y)
+                    team = getattr(drone, "counter_team", None)
+                    phase = getattr(drone, "counter_phase", "")
+                    if (ca_active and team == "high" and
+                            phase in ("idle", "", "dive", "high_climb",
+                                      "high_flip", "high_transit",
+                                      "high_rear_flip", "high_overfly")):
+                        rear = getattr(drone, "counter_rear_xy", None)
+                        if rear is not None:
+                            goal_xy = (rear[0], rear[1])
+                    cell = self._clamp_cell(
+                        self.maze.point_to_cell(goal_xy[0], goal_xy[1]))
                     self._navigate(did, drone, cell, mq, now, allow_chase=True)
                     continue
                 # Threat neutralised permanently (recognised white flag / down).
