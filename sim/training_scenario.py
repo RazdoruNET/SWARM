@@ -81,7 +81,7 @@ TRACER_LIFE_S = 0.16
 STAGGER_TIME_S = 0.9
 STAGGER_SPEED_MPS = 1.9
 STAGGER_DECEL_MPS2 = 2.2
-SHOCK_RANGE_M = 1.6
+SHOCK_RANGE_M = 3.5
 SHOCK_STUN_S = 1.7
 SHOCK_COOLDOWN_S = 1.5
 FLASH_RANGE_M = 7.0
@@ -95,22 +95,32 @@ SMOKE_RANGE_M = 9.5
 SMOKE_RADIUS_M = 3.8
 SMOKE_DURATION_S = 6.0
 SMOKE_COOLDOWN_S = 10.0
-DRONE_GUN_DAMAGE = 25.0
+DRONE_GUN_DAMAGE = 15.0
 # Hybrid electromagnetic accelerator drone: 15-shot magazine, then recharge.
-EMAG_AMMO_MAX = 15
+COILGUN_AMMO_MAX = 3
+COILGUN_HITS_PER_SHOT = 5  # hypervelocity coilgun round counts as 5 hits
+TASER_HITS_PER_ZAP = 3
+PYRO_HITS_PER_ENEMY = 3
+EMAG_AMMO_MAX = COILGUN_AMMO_MAX
 EMAG_RANGE_M = 14.0
 EMAG_COOLDOWN_S = 0.30
-EMAG_RECHARGE_S = 6.0
 EMAG_STANDOFF_M = 4.2
 EMAG_TRACER_LIFE_S = 0.14
 EMAG_PROJECTILE_SPEED_MPS = 22.0
+COILGUN_KAMIKAZE_DIST_M = 2.0
+TASER_CHARGES = 15
+# Forward base / armory: payloads are picked up only by landing on the pad.
+BASE_RADIUS_M = 0.60
+BASE_PICKUP_ALT_M = 0.42
+BASE_OPEN_DELAY_S = 0.15
+BASE_STOCK_ORDER = ("coilgun", "taser", "pyro", "pyro", "pyro")
 # Enemy morale/durability: humans run after 4-5 drone hits, robot dogs are
 # destroyed after 9-10 hits.
 ENEMY_FLEE_HITS_MIN = 4
 ENEMY_FLEE_HITS_MAX = 5
 ENEMY_KILL_HITS_MIN = 9
 ENEMY_KILL_HITS_MAX = 10
-ROBOT_DOG_DAMAGE = 20.0
+ROBOT_DOG_DAMAGE = 12.0
 ROBOT_DOG_BURST_SHOTS = 6
 ROBOT_DOG_BURST_COOLDOWN_S = 1.1
 ROBOT_DOG_BLIND_SCALE = 0.75
@@ -246,6 +256,11 @@ class TrainingScenario:
         self.emag_shots = 0
         self.emag_hits = 0
         self.emag_recharges = 0
+        self.taser_hits = 0
+        self.taser_zaps = 0
+        self.payload_pickups = 0
+        self.payload_lost = 0
+        self.kamikaze_rams = 0
         self.emag_tracers: List[Tuple[Tuple[float, float, float],
                                       Tuple[float, float, float], float]] = []
         self.enemies_dead = 0
@@ -409,6 +424,21 @@ class TrainingScenario:
 
         if self.assault:
             self._create_objective_marker()
+        self.base_xy = tuple(self.objective_xy)
+        self.base_radius_m = BASE_RADIUS_M
+        self.base_open_time = BASE_OPEN_DELAY_S
+        self.base_body_ids: List[int] = []
+        self.payload_stock: List[Dict[str, object]] = []
+        for kind in BASE_STOCK_ORDER:
+            if kind == "coilgun":
+                self.payload_stock.append(
+                    {"kind": "coilgun", "ammo": COILGUN_AMMO_MAX})
+            elif kind == "taser":
+                self.payload_stock.append(
+                    {"kind": "taser", "charges": TASER_CHARGES})
+            else:
+                self.payload_stock.append({"kind": "pyro"})
+        self._create_base_marker()
         if self.shooter_count > 0:
             armed = [m for m in self.mannequins if m.armed and not m.is_robot]
             for mq in armed[:self.shooter_count]:
@@ -482,6 +512,37 @@ class TrainingScenario:
             p.getQuaternionFromEuler((0.0, 0.0, mq.yaw_rad)),
             physicsClientId=self.client)
         self._sync_accessories(mq)
+
+    def _create_base_marker(self) -> None:
+        """Visible loadout pad at the launch/defended core."""
+        bx, by = self.base_xy
+        try:
+            pad = p.createVisualShape(
+                p.GEOM_CYLINDER, radius=0.42, length=0.035,
+                rgbaColor=(0.12, 0.72, 0.42, 1.0),
+                physicsClientId=self.client)
+            body = p.createMultiBody(
+                baseMass=0.0, baseCollisionShapeIndex=-1,
+                baseVisualShapeIndex=pad, basePosition=[bx, by, 0.025],
+                physicsClientId=self.client)
+            self.base_body_ids.append(body)
+            for i, kind in enumerate(("coilgun", "taser", "pyro")):
+                ang = 2.0 * math.pi * i / 3.0
+                col = ((0.75, 0.45, 0.95, 1.0) if kind == "coilgun"
+                       else (0.25, 0.80, 0.95, 1.0) if kind == "taser"
+                       else (0.95, 0.35, 0.12, 1.0))
+                vis = p.createVisualShape(
+                    p.GEOM_BOX, halfExtents=(0.09, 0.09, 0.07),
+                    rgbaColor=list(col), physicsClientId=self.client)
+                crate = p.createMultiBody(
+                    baseMass=0.0, baseCollisionShapeIndex=-1,
+                    baseVisualShapeIndex=vis,
+                    basePosition=[bx + 0.30 * math.cos(ang),
+                                  by + 0.30 * math.sin(ang), 0.09],
+                    physicsClientId=self.client)
+                self.base_body_ids.append(crate)
+        except Exception:
+            pass
 
     def _create_objective_marker(self) -> None:
         """Create the defended mothership node at the objective cell."""
@@ -1412,6 +1473,18 @@ class TrainingScenario:
         return bool(mq.armed and not mq.surrendered and not mq.down and
                     not mq.dead and not mq.fleeing and not mq.escaped)
 
+    @staticmethod
+    def is_neutralized(mq: Mannequin) -> bool:
+        """Permanently out of the fight (dead, routed, escaped or surrendered)."""
+        return bool(mq.dead or mq.fleeing or mq.escaped or mq.surrendered)
+
+    def adversaries_left(self) -> int:
+        return sum(1 for m in self.mannequins
+                   if m.armed and not self.is_neutralized(m))
+
+    def has_adversaries(self) -> bool:
+        return self.adversaries_left() > 0
+
     def surrender_mannequin(self, mq: Mannequin, sim_now: float,
                             reason: str = "manual") -> bool:
         if mq.is_robot or not self.is_threat(mq):
@@ -2329,17 +2402,22 @@ class TrainingScenario:
                 continue
             if math.hypot(point[0] - mq.x, point[1] - mq.y) <= PYRO_BLAST_RADIUS_M:
                 hit_count += 1
-                self._register_hit(drone, mq, sim_now, 0.0, 0.0, source="PYRO")
+                for _ in range(max(1, int(PYRO_HITS_PER_ENEMY))):
+                    if not self.is_threat(mq):
+                        break
+                    self._register_hit(drone, mq, sim_now, 0.0, 0.0,
+                                       source="PYRO")
         print(f"[TRAINING] PYRO-DETONATION d{drone.drone_id} at "
               f"({point[0]:+.2f},{point[1]:+.2f},{point[2]:.2f}) "
               f"blast={PYRO_BLAST_RADIUS_M:.1f}m hits={hit_count}", flush=True)
+        self._consume_payload(drone, sim_now)
 
     def _cqb_contacts(self) -> List[Tuple[float, float]]:
         return [(m.x, m.y) for m in self.mannequins if self.is_threat(m)]
 
     def fast_intercept_waypoints(self, drone,
                                  goal_cell: Tuple[int, int],
-                                 speed_mps: float = 1.8) -> List[CqbWaypoint]:
+                                 speed_mps: float = 2.4) -> List[CqbWaypoint]:
         """Direct full-speed route to meet an attacker; no room-clearing
         holds, so defending drones counter-attack instead of waiting."""
         start = self.maze.point_to_cell(drone.position[0], drone.position[1])
@@ -2358,11 +2436,123 @@ class TrainingScenario:
                                    hold_s=0.0))
         return out
 
+    def _clear_drone_payload(self, drone) -> None:
+        clear = getattr(drone, "clear_payload", None)
+        if callable(clear):
+            clear()
+        else:
+            for attr, value in (
+                    ("payload_kind", None), ("payload_installed", False),
+                    ("payload_released", False), ("payload_detonated", False),
+                    ("payload_run", False), ("payload_loop_active", False),
+                    ("emag_launcher_installed", False), ("emag_ammo", 0),
+                    ("emag_recharging", False), ("emag_recharge_until", -1.0),
+                    ("taser_installed", False), ("taser_charges", 0)):
+                try:
+                    setattr(drone, attr, value)
+                except Exception:
+                    pass
+            drone.payload_body_id = -1
+            drone.payload_constraint_id = -1
+        drone.swarm_role = "ram"
+        try:
+            drone.base_return = False
+            drone.training_land = False
+            drone.kamikaze_mode = False
+        except Exception:
+            pass
+
+    def payload_stock_text(self) -> str:
+        coil = sum(1 for it in self.payload_stock if it.get("kind") == "coilgun")
+        pyro = sum(1 for it in self.payload_stock if it.get("kind") == "pyro")
+        taser = sum(int(it.get("charges", 0)) for it in self.payload_stock
+                    if it.get("kind") == "taser")
+        return f"C{coil} P{pyro} T{taser}"
+
+    def _take_payload(self, drone, sim_now: float) -> None:
+        if not self.payload_stock:
+            drone.base_return = False
+            drone.training_land = False
+            return
+        item = self.payload_stock.pop(0)
+        kind = str(item.get("kind"))
+        self._clear_drone_payload(drone)
+        if kind == "coilgun":
+            drone.install_emag_launcher(int(item.get("ammo", COILGUN_AMMO_MAX)))
+            drone.swarm_role = "emag"
+            label = f"coilgun({drone.emag_ammo})"
+        elif kind == "taser":
+            drone.install_taser(int(item.get("charges", TASER_CHARGES)))
+            drone.swarm_role = "shock"
+            label = f"taser({drone.taser_charges})"
+        else:
+            drone.install_pyro_payload()
+            drone.swarm_role = "pyro"
+            label = "pyrotechnic"
+        drone.base_return = False
+        drone.training_land = False
+        drone.kamikaze_mode = False
+        drone.training_chase = False
+        try:
+            drone.payload_pickups_done = True
+        except Exception:
+            pass
+        self.payload_pickups += 1
+        print(f"[BASE] d{drone.drone_id} took {label}; stock "
+              f"{self.payload_stock_text()}", flush=True)
+
+    def _consume_payload(self, drone, sim_now: float) -> None:
+        kind = getattr(drone, "payload_kind", None)
+        self._clear_drone_payload(drone)
+        if kind:
+            print(f"[PAYLOAD] d{drone.drone_id} spent {kind}", flush=True)
+
+    def _update_payload_base(self, sim_now: float, drones) -> None:
+        """Drone base/armory: land to take stock; spend -> RTB or ram."""
+        bx, by = self.base_xy
+        for drone in drones:
+            if getattr(drone, "shot_down", False):
+                if getattr(drone, "payload_kind", None) is not None:
+                    print(f"[BASE] d{drone.drone_id} lost payload "
+                          f"{drone.payload_kind}", flush=True)
+                    self.payload_lost += 1
+                    self._clear_drone_payload(drone)
+                continue
+            kind = getattr(drone, "payload_kind", None)
+            if kind is None:
+                if (not getattr(drone, "kamikaze_mode", False) and
+                        self.payload_stock and
+                        sim_now >= self.base_open_time):
+                    d_base = math.hypot(drone.position[0] - bx,
+                                        drone.position[1] - by)
+                    if (d_base <= self.base_radius_m and
+                            drone.position[2] <= BASE_PICKUP_ALT_M):
+                        self._take_payload(drone, sim_now)
+                        continue
+                    urgent_core = False
+                    if self.assault and getattr(
+                            drone, "payload_pickups_done", False):
+                        urgent_core = any(
+                            self.is_threat(m) and
+                            self._dist_to_objective(m.x, m.y) < 5.0
+                            for m in self.mannequins)
+                    if urgent_core:
+                        drone.base_return = False
+                        drone.training_land = False
+                    else:
+                        drone.base_return = True
+                else:
+                    drone.base_return = False
+                    drone.training_land = False
+            else:
+                drone.base_return = False
+
     def update_role_actions(self, sim_now: float, drones) -> None:
-        """Per-role effects not tied to movement: shock zap, emag fire, etc."""
+        """Base pickup, per-role shock/coilgun/pyro effects."""
         if self.emag_tracers:
             self.emag_tracers = [tr for tr in self.emag_tracers
                                  if tr[2] > sim_now]
+        self._update_payload_base(sim_now, drones)
         for drone in drones:
             if getattr(drone, "shot_down", False):
                 continue
@@ -2370,7 +2560,12 @@ class TrainingScenario:
             if role == "emag":
                 self._update_emag_drone(drone, sim_now)
                 continue
+            if role == "pyro":
+                self.update_payload_attack(drone, None, sim_now)
+                continue
             if role != "shock":
+                continue
+            if int(getattr(drone, "taser_charges", 0)) <= 0:
                 continue
             if sim_now < getattr(drone, "shock_cooldown_until", -1e9):
                 continue
@@ -2389,39 +2584,29 @@ class TrainingScenario:
                 continue
             best.shock_until = max(best.shock_until, sim_now + SHOCK_STUN_S)
             best.cover_until = sim_now + SHOCK_STUN_S
-            self.shock_zaps += 1
             drone.shock_cooldown_until = sim_now + SHOCK_COOLDOWN_S
+            drone.taser_charges = max(0, int(drone.taser_charges) - 1)
+            self.taser_zaps += 1
+            self.shock_zaps += 1
             self._spawn_effect((best.x, best.y, 1.0), 0.35,
                                (0.35, 0.75, 1.0, 0.65), sim_now + 0.22)
-            print(f"[SHOCK] d{drone.drone_id} stuns attacker "
-                  f"#{best.mannequin_id} for {SHOCK_STUN_S:.1f}s", flush=True)
+            for _ in range(max(1, int(TASER_HITS_PER_ZAP))):
+                if not self.is_threat(best):
+                    break
+                self._register_hit(drone, best, sim_now, 0.0, 0.0,
+                                   source="TASER")
+            print(f"[TASER] d{drone.drone_id} zaps attacker "
+                  f"#{best.mannequin_id} charges={drone.taser_charges} "
+                  f"stun={SHOCK_STUN_S:.1f}s", flush=True)
+            if int(drone.taser_charges) <= 0:
+                self._consume_payload(drone, sim_now)
 
     def _update_emag_drone(self, drone, sim_now: float) -> None:
-        """Electromagnetic-accelerator shooter: fire 15 rounds, then recharge."""
+        """Coilgun shooter: 3 shots, then kamikaze ram or RTB swap loadout."""
         if not getattr(drone, "emag_launcher_installed", False):
             return
         if int(getattr(drone, "emag_ammo", 0)) <= 0:
-            if not getattr(drone, "emag_recharging", False):
-                drone.emag_recharging = True
-                drone.emag_recharge_until = -1.0
-                print(f"[EMAG] d{drone.drone_id} magazine empty -> RTB recharge",
-                      flush=True)
-            home = getattr(drone, "home_pos", None) or self.maze.start_center
-            d_home = math.hypot(drone.position[0] - float(home[0]),
-                                drone.position[1] - float(home[1]))
-            if d_home <= 0.55:
-                if float(getattr(drone, "emag_recharge_until", -1.0)) < 0.0:
-                    drone.emag_recharge_until = sim_now + EMAG_RECHARGE_S
-                    print(f"[EMAG] d{drone.drone_id} charging "
-                          f"{EMAG_RECHARGE_S:.1f}s", flush=True)
-                elif sim_now >= float(drone.emag_recharge_until):
-                    drone.emag_ammo = int(getattr(drone, "emag_magazine",
-                                                  EMAG_AMMO_MAX))
-                    drone.emag_recharging = False
-                    drone.emag_recharge_until = -1.0
-                    self.emag_recharges += 1
-                    print(f"[EMAG] d{drone.drone_id} recharged "
-                          f"({drone.emag_ammo} rounds)", flush=True)
+            self._finish_coilgun(drone, sim_now)
             return
         if sim_now < float(getattr(drone, "emag_cooldown_until", -1e9)):
             return
@@ -2449,13 +2634,63 @@ class TrainingScenario:
                  float(drone.position[2]))
         end = (float(best.x), float(best.y), 0.85)
         self.emag_tracers.append((start, end, sim_now + EMAG_TRACER_LIFE_S))
-        self._register_hit(drone, best, sim_now, EMAG_PROJECTILE_SPEED_MPS,
-                           55.0, source="EMAG")
+        for _ in range(max(1, int(COILGUN_HITS_PER_SHOT))):
+            if not self.is_threat(best):
+                break
+            self._register_hit(drone, best, sim_now, EMAG_PROJECTILE_SPEED_MPS,
+                               55.0, source="EMAG")
+        print(f"[COILGUN] d{drone.drone_id} shot -> #{best.mannequin_id} "
+              f"ammo={drone.emag_ammo}", flush=True)
         if drone.emag_ammo <= 0:
-            drone.emag_recharging = True
-            drone.emag_recharge_until = -1.0
-            print(f"[EMAG] d{drone.drone_id} magazine empty -> RTB recharge",
+            self._finish_coilgun(drone, sim_now)
+
+    def _finish_coilgun(self, drone, sim_now: float) -> None:
+        self._consume_payload(drone, sim_now)
+        nearest = None
+        for mq in self.mannequins:
+            if not self.is_threat(mq):
+                continue
+            d = math.hypot(drone.position[0] - mq.x,
+                           drone.position[1] - mq.y)
+            if nearest is None or d < nearest:
+                nearest = d
+        if nearest is not None and (nearest <= COILGUN_KAMIKAZE_DIST_M or
+                                    not self.payload_stock):
+            drone.kamikaze_mode = True
+            drone.swarm_role = "ram"
+            print(f"[COILGUN] d{drone.drone_id} empty -> KAMIKAZE ram",
                   flush=True)
+        else:
+            drone.kamikaze_mode = False
+            drone.swarm_role = "ram"
+            print(f"[COILGUN] d{drone.drone_id} empty -> RTB swap loadout",
+                  flush=True)
+
+    def _kamikaze_ram(self, drone, mq: Mannequin, sim_now: float) -> None:
+        self.kamikaze_rams += 1
+        self._spawn_effect((mq.x, mq.y, 0.65), 0.8,
+                           (1.0, 0.45, 0.08, 0.5), sim_now + 0.35)
+        if not mq.dead:
+            mq.hits = max(mq.hits, int(mq.kill_threshold or
+                                       ENEMY_KILL_HITS_MAX))
+            self._kill_mannequin(mq, sim_now)
+        print(f"[KAMIKAZE] d{drone.drone_id} rammed enemy "
+              f"#{mq.mannequin_id} (one-way)", flush=True)
+        fn = getattr(drone, "apply_damage", None)
+        if callable(fn):
+            fn(1.0e6, sim_now)
+        else:
+            drone.shot_down = True
+        self.drone_losses += 1
+        self._clear_drone_payload(drone)
+        drone.training_sprint = False
+        drone.training_chase = False
+        try:
+            p.resetBasePositionAndOrientation(
+                drone.body_id, (drone.position[0], drone.position[1], -10.0),
+                (0.0, 0.0, 0.0, 1.0), physicsClientId=self.client)
+        except Exception:
+            pass
 
     def _apply_role_attack(self, drone, mq: Optional[Mannequin],
                            sim_now: float, intercepting: bool) -> None:
@@ -2563,37 +2798,41 @@ class TrainingScenario:
                 "replan_at": -1e9,
             }
             self._guidance[did] = state
-        if (role == "emag" and
-                (getattr(drone, "emag_recharging", False) or
-                 getattr(drone, "emag_ammo", 0) <= 0)):
-            home = getattr(drone, "home_pos", None) or self.maze.start_center
-            hx, hy = float(home[0]), float(home[1])
+        if getattr(drone, "base_return", False) or getattr(
+                drone, "training_land", False):
+            bx, by = self.base_xy
+            hx, hy = float(bx), float(by)
             gc = self.maze.point_to_cell(hx, hy)
             gc = (max(0, min(self.maze.rows - 1, int(gc[0]))),
                   max(0, min(self.maze.cols - 1, int(gc[1]))))
-            key = ("emag_recharge", gc)
-            if (state.get("emag_goal") != key or
-                    sim_now >= float(state.get("emag_replan_at", -1e9))):
-                state["emag_goal"] = key
-                state["emag_waypoints"] = self.fast_intercept_waypoints(
-                    drone, gc, speed_mps=1.7)
-                state["emag_wp_index"] = 0
-                state["emag_replan_at"] = sim_now + 0.25
+            key = ("base_return", gc)
+            d_base = math.hypot(drone.position[0] - hx,
+                                drone.position[1] - hy)
+            if (state.get("base_goal") != key or
+                    sim_now >= float(state.get("base_replan_at", -1e9))):
+                state["base_goal"] = key
+                state["base_waypoints"] = self.fast_intercept_waypoints(
+                    drone, gc, speed_mps=1.6)
+                state["base_wp_index"] = 0
+                state["base_replan_at"] = sim_now + 0.25
             idx, _hold, wp = advance_waypoints(
-                state.get("emag_waypoints") or [],
-                int(state.get("emag_wp_index", 0)),
+                state.get("base_waypoints") or [],
+                int(state.get("base_wp_index", 0)),
                 drone.position, sim_now, 0.0)
-            state["emag_wp_index"] = idx
+            state["base_wp_index"] = idx
             drone.training_assess = False
             drone.training_sprint = False
             drone.payload_run = False
             drone.training_face = None
             drone.cqb_speed_mps = None
+            drone.training_land = d_base <= 1.0
             if wp is not None:
-                apply_waypoint(drone, wp, "recharge")
+                apply_waypoint(drone, wp, "base_return")
             else:
-                drone.training_target = (hx, hy, 0.55)
-                drone.training_chase = True
+                drone.training_target = (hx, hy, 0.20)
+                drone.training_chase = d_base > 0.30
+                if d_base <= 0.85:
+                    drone.cqb_speed_mps = 0.55
             state["target_id"] = None
             return
         if self._guide_counterattack(drone, sim_now):
@@ -2660,11 +2899,18 @@ class TrainingScenario:
                         score -= 18.0 * dist_obj
                     else:
                         # Defenders counter-attack the most urgent threats,
-                        # meeting them well before the mothership.
-                        score += 18.0 * dist_obj
+                        # meeting them well before the mothership.  Threats
+                        # inside the last few metres get a strong priority so
+                        # one dog/attacker cannot slip through while the
+                        # swarm is busy elsewhere.
+                        score += 35.0 * dist_obj
+                        if dist_obj < 4.5:
+                            score -= 6000.0 * (4.5 - dist_obj)
                 owners = claimed.get(cand.mannequin_id, 0)
                 if owners > 0:
-                    score += 2200.0 * owners
+                    near_core = (self.assault and
+                                 self._dist_to_objective(cand.x, cand.y) < 4.0)
+                    score += (350.0 if near_core else 2200.0) * owners
                 if cand.mannequin_id == current_tid:
                     # Keep our own claim; do not double-penalise ourselves.
                     score -= 2200.0 * owners
@@ -2808,6 +3054,9 @@ class TrainingScenario:
             if hit_speed < 0.20:
                 continue  # incidental contact while drifting, not an attack run
             hit_energy = 0.5 * float(getattr(drone, "mass", 0.42)) * hit_speed * hit_speed
+            if getattr(drone, "kamikaze_mode", False):
+                self._kamikaze_ram(drone, mq, sim_now)
+                return
             self._register_hit(drone, mq, sim_now, hit_speed, hit_energy,
                                source="RAM")
 
@@ -2843,6 +3092,14 @@ class TrainingScenario:
             self.last_hit_text = (
                 f"EMAG-HIT {tag} #{mq.mannequin_id} "
                 f"d{drone.drone_id} hits={mq.hits} total={self.emag_hits}")
+        elif source == "TASER":
+            self.taser_hits += 1
+            push_speed = 0.0
+            if self.assault:
+                self.intercepted += 1
+            self.last_hit_text = (
+                f"TASER-HIT {tag} #{mq.mannequin_id} "
+                f"d{drone.drone_id} hits={mq.hits} total={self.taser_hits}")
         elif self.assault:
             self.intercepted += 1
             self.last_hit_text = (
@@ -2907,6 +3164,8 @@ class TrainingScenario:
                 f"{self.max_hit_speed:.1f}mps "
                 f"pyro={self.pyro_detonations}/{self.pyro_hits} "
                 f"emag={self.emag_shots}/{self.emag_hits} "
+                f"taser={self.taser_zaps} kamikaze={self.kamikaze_rams} "
+                f"base[{self.payload_stock_text()}] "
                 f"kills={self.enemies_dead} fled={self.enemies_fled} ")
         if self.assault:
             progress = 0.0

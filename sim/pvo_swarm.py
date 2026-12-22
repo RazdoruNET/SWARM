@@ -74,7 +74,7 @@ class PvoSwarmScenario:
     """Swarm kamikaze PVO against waves of enemy attack drones."""
 
     def __init__(self, client: int, maze, rng: Optional[random.Random] = None,
-                 enemies: int = 4, drones: int = 15,
+                 enemies: int = 4, drones: int = 4,
                  tuning: Optional[Sequence[float]] = None) -> None:
         self.client = client
         self.maze = maze
@@ -421,6 +421,18 @@ class PvoSwarmScenario:
                 claims[it.target_id] += 1
         live_enemies.sort(key=lambda e: math.hypot(
             e.x - self.asset_xy[0], e.y - self.asset_xy[1]))
+        # First pass: one interceptor per enemy so every inbound drone is
+        # covered.  Second pass: add backups only with the remaining free
+        # airframes (never starve another target).
+        for e in live_enemies:
+            if claims[e.enemy_id] >= 1:
+                continue
+            free = [it for it in available if it.target_id == 0]
+            if not free:
+                break
+            it = min(free, key=lambda c: math.hypot(c.x - e.x, c.y - e.y))
+            it.target_id = e.enemy_id
+            claims[e.enemy_id] += 1
         for e in live_enemies:
             while claims[e.enemy_id] < SWARM_PVO_MAX_ATTACKERS_PER_TARGET:
                 free = [it for it in available if it.target_id == 0]

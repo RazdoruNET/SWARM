@@ -216,7 +216,7 @@ def parse_args(argv=None):
     ap.add_argument("--population", type=int, default=6)
     ap.add_argument("--elites", type=int, default=2)
     ap.add_argument("--episode-seconds", type=float, default=8.0)
-    ap.add_argument("--drones", type=int, default=15)
+    ap.add_argument("--drones", type=int, default=4)
     ap.add_argument("--seed", type=int, default=23)
     ap.add_argument("--policy", default=str(_HERE / "models" / "defense_policy.npz"),
                     help="prior policy weights to start from")

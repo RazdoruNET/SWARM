@@ -49,7 +49,7 @@ name followed by `:seed`) or `--maze-seed 1234`.
 ## Two-regime swarm series training (`train_modes.py`)
 
 Trains the onboard defense policy separately for the two combat regimes with
-**15 drones** by default across six different conditions (scene, attacker count, speed,
+**4 drones** by default (one of each role) across six different conditions (scene, attacker count, speed,
 head-start):
 
 * `guided` - mothership ONLINE (central planner + onboard policy);
@@ -102,10 +102,13 @@ Locations rotate through `apartment → stairwell → entrance → outdoor →
 parking → labyrinth_1 → labyrinth_2 → underground_parking`.  Every location is
 expanded with a per-scene `scale` (1.5× for the first five, 1.6× for the two
 labyrinths, 1.1× on top of the 200×200 m underground parking hall) and the
-cycle trains a 15-drone mixed-role swarm (`assign_mixed_roles` scales the
-5-drone base mix 3× and adds electromagnetic-accelerator `emag` shooters; the
-15-drone split is 3 `ram`, 2 `shock`, 5 `emag`, 5 `pyro`; the legacy 5-drone
-mix remains 3 `pyro`, 1 `ram`, 1 `shock`) against 7–12 human attackers plus
+cycle trains a **4-drone swarm that starts unloaded** — every drone is a
+plain rammer until it lands on the forward **loadout base** (green pad at the
+launch/defended core) and takes a payload.  Per match the base holds a fixed
+stock: **1 coilgun (3 shots)**, **3 pyrotechnics** and **1 taser (15 electric
+strikes)**.  `assign_mixed_roles` remains available for explicit/manual role
+overrides (one ram/shock/emag/pyro); the training autopilot uses
+`assign_unloaded_swarm`.  It fights 7–12 human attackers plus
 1–3 quadruped robot dogs with back-mounted automatic rifles, with 2–3 human
 shooters.  The appended
 `dog_assault` scenario runs a dedicated squad (3 humans + 4 robot dogs).  The
@@ -124,17 +127,24 @@ walls, gun hits, pyro hits, PVO intercepts) plus the combat-realism counters
 **Enemy durability and morale.** Human attackers rout (`[ROUT]`, `fleeing`,
 no longer a threat, run to the farthest exit) after **4–5 drone hits**; robot
 dogs have no morale and are destroyed (`[KILL]`, `dead`) after **9–10 hits**.
-Hit thresholds are assigned per enemy in those ranges.  `emag` shooters carry
-a **15-shot hybrid electromagnetic accelerator** (`EMAG_AMMO_MAX`); when the
-magazine is empty the drone flies back to its launch slot, charges for 6 s
-and rejoins the fight.  The drone stops ramming and is skipped by ram-hit
-scoring while firing from a stand-off (~4.2 m).
+Hit thresholds are assigned per enemy in those ranges.  Loadout lifecycle:
+the **coilgun** (`emag`) fires **3 shots** from a ~4.2 m stand-off; its
+hypervelocity round counts as **5 hit equivalents**.  After the third shot the
+drone either commits to a one-way **kamikaze ram** (when a target is within
+2 m or no stock remains) or returns to base to swap its loadout.  The
+**taser** (`shock`) carries **15 charges** (range 3.5 m, 3 hit equivalents per
+zap, 1.5 s cooldown); the **pyrotechnic** charge uses the toss/detonation
+attack and counts as 3 hit equivalents per enemy in the blast.  Landing on
+the base installs the next stock item; an unloaded drone with stock left
+returns to base unless a threat is already inside 5 m of the core.  Moving
+the drone off the pad and re-arming is visible in the HUD (`base[...]`,
+`picked=`, per-drone `RAM/COIL#/TAZ#/PYRO/KAMI` labels).
 
 `--stop-on-victory` stops the cycle once every selected combat/PVO scenario
-has recorded `victory=1` (all threats neutralized, zero breaches, mothership
-alive, swarm alive; PVO: zero impacts with the wave intercepted; solo PVO:
-zero breaches with an intercept).  `--scenarios key1,key2` restricts the
-cycle to selected scenarios.
+has recorded `victory=1` (all hostile attackers dead/routed/surrendered and at
+least one drone still alive; PVO: zero impacts with the wave intercepted;
+solo PVO: zero breaches with an intercept).  `--scenarios key1,key2` restricts
+the cycle to selected scenarios.
 
 **Crash-safe persistence (survives even a hard kill / power loss):** after
 *every* single generation the script atomically replaces (write tmp → fsync →
@@ -539,7 +549,7 @@ shared swarm target / radar / magnetic bearing (`[FC] optical blind ->
 continue counterattack with EM bearing + swarm relay`).
 
 **Air defence / ПВО (`--pvo`).** Training scenario `pvo` uses the **swarm
-kamikaze PVO mode** (`sim/pvo_swarm.py`, `PvoSwarmScenario`): 15 interceptor
+kamikaze PVO mode** (`sim/pvo_swarm.py`, `PvoSwarmScenario`): 4 interceptor
 drones launch from the launch room, take BFS blocking routes and ram enemy
 attack drones (contact fuse, no gun/missiles); spent interceptors relaunch
 after a short reload.  The legacy turret/SAM benchmark remains available in

@@ -111,6 +111,7 @@ class CombatRealismTests(unittest.TestCase):
         self.assertEqual(sc.breaches, 1)
 
     def test_enemy_fire_damages_and_shoots_down_drones(self):
+        from training_scenario import DRONE_GUN_DAMAGE
         sc = self._scenario(shooters=1)
         mq = sc.mannequins[0]
         mq.shooter = True
@@ -137,18 +138,19 @@ class CombatRealismTests(unittest.TestCase):
         sc._suppress_drone = lambda d, m, t: setattr(dummy, "suppress_until", t)
         sc.rng = SimpleNamespace(gauss=lambda *a: 0.0)
         now = 5.0
-        for _ in range(4):
+        hits_to_down = int(math.ceil(DRONE_HULL_HP / DRONE_GUN_DAMAGE))
+        for _ in range(hits_to_down):
             fake.position = (mq.x + 4.0, mq.y, 1.0)
             mq.track_hist = [(now, fake.position, (0.0, 0.0, 0.0))]
             sc._fire_shot(mq, now, [fake])
             now += 0.05
-        self.assertEqual(len(calls), 4)
-        self.assertEqual(sc.gun_hits, 4)
+        self.assertEqual(len(calls), hits_to_down)
+        self.assertEqual(sc.gun_hits, hits_to_down)
         self.assertTrue(fake.shot_down)
         self.assertEqual(sc.drone_losses, 1)
         # No further damage after the drone is down.
         sc._fire_shot(mq, now, [fake])
-        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(calls), hits_to_down)
 
     def test_counterattack_split_is_role_aware(self):
         sc = self._scenario()
@@ -248,24 +250,33 @@ class CombatRealismTests(unittest.TestCase):
         self.assertFalse(drone.optics_available(20.0))
         self.assertFalse(drone.backup_sensors_active(20.0))
 
-    def test_training_role_mix_is_three_pyro_ram_shock(self):
+    def test_training_role_mix_is_one_of_each_type(self):
         class FakeDrone:
             def __init__(self, i):
                 self.drone_id = i
                 self.pyro_payload = False
+                self.emag_launcher = False
 
             def install_pyro_payload(self):
                 self.pyro_payload = True
 
-        drones = [FakeDrone(i) for i in range(1, 6)]
+            def install_emag_launcher(self):
+                self.emag_launcher = True
+
+        drones = [FakeDrone(i) for i in range(1, 5)]
         assigned = assign_mixed_roles(drones)
-        self.assertEqual(list(assigned.values()).count("ram"), 1)
-        self.assertEqual(list(assigned.values()).count("pyro"), 3)
-        self.assertEqual(list(assigned.values()).count("shock"), 1)
-        self.assertEqual(list(assigned.values()).count("scout"), 0)
+        roles = list(assigned.values())
+        self.assertEqual(roles.count("ram"), 1)
+        self.assertEqual(roles.count("shock"), 1)
+        self.assertEqual(roles.count("emag"), 1)
+        self.assertEqual(roles.count("pyro"), 1)
+        self.assertEqual(roles.count("scout"), 0)
         pyros = [d for d in drones if d.swarm_role == "pyro"]
-        self.assertEqual(len(pyros), 3)
+        self.assertEqual(len(pyros), 1)
         self.assertTrue(all(d.pyro_payload for d in pyros))
+        emags = [d for d in drones if d.swarm_role == "emag"]
+        self.assertEqual(len(emags), 1)
+        self.assertTrue(emags[0].emag_launcher)
 
     def test_larger_location_scale_and_direct_intercept_route(self):
         small = self._maze(scale=1.0)
@@ -456,39 +467,116 @@ class CombatRealismTests(unittest.TestCase):
         self.assertFalse(sc.is_threat(dog))
         self.assertEqual(sc.enemies_dead, 1)
 
-    def test_emag_shooter_fires_15_rounds_then_recharges(self):
+    def test_coilgun_three_shots_then_kamikaze_or_rtb_swap(self):
         from types import SimpleNamespace
-        from training_scenario import EMAG_AMMO_MAX, EMAG_RECHARGE_S
+        from training_scenario import (COILGUN_AMMO_MAX,
+                                       COILGUN_HITS_PER_SHOT)
         sc = self._scenario()
         mq = sc.mannequins[0]
         mq.flee_threshold = 0
         mq.kill_threshold = 999
-        home = (mq.x + 2.0, mq.y, 0.8)
-        drone = SimpleNamespace(
-            drone_id=1, body_id=-1, swarm_role="emag",
-            emag_launcher_installed=True, emag_magazine=EMAG_AMMO_MAX,
-            emag_ammo=EMAG_AMMO_MAX, emag_shots_fired=0,
-            emag_cooldown_until=-1e9, emag_recharging=False,
-            emag_recharge_until=-1.0, position=home, home_pos=home,
-            forward=(1.0, 0.0, 0.0))
         sc._clear_line = lambda d, m: True
-        t = 0.0
-        for _ in range(EMAG_AMMO_MAX):
-            sc.update_role_actions(t, [drone])
-            t += 0.31
-        self.assertEqual(drone.emag_ammo, 0)
-        self.assertEqual(sc.emag_shots, EMAG_AMMO_MAX)
-        self.assertEqual(sc.emag_hits, EMAG_AMMO_MAX)
-        self.assertTrue(drone.emag_recharging)
-        sc.update_role_actions(5.0, [drone])
-        self.assertAlmostEqual(drone.emag_recharge_until,
-                               5.0 + EMAG_RECHARGE_S, places=3)
-        sc.update_role_actions(5.0 + EMAG_RECHARGE_S + 0.1, [drone])
-        self.assertEqual(drone.emag_ammo, EMAG_AMMO_MAX)
-        self.assertFalse(drone.emag_recharging)
-        self.assertEqual(sc.emag_recharges, 1)
 
-    def test_fifteen_drone_role_mix_includes_emag_shooters(self):
+        def make_coilgun(pos):
+            return SimpleNamespace(
+                drone_id=1, body_id=-1, swarm_role="emag",
+                emag_launcher_installed=True,
+                emag_magazine=COILGUN_AMMO_MAX,
+                emag_ammo=COILGUN_AMMO_MAX, emag_shots_fired=0,
+                emag_cooldown_until=-1e9, payload_kind="coilgun",
+                position=pos, forward=(1.0, 0.0, 0.0), shot_down=False,
+                base_return=False, training_land=False, kamikaze_mode=False,
+                payload_body_id=-1, payload_constraint_id=-1)
+        close = make_coilgun((mq.x + 2.0, mq.y, 0.8))
+        t = 0.0
+        for _ in range(COILGUN_AMMO_MAX):
+            sc.update_role_actions(t, [close])
+            t += 0.31
+        self.assertEqual(sc.emag_shots, COILGUN_AMMO_MAX)
+        self.assertEqual(sc.emag_hits,
+                         COILGUN_AMMO_MAX * COILGUN_HITS_PER_SHOT)
+        self.assertTrue(close.kamikaze_mode)
+        self.assertEqual(close.swarm_role, "ram")
+        self.assertIsNone(close.payload_kind)
+
+        # Far target + stock left -> return to base to swap the loadout.
+        sc2 = self._scenario()
+        mq2 = sc2.mannequins[0]
+        mq2.flee_threshold = 0
+        mq2.kill_threshold = 999
+        sc2._clear_line = lambda d, m: True
+        far = make_coilgun((mq2.x + 10.0, mq2.y, 0.8))
+        far.drone_id = 2
+        t = 0.0
+        for _ in range(COILGUN_AMMO_MAX):
+            sc2.update_role_actions(t, [far])
+            t += 0.31
+        self.assertFalse(far.kamikaze_mode)
+        self.assertEqual(far.swarm_role, "ram")
+        self.assertIsNone(far.payload_kind)
+        sc2.update_role_actions(t + 0.1, [far])
+        self.assertTrue(far.base_return)
+
+    def test_base_starts_unloaded_and_stock_has_fixed_match_loadout(self):
+        from virtual_drone import VirtualDrone
+        sc = self._scenario()
+        self.assertEqual(sc.payload_stock_text(), "C1 P3 T15")
+        bx, by = sc.base_xy
+        d = VirtualDrone(1, self.client, (bx, by, 0.3))
+        d.force_autonomous(0.0)
+        d.position = (bx, by, 0.30)
+        sc._clear_line = lambda dr, m: False
+        # Before the base opens the drone is an unloaded rammer.
+        sc.update_role_actions(max(0.0, sc.base_open_time - 0.05), [d])
+        self.assertEqual(d.swarm_role, "ram")
+        self.assertIsNone(d.payload_kind)
+        # Landing on the pad takes the first stock item (coilgun, 3 shots).
+        sc.update_role_actions(sc.base_open_time + 0.05, [d])
+        self.assertEqual(sc.payload_pickups, 1)
+        self.assertEqual(d.swarm_role, "emag")
+        self.assertEqual(d.payload_kind, "coilgun")
+        self.assertEqual(d.emag_ammo, 3)
+        self.assertEqual(sc.payload_stock_text(), "C0 P3 T15")
+
+        picks = []
+        for i in range(2, 5):
+            dr = VirtualDrone(i, self.client, (bx, by, 0.3))
+            dr.force_autonomous(0.0)
+            dr.position = (bx, by, 0.30)
+            sc.update_role_actions(1.2 + i * 0.1, [dr])
+            picks.append((dr.swarm_role, dr.payload_kind,
+                          int(getattr(dr, "taser_charges", 0))))
+        self.assertEqual(picks[0], ("shock", "taser", 15))
+        self.assertEqual(picks[1], ("pyro", "pyro", 0))
+        self.assertEqual(picks[2], ("pyro", "pyro", 0))
+        self.assertEqual(sc.payload_stock_text(), "C0 P1 T0")
+
+    def test_taser_has_15_charges_then_is_consumed(self):
+        from types import SimpleNamespace
+        from training_scenario import TASER_HITS_PER_ZAP
+        sc = self._scenario()
+        mq = sc.mannequins[0]
+        mq.flee_threshold = 0
+        mq.kill_threshold = 999
+        sc._clear_line = lambda d, m: True
+        drone = SimpleNamespace(
+            drone_id=7, body_id=-1, swarm_role="shock",
+            taser_installed=True, taser_charges=15,
+            payload_kind="taser", shock_cooldown_until=-1e9,
+            position=(mq.x + 1.0, mq.y, 0.8), shot_down=False,
+            base_return=False, training_land=False, kamikaze_mode=False,
+            payload_body_id=-1, payload_constraint_id=-1)
+        t = 0.0
+        for _ in range(15):
+            sc.update_role_actions(t, [drone])
+            t += 1.6
+        self.assertEqual(sc.taser_zaps, 15)
+        self.assertEqual(sc.taser_hits, 15 * TASER_HITS_PER_ZAP)
+        self.assertEqual(drone.taser_charges, 0)
+        self.assertEqual(drone.swarm_role, "ram")
+        self.assertIsNone(drone.payload_kind)
+
+    def test_larger_swarm_keeps_one_of_each_role(self):
         from virtual_drone import assign_mixed_roles
 
         class FakeDrone:
@@ -508,10 +596,10 @@ class CombatRealismTests(unittest.TestCase):
         counts = {r: list(assigned.values()).count(r)
                   for r in ("ram", "shock", "emag", "pyro")}
         self.assertEqual(sum(counts.values()), 15)
-        self.assertGreaterEqual(counts["emag"], 1)
-        self.assertGreaterEqual(counts["ram"], 1)
-        self.assertEqual(counts["pyro"] + counts["emag"] +
-                         counts["ram"] + counts["shock"], 15)
+        self.assertEqual(counts["ram"], 1)
+        self.assertEqual(counts["shock"], 1)
+        self.assertEqual(counts["emag"], 1)
+        self.assertEqual(counts["pyro"], 12)
         self.assertTrue(all(d.emag_launcher for d in drones
                             if d.swarm_role == "emag"))
 
@@ -519,7 +607,7 @@ class CombatRealismTests(unittest.TestCase):
         from pvo_swarm import PvoSwarmScenario
         maze = self._maze(scale=1.5)
         pvo = PvoSwarmScenario(self.client, maze,
-                               rng=random.Random(11), enemies=2, drones=10)
+                               rng=random.Random(11), enemies=2, drones=4)
         t = 0.0
         while t < 6.0:
             t += 0.01

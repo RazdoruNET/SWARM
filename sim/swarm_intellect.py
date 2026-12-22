@@ -1140,9 +1140,8 @@ class SwarmMind:
             self.maze.point_to_cell(self.launch_xy[0], self.launch_xy[1]))
 
         for did, drone in drones.items():
-            if (getattr(drone, "swarm_role", "") == "emag" and
-                    (getattr(drone, "emag_recharging", False) or
-                     int(getattr(drone, "emag_ammo", 1)) <= 0)):
+            if (getattr(drone, "base_return", False) or
+                    getattr(drone, "training_land", False)):
                 guide = getattr(self.scenario, "guide_drone", None)
                 if callable(guide):
                     drone.training_assess = False
@@ -1150,7 +1149,7 @@ class SwarmMind:
                     drone.training_sprint = False
                     drone.payload_run = False
                     guide(drone, now)
-                    self.mode[did] = "EMAG_RECHARGE"
+                    self.mode[did] = "BASE_PICKUP"
                     continue
             battery = int(getattr(drone, "battery_mv", 0) or 0)
             policy = self.battery_policy_for(did)

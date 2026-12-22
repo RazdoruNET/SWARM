@@ -61,6 +61,7 @@ from training_scenario import TrainingScenario  # noqa: E402
 from virtual_drone import (  # noqa: E402
     VirtualDrone,
     assign_mixed_roles,
+    assign_unloaded_swarm,
     load_white_flag_classifier,
 )
 from weather import weather_for_scene  # noqa: E402
@@ -365,9 +366,34 @@ def _draw_drones(frame, drones, vm, pm, width, height,
               label_dy=-(int(d.drone_id) % 3) * 9)
 
 
+def _combat_drone_label(d) -> str:
+    if getattr(d, "shot_down", False):
+        return f"D{d.drone_id}:LOST"
+    if getattr(d, "kamikaze_mode", False):
+        return f"D{d.drone_id}:KAMI"
+    role = str(getattr(d, "swarm_role", "ram"))
+    if role == "emag":
+        return f"D{d.drone_id}:COIL{int(getattr(d, 'emag_ammo', 0))}"
+    if role == "shock":
+        return f"D{d.drone_id}:TAZ{int(getattr(d, 'taser_charges', 0))}"
+    if role == "pyro":
+        return f"D{d.drone_id}:PYRO"
+    if role == "scout":
+        return f"D{d.drone_id}:SCT"
+    return f"D{d.drone_id}:RAM"
+
+
 def _markers_combat(frame, view, vm, pm, w, h) -> None:
     sc: TrainingScenario = view["sc"]
-    _draw_drones(frame, view["drones"], vm, pm, w, h)
+    if getattr(sc, "base_xy", None) is not None:
+        bx, by = sc.base_xy
+        xy = _project((bx, by, 0.25), vm, pm, w, h)
+        if xy is not None:
+            stock = sc.payload_stock_text() if hasattr(
+                sc, "payload_stock_text") else ""
+            _ring(frame, xy, f"BASE[{stock}]", (60, 230, 140), 5)
+    _draw_drones(frame, view["drones"], vm, pm, w, h,
+                 label_fn=_combat_drone_label)
     if sc.assault and sc.mothership_alive:
         xy = _project((sc.objective_xy[0], sc.objective_xy[1], 0.35),
                       vm, pm, w, h)
@@ -407,15 +433,14 @@ def _hud_combat(t: float, view: dict) -> Tuple[str, str]:
     threats = sum(1 for m in sc.mannequins if sc.is_threat(m))
     robots = sum(1 for m in sc.mannequins
                  if m.is_robot and sc.is_threat(m))
-    line2 = (f"t={t:4.1f}s drones={alive}/{len(drones)} threats={threats} "
-             f"dogs={robots} kills={sc.enemies_dead} fled={sc.enemies_fled} "
-             f"emag={sc.emag_shots}/{sc.emag_hits} staggered={sc.stagger_events} "
-             f"losses={sc.drone_losses} mothership="
-             f"{'OFF' if sc.mothership_destroyed else 'ON'} "
-             f"gun={sc.gun_hits} flash={sc.flashbangs} smoke={sc.smokes}")
-    line3 = ("rings: green=RAM orange=PYR cyan=SCT magenta=SHK "
-             "yellow=EMAG shooter; red=T hostile orange=R routed "
-             "magenta=K robot-dog blue=CORE")
+    stock = sc.payload_stock_text() if hasattr(sc, "payload_stock_text") else ""
+    line2 = (f"t={t:4.1f}s drones={alive}/{len(drones)} base[{stock}] "
+             f"picked={sc.payload_pickups} coil={sc.emag_shots}/{sc.emag_hits} "
+             f"taser={sc.taser_zaps} kami={sc.kamikaze_rams} "
+             f"threats={threats} kills={sc.enemies_dead} fled={sc.enemies_fled} "
+             f"losses={sc.drone_losses} gun={sc.gun_hits}")
+    line3 = ("loadout base: land to take 1 coilgun(3) / 3 pyro / "
+             "1 taser(15); D:RAM/COIL#/TAZ#/PYRO/KAMI; red=T, orange=R")
     return line2, line3
 
 
@@ -761,7 +786,7 @@ def _record_combat(client: int, renderer: int, spec: ScenarioSpec,
                         else float(cond.get("hunt_spawn_m", 0.0))),
         robot_dogs=n_dogs)
     maze.set_target_position((0.0, 0.0, -10.0))
-    drones_n = 15
+    drones_n = 4
     spawn = maze.spawn_positions(drones_n)
     drones: List[VirtualDrone] = []
     for i in range(drones_n):
@@ -772,8 +797,7 @@ def _record_combat(client: int, renderer: int, spec: ScenarioSpec,
             d.policy_weights = np.asarray(weights, dtype=np.float64).copy()
         d.force_autonomous(0.0)
         drones.append(d)
-    assign_mixed_roles(
-        drones, pyro_count=max(1, int(spec.payload_drones or 1)))
+    assign_unloaded_swarm(drones)
     radio = SwarmRadio(range_m=8.0)
     mind: Optional[SwarmMind] = None
     if spec.regime == "autonomous":
@@ -824,7 +848,7 @@ def _record_combat(client: int, renderer: int, spec: ScenarioSpec,
                     sc.check_hits(d, t)
                     d.update_contacts(maze, t)
             sc.update_pyro(t, drones)
-            if not any(sc.is_threat(m) for m in sc.mannequins):
+            if not sc.has_adversaries():
                 break
             if t >= next_fpv:
                 for d in drones:
@@ -1011,7 +1035,7 @@ def parse_args(argv=None):
                     help="internal: camera view for --single")
     ap.add_argument("--render-scale", type=float, default=0.5,
                     help="internal 3D render scale (upscaled to --size)")
-    ap.add_argument("--drones", type=int, default=15)
+    ap.add_argument("--drones", type=int, default=4)
     ap.add_argument("--scenarios", default="all",
                     help="comma list of scenario keys or 'all'")
     ap.add_argument("--locations", default="all",

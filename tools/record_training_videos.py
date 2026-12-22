@@ -360,7 +360,7 @@ def parse_args(argv=None):
     ap.add_argument("--size", default="1600x900", help="frame size WxH")
     ap.add_argument("--fps", type=int, default=20)
     ap.add_argument("--duration", type=float, default=30.0)
-    ap.add_argument("--drones", type=int, default=15)
+    ap.add_argument("--drones", type=int, default=4)
     ap.add_argument("--scenes", default="",
                     help="comma-separated subset; default: all 8 cycle locations")
     ap.add_argument("--policy", default=str(_SIM / "models" / "policy_guided.npz"))

@@ -68,6 +68,7 @@ from swarm_radio import SwarmRadio
 from train_policy import default_policy_weights
 from training_scenario import TrainingScenario
 from virtual_drone import (VirtualDrone, assign_mixed_roles,
+                           assign_unloaded_swarm,
                            load_white_flag_classifier)
 from evasion_policy import (
     EVASION_SHAPE,
@@ -208,6 +209,8 @@ HISTORY_FIELDS = [
     "weather",
     "victory", "threats_left", "emag_shots", "emag_hits",
     "enemies_dead", "enemies_fled", "pvo_spent", "pvo_relaunches",
+    "taser_zaps", "taser_hits", "payload_pickups", "payload_lost",
+    "kamikaze_rams",
 ]
 
 _STOP = False
@@ -442,7 +445,7 @@ def append_history(path: Path, row: dict) -> None:
 # ------------------------------------------------------------------- episodes
 def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
                 swarm_cfg: SwarmConfig, *, duration: float = 8.0,
-                drones: int = 15, seed_offset: int = 0,
+                drones: int = 4, seed_offset: int = 0,
                 render_fpv: bool = True,
                 stop_check: Optional[Callable[[], bool]] = None,
                 client: Optional[int] = None,
@@ -512,8 +515,7 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
                 d.policy_weights = np.asarray(weights, dtype=np.float64).copy()
             d.force_autonomous(0.0)
             drone_list.append(d)
-        assign_mixed_roles(
-            drone_list, pyro_count=max(1, int(spec.payload_drones or 1)))
+        assign_unloaded_swarm(drone_list)
         drones_map = {d.drone_id: d for d in drone_list}
 
         mind: Optional[SwarmMind] = None
@@ -574,7 +576,7 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
                     sc.check_hits(d, t)
                     d.update_contacts(maze, t)
             sc.update_pyro(t, drone_list)
-            if not any(sc.is_threat(m) for m in sc.mannequins):
+            if not sc.has_adversaries():
                 break
             if render_fpv and t >= next_fpv:
                 for d in drone_list:
@@ -609,11 +611,10 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
         flags = float(sc.white_flag_recognitions)
         hits = float(sc.intercepted if spec.assault else sc.armed_hits)
         breaches = float(sc.breaches if spec.assault else 0.0)
-        threats_left = sum(1 for m in sc.mannequins if sc.is_threat(m))
+        threats_left = sc.adversaries_left()
         swarm_alive = sum(1 for d in drone_list
                           if not getattr(d, "shot_down", False))
-        victory = 1.0 if (threats_left == 0 and breaches == 0 and
-                          sc.mothership_alive and swarm_alive > 0) else 0.0
+        victory = 1.0 if (threats_left == 0 and swarm_alive > 0) else 0.0
         reward = (12.0 * hits - 50.0 * breaches - 30.0 * float(sc.drone_losses)
                   - 0.3 * walls + 15.0 * flags
                   - 1.0 * float(sc.gun_hits) + 5.0 * float(sc.pyro_hits)
@@ -639,6 +640,11 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
             "emag_shots": float(sc.emag_shots),
             "emag_hits": float(sc.emag_hits),
             "emag_recharges": float(sc.emag_recharges),
+            "taser_zaps": float(sc.taser_zaps),
+            "taser_hits": float(sc.taser_hits),
+            "payload_pickups": float(sc.payload_pickups),
+            "payload_lost": float(sc.payload_lost),
+            "kamikaze_rams": float(sc.kamikaze_rams),
             "enemies_dead": float(sc.enemies_dead),
             "enemies_fled": float(sc.enemies_fled),
             "drone_losses": float(sc.drone_losses),
@@ -666,7 +672,7 @@ def run_pvo_episode(cond: dict, enemies: int, duration: float = 25.0,
                     hud_ctx: Optional[Dict[str, str]] = None,
                     frame_cb=None,
                     tuning=None,
-                    drones: int = 15
+                    drones: int = 4
                     ) -> Optional[Dict[str, float]]:
     """Swarm PVO: the drone swarm turns on kamikaze intercept mode."""
     seed = int(cond["seed"]) + int(seed_offset)
@@ -1137,6 +1143,11 @@ def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
             "emag_hits": best_stats.get("emag_hits", ""),
             "enemies_dead": best_stats.get("enemies_dead", ""),
             "enemies_fled": best_stats.get("enemies_fled", ""),
+            "taser_zaps": best_stats.get("taser_zaps", ""),
+            "taser_hits": best_stats.get("taser_hits", ""),
+            "payload_pickups": best_stats.get("payload_pickups", ""),
+            "payload_lost": best_stats.get("payload_lost", ""),
+            "kamikaze_rams": best_stats.get("kamikaze_rams", ""),
             "episode_seconds": round(args.episode_seconds, 1),
             "wall_s": round(wall_s, 1),
         },
@@ -1421,7 +1432,7 @@ def parse_args(argv=None):
     ap.add_argument("--population", type=int, default=6)
     ap.add_argument("--elites", type=int, default=2)
     ap.add_argument("--episode-seconds", type=float, default=8.0)
-    ap.add_argument("--drones", type=int, default=15)
+    ap.add_argument("--drones", type=int, default=4)
     ap.add_argument("--scenarios", default="all",
                     help="comma list of scenario keys or 'all'")
     ap.add_argument("--stop-on-victory", action="store_true",
@@ -1570,17 +1581,8 @@ def main(argv=None) -> int:
                        if (s.kind or "combat") in victory_kinds}
     victorious: set = set()
     if args.stop_on_victory and victory_targets:
-        # Resume: consider already recorded wins for the selected scenarios.
-        try:
-            with open(history_path, "r", newline="", encoding="utf-8") as fh:
-                for old_row in csv.DictReader(fh):
-                    if (old_row.get("scenario") in victory_targets and
-                            str(old_row.get("victory", "0")) in ("1", "1.0")):
-                        victorious.add(old_row["scenario"])
-        except Exception:
-            pass
-        print(f"[cycle] victory targets: {sorted(victory_targets)}; "
-              f"already won: {sorted(victorious)}", flush=True)
+        print(f"[cycle] victory targets (must win in THIS run): "
+              f"{sorted(victory_targets)}", flush=True)
     now = time.time()
     if (not args.location and args.location_seconds > 0 and
             now - location_start_epoch >= args.location_seconds):

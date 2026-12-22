@@ -78,8 +78,9 @@ SCENARIO_METRICS = {
     "combat": [
         "intercepted", "breaches", "flags", "gun_shots", "gun_hits",
         "drone_losses", "flashbangs", "smokes", "staggered", "shock_zaps",
-        "pyro_hits", "emag_shots", "emag_hits", "enemies_dead",
-        "enemies_fled", "victory",
+        "pyro_hits", "emag_shots", "emag_hits", "taser_zaps",
+        "taser_hits", "payload_pickups", "payload_lost", "kamikaze_rams",
+        "enemies_dead", "enemies_fled", "victory",
     ],
     "pvo_swarm": [
         "pvo_intercepts", "pvo_impacts", "pvo_spent", "pvo_relaunches",

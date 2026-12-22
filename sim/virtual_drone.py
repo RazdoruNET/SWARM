@@ -120,7 +120,7 @@ MAX_RATE_SETPOINT_DPS = 250.0
 # (T_max * cos(60 deg) = mg); steeper tilts sink and lose aiming stability.
 ATTACK_SPRINT_ANGLE_DEG = 60.0
 # Combat damage / degraded-sensor model for enemy special forces.
-DRONE_HULL_HP = 100.0
+DRONE_HULL_HP = 250.0
 GUN_HIT_DAMAGE = 34.0
 FLASH_DURATION_S = 2.8
 FLASH_COUNTERMEASURE_FACTOR = 0.45
@@ -788,6 +788,14 @@ class VirtualDrone:
         self.payload_loop_active = False
         self.payload_loop_start = 0.0
         self.payload_loop_angle = 0.0
+        # Base loadout: payload kind is None/'coilgun'/'pyro'/'taser'.
+        self.payload_kind = None
+        self.taser_installed = False
+        self.taser_charges = 0
+        self.taser_charges_max = 15
+        self.kamikaze_mode = False
+        self.base_return = False
+        self.training_land = False
         # Fire-suppression counter-attack state ("fight, not flight").
         self.evading_until = -1e9
         self.evasion_start = -1e9
@@ -1688,6 +1696,10 @@ class VirtualDrone:
         self.nav.last_throttle += (desired - self.nav.last_throttle) * alpha
         return _clamp(self.nav.last_throttle, NAV_THROTTLE_MIN, hi)
 
+    def _training_altitude_throttle(self, dt: float) -> float:
+        target_mm = 120.0 if getattr(self, "training_land", False) else 500.0
+        return self._autonomous_altitude_throttle(dt, target_mm)
+
     def _policy_features(self, dx: float, dy: float, yaw_err: float):
         fwd, left = self.forward, self.left
         vel = self.velocity
@@ -2322,7 +2334,7 @@ class VirtualDrone:
             else:
                 return self._counterattack_guidance(dt, target)
         if self._now < self.collision_recover_until:
-            throttle_cmd = self._autonomous_altitude_throttle(dt, 500.0)
+            throttle_cmd = self._training_altitude_throttle(dt)
             return 0.0, 0.0, 0.0, throttle_cmd
         tx, ty, _tz = target
         dx = tx - self.position[0]
@@ -2417,12 +2429,12 @@ class VirtualDrone:
 
         # PD velocity controller in world axes, then map to body roll/pitch.
         if self.training_chase:
-            kp, kd, vmax = 2.8, 0.8, 1.6
+            kp, kd, vmax = 2.8, 0.8, 2.2
         else:
-            kp, kd, vmax = 2.2, 1.0, 1.35
+            kp, kd, vmax = 2.2, 1.0, 1.6
             cqb_v = getattr(self, "cqb_speed_mps", None)
             if cqb_v:
-                vmax = _clamp(float(cqb_v), 0.3, 1.75)
+                vmax = _clamp(float(cqb_v), 0.3, 2.6)
         vdx = kp * dx - kd * vel[0]
         vdy = kp * dy - kd * vel[1]
         spd = math.hypot(vdx, vdy)
@@ -2446,7 +2458,7 @@ class VirtualDrone:
             pitch_sp = max(pitch_sp, 4.0)  # brake
             yaw_sp = -70.0 if lv >= rv else 70.0
 
-        throttle_cmd = self._autonomous_altitude_throttle(dt, 500.0)
+        throttle_cmd = self._training_altitude_throttle(dt)
         return roll_sp, pitch_sp, yaw_sp, throttle_cmd
 
     def _enter_dock_return(self, now: float) -> None:
@@ -3148,6 +3160,12 @@ class VirtualDrone:
         self.training_face = None
         self.cqb_speed_mps = None
         self.cqb_tactic = ""
+        self.payload_kind = None
+        self.taser_installed = False
+        self.taser_charges = 0
+        self.kamikaze_mode = False
+        self.base_return = False
+        self.training_land = False
         self.dead_hand = False
         self.dead_hand_since = 0.0
         self.battery_policy = SWARM_BATTERY_POLICY_RETURN_TO_CHARGE
@@ -3226,8 +3244,8 @@ class VirtualDrone:
             self.state_enter_time = now
 
     # ------------------------------------------------------ pyro payload
-    def install_emag_launcher(self, magazine: int = 15) -> None:
-        """Install the hybrid electromagnetic accelerator launcher."""
+    def install_emag_launcher(self, magazine: int = 3) -> None:
+        """Install the coilgun / electromagnetic accelerator (3 shots)."""
         self.emag_launcher_installed = True
         self.emag_magazine = int(max(1, magazine))
         self.emag_ammo = self.emag_magazine
@@ -3235,9 +3253,53 @@ class VirtualDrone:
         self.emag_cooldown_until = -1e9
         self.emag_recharging = False
         self.emag_recharge_until = -1.0
+        self.payload_kind = "coilgun"
+        self.kamikaze_mode = False
+
+    def install_taser(self, charges: int = 15) -> None:
+        """Install the single taser payload (15 electric strikes)."""
+        self.taser_installed = True
+        self.taser_charges_max = int(max(1, charges))
+        self.taser_charges = self.taser_charges_max
+        self.shock_cooldown_until = -1e9
+        self.payload_kind = "taser"
+        self.kamikaze_mode = False
+
+    def clear_payload(self) -> None:
+        """Remove the current payload/loadout, leaving a plain rammer."""
+        if self.payload_body_id >= 0 and not self.payload_released:
+            try:
+                if self.payload_constraint_id >= 0:
+                    p.removeConstraint(self.payload_constraint_id,
+                                       physicsClientId=self.client)
+                p.removeBody(self.payload_body_id,
+                             physicsClientId=self.client)
+            except Exception:
+                pass
+        self.payload_body_id = -1
+        self.payload_constraint_id = -1
+        self.payload_installed = False
+        self.payload_released = False
+        self.payload_detonated = False
+        self.payload_release_time = -1e9
+        self.payload_run = False
+        self.payload_loop_active = False
+        self.payload_loop_start = 0.0
+        self.payload_loop_angle = 0.0
+        self.emag_launcher_installed = False
+        self.emag_ammo = 0
+        self.emag_recharging = False
+        self.emag_recharge_until = -1.0
+        self.emag_cooldown_until = -1e9
+        self.taser_installed = False
+        self.taser_charges = 0
+        self.payload_kind = None
+        self.kamikaze_mode = False
 
     def install_pyro_payload(self) -> None:
         """Install the special pyrotechnic load (enables the toss attack)."""
+        self.payload_kind = "pyro"
+        self.kamikaze_mode = False
         if self.payload_installed and self.payload_body_id >= 0:
             return
         self.payload_installed = True
@@ -3385,10 +3447,12 @@ def assign_mixed_roles(drone_list, pyro_count: Optional[int] = None
                        ) -> Dict[int, str]:
     """Assign SWARM combat roles.
 
-    The five-drone training mix is 3 pyro, 1 ram and 1 shock.  Larger swarms
-    scale the mix and add electromagnetic-accelerator (emag) shooters.  Pyro
-    drones get the pyrotechnic payload installed automatically.  Scout remains
-    available for explicit sim_runner role overrides but is not auto-assigned.
+    The standard swarm is one drone of each role: ``ram``, ``shock``, ``emag``
+    (electromagnetic-accelerator shooter) and ``pyro``.  Larger swarms keep one
+    of each role and add extra ``pyro`` airframes.  Pyro drones get the
+    pyrotechnic payload installed automatically, emag drones get the 15-round
+    launcher.  Scout remains available for explicit sim_runner overrides but
+    is not auto-assigned.
     """
     drones = list(drone_list)
     n = len(drones)
@@ -3400,17 +3464,8 @@ def assign_mixed_roles(drone_list, pyro_count: Optional[int] = None
         roles = ["ram", "pyro"]
     elif n == 3:
         roles = ["ram", "shock", "pyro"]
-    elif n == 4:
-        roles = ["ram", "shock", "pyro", "pyro"]
-    elif n == 5:
-        roles = ["ram", "shock", "pyro", "pyro", "pyro"]
     else:
-        n_ram = max(1, int(round(n * 0.2)))
-        n_shock = max(1, int(round(n * 0.13)))
-        n_emag = max(1, int(round(n * 0.33)))
-        n_pyro = max(0, n - n_ram - n_shock - n_emag)
-        roles = (["ram"] * n_ram + ["shock"] * n_shock +
-                 ["emag"] * n_emag + ["pyro"] * n_pyro)
+        roles = ["ram", "shock", "emag", "pyro"] + ["pyro"] * (n - 4)
     if pyro_count is not None:
         want_pyro = max(0, min(n, int(pyro_count)))
         have_pyro = roles.count("pyro")
@@ -3427,5 +3482,20 @@ def assign_mixed_roles(drone_list, pyro_count: Optional[int] = None
             drone.install_pyro_payload()
         if role == "emag" and hasattr(drone, "install_emag_launcher"):
             drone.install_emag_launcher()
+        if role == "shock" and hasattr(drone, "install_taser"):
+            drone.install_taser()
         assigned[int(getattr(drone, "drone_id", len(assigned) + 1))] = role
     return assigned
+
+
+def assign_unloaded_swarm(drone_list) -> None:
+    """Start every drone as a plain rammer; payloads are taken at the base."""
+    for drone in drone_list:
+        clear = getattr(drone, "clear_payload", None)
+        if callable(clear):
+            clear()
+        drone.swarm_role = "ram"
+        drone.payload_kind = None
+        drone.kamikaze_mode = False
+        drone.base_return = False
+        drone.training_land = False
