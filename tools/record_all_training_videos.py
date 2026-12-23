@@ -932,8 +932,13 @@ def _record_single(spec: ScenarioSpec, cond: dict, args) -> Path:
               f"{out_path}", flush=True)
         return out_path
 
-    client = p.connect(p.GUI, options="--width=320 --height=240")
-    renderer = p.ER_BULLET_HARDWARE_OPENGL
+    client = -1
+    renderer = p.ER_TINY_RENDERER
+    try:
+        client = p.connect(p.GUI, options="--width=320 --height=240")
+        renderer = p.ER_BULLET_HARDWARE_OPENGL
+    except Exception:
+        client = -1
     if client < 0:
         client = p.connect(p.DIRECT)
         renderer = p.ER_TINY_RENDERER

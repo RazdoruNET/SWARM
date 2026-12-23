@@ -1,0 +1,405 @@
+diff --git a/sim/train_all_cycle.py b/sim/train_all_cycle.py
+index 97f59d8..d908de8 100644
+--- a/sim/train_all_cycle.py
++++ b/sim/train_all_cycle.py
+@@ -36,6 +36,7 @@ import csv
+ import io
+ import json
+ import math
++import multiprocessing as mp
+ import os
+ import random
+ import signal
+@@ -45,6 +46,13 @@ from dataclasses import dataclass
+ from pathlib import Path
+ from typing import Callable, Dict, List, Optional, Tuple
+ 
++# One BLAS/OpenMP thread per rollout worker: the parallel speed-up comes from
++# running whole PyBullet episodes in separate processes, not from nested
++# threading inside each episode (set before numpy/pybullet are imported).
++for _env_name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
++                  "NUMEXPR_NUM_THREADS"):
++    os.environ.setdefault(_env_name, "1")
++
+ import numpy as np
+ import pybullet as p
+ 
+@@ -246,6 +254,120 @@ def stop_requested() -> bool:
+     return _STOP
+ 
+ 
++# ------------------------------------------------------ parallel rollouts
++_POOL = None
++_POOL_WORKERS = 0
++
++
++def _worker_init() -> None:
++    """Process-pool initialiser: headless DIRECT mode and vision weights."""
++    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
++                 "NUMEXPR_NUM_THREADS"):
++        os.environ.setdefault(name, "1")
++    model = os.environ.get("SWARM_VISION_MODEL")
++    if model:
++        try:
++            if Path(model).exists():
++                load_white_flag_classifier(model)
++        except Exception:
++            pass
++
++
++def _combat_worker(task: dict) -> Optional[dict]:
++    """Evaluate one combat/solo-PVO/evasion candidate in a worker process."""
++    kwargs = dict(task.get("kwargs") or {})
++    kwargs.pop("stop_check", None)
++    return run_scenario_episode(
++        task["spec"], task["weights"], task["cond"], task["swarm_cfg"],
++        seed_offset=int(task.get("seed_offset", 0)), client=None, hud=None,
++        hud_ctx=None, **kwargs)
++
++
++def _pvo_worker(task: dict) -> Optional[dict]:
++    """Evaluate one PVO tuning candidate in a worker process."""
++    return run_pvo_episode(
++        task["cond"], int(task["enemies"]), duration=float(task["duration"]),
++        seed_offset=0, tuning=task["tuning"], stop_check=None, client=None,
++        hud=None, hud_ctx=None, drones=int(task.get("drones", 4)))
++
++
++def _shutdown_pool(terminate: bool = False) -> None:
++    global _POOL, _POOL_WORKERS
++    pool = _POOL
++    _POOL = None
++    _POOL_WORKERS = 0
++    if pool is None:
++        return
++    try:
++        if terminate:
++            pool.terminate()
++        else:
++            pool.close()
++        pool.join()
++    except Exception:
++        try:
++            pool.terminate()
++            pool.join()
++        except Exception:
++            pass
++
++
++def _ensure_pool(workers: int):
++    global _POOL, _POOL_WORKERS
++    if workers <= 1:
++        return None
++    if _POOL is None or _POOL_WORKERS != workers:
++        _shutdown_pool()
++        ctx = mp.get_context()
++        _POOL = ctx.Pool(processes=int(workers), initializer=_worker_init)
++        _POOL_WORKERS = int(workers)
++        print(f"[cycle] parallel rollout pool: {_POOL_WORKERS} worker "
++              f"processes", flush=True)
++    return _POOL
++
++
++def _run_parallel(worker_fn, tasks: List[dict],
++                  workers: int) -> Optional[List[Optional[dict]]]:
++    """Run episode tasks in a process pool; returns results in task order.
++
++    ``None`` means the cycle was stopped before all tasks finished.
++    """
++    if not tasks:
++        return []
++    if workers <= 1:
++        out: List[Optional[dict]] = []
++        for task in tasks:
++            if stop_requested():
++                return None
++            stats = worker_fn(task)
++            if stats is None:
++                return None
++            out.append(stats)
++        return out
++    pool = _ensure_pool(workers)
++    if pool is None:
++        return None
++    async_results = [pool.apply_async(worker_fn, (task,)) for task in tasks]
++    out = []
++    try:
++        for ar in async_results:
++            while True:
++                try:
++                    stats = ar.get(timeout=0.25)
++                    break
++                except mp.TimeoutError:
++                    if stop_requested():
++                        _shutdown_pool(terminate=True)
++                        return None
++            if stats is None:
++                return None
++            out.append(stats)
++    except BaseException:
++        _shutdown_pool(terminate=True)
++        raise
++    return out
++
++
+ def _vsub(a, b):
+     return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+ 
+@@ -972,24 +1094,41 @@ def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
+         candidates.append(_clip(mean + noise))
+ 
+     t0 = time.time()
++    workers = int(getattr(args, "workers", 1) or 1)
++    parallel = workers > 1 and hud is None and client is None
+     results: List[Dict[str, float]] = []
+-    for ci, cand in enumerate(candidates):
+-        ctx = {
+-            "title": (f"TRAIN CYCLE | {spec.key} | {cond['name']} | "
+-                      f"gen {gen} | CANDIDATE {ci + 1}/{len(candidates)}"),
+-            "line3": (f"train best so far {best_reward:+6.1f} | "
+-                      f"population {len(candidates)} | elites {args.elites}"),
+-            "line4": hud_footer,
+-        }
+-        stats = run_scenario_episode(spec, cand, train_cond, swarm_cfg,
+-                                     seed_offset=0, client=client, hud=hud,
+-                                     hud_ctx=ctx, **ep_kwargs)
+-        if stats is None:
++    if parallel:
++        tasks = [{
++            "spec": spec, "weights": np.asarray(cand, dtype=np.float64).copy(),
++            "cond": train_cond, "swarm_cfg": swarm_cfg,
++            "kwargs": dict(ep_kwargs),
++        } for cand in candidates]
++        parallel_stats = _run_parallel(_combat_worker, tasks, workers)
++        if parallel_stats is None or any(st is None for st in parallel_stats):
+             return None
+-        results.append(stats)
+-        if stats["reward"] > best_reward:
+-            best_reward = stats["reward"]
+-            best_weights = cand.copy()
++        results = [st for st in parallel_stats if st is not None]
++        for cand, stats in zip(candidates, results):
++            if stats["reward"] > best_reward:
++                best_reward = stats["reward"]
++                best_weights = cand.copy()
++    else:
++        for ci, cand in enumerate(candidates):
++            ctx = {
++                "title": (f"TRAIN CYCLE | {spec.key} | {cond['name']} | "
++                          f"gen {gen} | CANDIDATE {ci + 1}/{len(candidates)}"),
++                "line3": (f"train best so far {best_reward:+6.1f} | "
++                          f"population {len(candidates)} | elites {args.elites}"),
++                "line4": hud_footer,
++            }
++            stats = run_scenario_episode(spec, cand, train_cond, swarm_cfg,
++                                         seed_offset=0, client=client, hud=hud,
++                                         hud_ctx=ctx, **ep_kwargs)
++            if stats is None:
++                return None
++            results.append(stats)
++            if stats["reward"] > best_reward:
++                best_reward = stats["reward"]
++                best_weights = cand.copy()
+ 
+     order = sorted(range(len(candidates)),
+                    key=lambda i: results[i]["reward"], reverse=True)
+@@ -1015,32 +1154,44 @@ def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
+                   f"mean {mean_reward:+6.1f}"),
+         "line4": hud_footer,
+     }
+-    val_candidate = run_scenario_episode(
+-        spec, candidate_weights, val_cond, swarm_cfg,
+-        seed_offset=0, client=client, hud=hud,
+-        hud_ctx=val_ctx, **ep_kwargs)
+-    if val_candidate is None:
+-        return None
+-    val_ctx_cur = dict(val_ctx)
+-    val_ctx_cur["title"] = (f"TRAIN CYCLE | {spec.key} | {cond['name']} | "
+-                            f"gen {gen} | VALIDATE CURRENT policy")
+-    val_ctx_cur["line3"] = (f"new policy val {val_candidate['reward']:+6.1f} | "
+-                            f"current policy replay")
+-    val_current = run_scenario_episode(
+-        spec, policy_weights, val_cond, swarm_cfg,
+-        seed_offset=0, client=client, hud=hud,
+-        hud_ctx=val_ctx_cur, **ep_kwargs)
+-    if val_current is None:
+-        return None
+-    val_prior = run_scenario_episode(
+-        spec, prior, val_cond, swarm_cfg,
+-        seed_offset=0, client=client, hud=hud,
+-        hud_ctx=dict(val_ctx_cur,
+-                     title=(f"TRAIN CYCLE | {spec.key} | {cond['name']} | "
+-                            f"gen {gen} | VALIDATE PRIOR policy")),
+-        **ep_kwargs)
+-    if val_prior is None:
+-        return None
++    if parallel:
++        val_tasks = [{
++            "spec": spec,
++            "weights": np.asarray(w, dtype=np.float64).copy(),
++            "cond": val_cond, "swarm_cfg": swarm_cfg,
++            "kwargs": dict(ep_kwargs),
++        } for w in (candidate_weights, policy_weights, prior)]
++        val_stats = _run_parallel(_combat_worker, val_tasks, workers)
++        if val_stats is None or any(st is None for st in val_stats):
++            return None
++        val_candidate, val_current, val_prior = val_stats
++    else:
++        val_candidate = run_scenario_episode(
++            spec, candidate_weights, val_cond, swarm_cfg,
++            seed_offset=0, client=client, hud=hud,
++            hud_ctx=val_ctx, **ep_kwargs)
++        if val_candidate is None:
++            return None
++        val_ctx_cur = dict(val_ctx)
++        val_ctx_cur["title"] = (f"TRAIN CYCLE | {spec.key} | {cond['name']} | "
++                                f"gen {gen} | VALIDATE CURRENT policy")
++        val_ctx_cur["line3"] = (f"new policy val {val_candidate['reward']:+6.1f} | "
++                                f"current policy replay")
++        val_current = run_scenario_episode(
++            spec, policy_weights, val_cond, swarm_cfg,
++            seed_offset=0, client=client, hud=hud,
++            hud_ctx=val_ctx_cur, **ep_kwargs)
++        if val_current is None:
++            return None
++        val_prior = run_scenario_episode(
++            spec, prior, val_cond, swarm_cfg,
++            seed_offset=0, client=client, hud=hud,
++            hud_ctx=dict(val_ctx_cur,
++                         title=(f"TRAIN CYCLE | {spec.key} | {cond['name']} | "
++                                f"gen {gen} | VALIDATE PRIOR policy")),
++            **ep_kwargs)
++        if val_prior is None:
++            return None
+     accepted = (val_candidate["reward"] >= val_current["reward"] and
+                 val_candidate["reward"] >= val_prior["reward"])
+     if accepted:
+@@ -1240,23 +1391,37 @@ def run_pvo_stage(spec: ScenarioSpec, cond: dict, args,
+     while len(candidates) < int(args.population):
+         candidates.append(_pvo_clip(mean + sigma * rng.randn(mean.size)))
+ 
++    workers = int(getattr(args, "workers", 1) or 1)
++    parallel = workers > 1 and hud is None and client is None
+     results = []
+-    for ci, cand in enumerate(candidates):
+-        ctx = {
+-            "title": (f"TRAIN CYCLE | pvo | {cond['name']} | gen {gen} | "
+-                      f"CANDIDATE {ci + 1}/{len(candidates)}"),
+-            "line3": (f"CEM PVO parameters | population {len(candidates)} | "
+-                      f"enemies {args.pvo_enemies}"),
+-            "line4": hud_footer,
+-        }
+-        stats = run_pvo_episode(
+-            train_cond, args.pvo_enemies, duration=duration, seed_offset=0,
+-            tuning=cand, stop_check=stop_requested, client=client, hud=hud,
+-            hud_ctx=ctx, drones=getattr(args, "drones", 4))
+-        if stats is None:
++    if parallel:
++        pvo_tasks = [{
++            "cond": train_cond, "enemies": args.pvo_enemies,
++            "duration": duration, "tuning": np.asarray(cand, dtype=np.float64),
++            "drones": getattr(args, "drones", 4),
++        } for cand in candidates]
++        pvo_stats = _run_parallel(_pvo_worker, pvo_tasks, workers)
++        if pvo_stats is None or any(st is None for st in pvo_stats):
+             return None
+-        reward = float(stats["reward"])
+-        results.append((reward, stats, cand))
++        for cand, stats in zip(candidates, pvo_stats):
++            results.append((float(stats["reward"]), stats, cand))
++    else:
++        for ci, cand in enumerate(candidates):
++            ctx = {
++                "title": (f"TRAIN CYCLE | pvo | {cond['name']} | gen {gen} | "
++                          f"CANDIDATE {ci + 1}/{len(candidates)}"),
++                "line3": (f"CEM PVO parameters | population {len(candidates)} | "
++                          f"enemies {args.pvo_enemies}"),
++                "line4": hud_footer,
++            }
++            stats = run_pvo_episode(
++                train_cond, args.pvo_enemies, duration=duration, seed_offset=0,
++                tuning=cand, stop_check=stop_requested, client=client, hud=hud,
++                hud_ctx=ctx, drones=getattr(args, "drones", 4))
++            if stats is None:
++                return None
++            reward = float(stats["reward"])
++            results.append((reward, stats, cand))
+ 
+     results.sort(key=lambda item: item[0], reverse=True)
+     elites_n = max(1, min(int(args.elites), len(results)))
+@@ -1282,14 +1447,34 @@ def run_pvo_stage(spec: ScenarioSpec, cond: dict, args,
+             return None
+         return float(st["reward"])
+ 
+-    cand_val = _val(new_mean)
+-    if cand_val is None:
+-        return None
+-    if cur_val <= -1e17:
+-        cur_val_eval = _val(policy_weights)
+-        if cur_val_eval is None:
++    if parallel:
++        need_current = cur_val <= -1e17
++        val_tasks = [{
++            "cond": val_cond, "enemies": args.pvo_enemies,
++            "duration": duration, "tuning": new_mean,
++            "drones": getattr(args, "drones", 4),
++        }]
++        if need_current:
++            val_tasks.append({
++                "cond": val_cond, "enemies": args.pvo_enemies,
++                "duration": duration, "tuning": policy_weights,
++                "drones": getattr(args, "drones", 4),
++            })
++        val_stats = _run_parallel(_pvo_worker, val_tasks, workers)
++        if val_stats is None or any(st is None for st in val_stats):
+             return None
+-        cur_val = cur_val_eval
++        cand_val = float(val_stats[0]["reward"])
++        if need_current:
++            cur_val = float(val_stats[1]["reward"])
++    else:
++        cand_val = _val(new_mean)
++        if cand_val is None:
++            return None
++        if cur_val <= -1e17:
++            cur_val_eval = _val(policy_weights)
++            if cur_val_eval is None:
++                return None
++            cur_val = cur_val_eval
+     accepted = bool(cand_val > cur_val + 1e-6)
+     if accepted:
+         policy_weights = new_mean.copy()
+@@ -1441,6 +1626,10 @@ def parse_args(argv=None):
+     ap.add_argument("--elites", type=int, default=2)
+     ap.add_argument("--episode-seconds", type=float, default=8.0)
+     ap.add_argument("--drones", type=int, default=4)
++    ap.add_argument("--workers", type=int, default=1,
++                    help="parallel rollout worker processes for CEM "
++                         "candidate/validation episodes (0 = all CPU cores; "
++                         "requires headless mode, incompatible with --show)")
+     ap.add_argument("--scenarios", default="all",
+                     help="comma list of scenario keys or 'all'")
+     ap.add_argument("--stop-on-victory", action="store_true",
+@@ -1472,6 +1661,14 @@ def parse_args(argv=None):
+ def main(argv=None) -> int:
+     global _VIEW_CLIENT, _VIEW_HUD, _STOP_AT
+     args = parse_args(argv)
++    if int(getattr(args, "workers", 1) or 0) <= 0:
++        args.workers = max(1, os.cpu_count() or 1)
++    if args.workers > 1 and args.show:
++        print("[cycle] --workers > 1 requires headless mode; "
++              "forcing --workers 1 with --show", flush=True)
++        args.workers = 1
++    if args.vision_model:
++        os.environ["SWARM_VISION_MODEL"] = str(args.vision_model)
+     models_dir = Path(args.models_dir)
+     cycle_dir = models_dir / "cycle"
+     cycle_dir.mkdir(parents=True, exist_ok=True)
+@@ -1759,6 +1956,7 @@ def main(argv=None) -> int:
+         exited_cleanly = True
+         print("[cycle] KeyboardInterrupt: state saved, exiting", flush=True)
+     finally:
++        _shutdown_pool()
+         save_state("stopped" if not exited_cleanly or stop_requested() else "finished")
+         print(f"[cycle] stopped at step {total_steps}; artifacts: "
+               f"{cycle_dir} (history={history_path.name})", flush=True)

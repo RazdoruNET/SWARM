@@ -19,6 +19,12 @@ pip install numpy opencv-python
 pip install -r requirements.txt
 ```
 
+> **Headless Linux / Kaggle:** install `pip install -r requirements-kaggle.txt`
+> (`pybullet`, `numpy`, `opencv-python-headless`, `Pillow`; no PyTorch/CUDA).
+> The simulator needs no display in `p.DIRECT` mode; see
+> `tools/kaggle/SWARM_Kaggle_Training.ipynb` for the full cloud training
+> notebook (headless + `train_all_cycle.py --workers N`).
+
 > On very new macOS/Xcode toolchains the PyBullet sdist can fail building
 > `examples/ThirdPartyLibs/zlib/zutil.c` because of its old `fdopen` macro.
 > Remove the `#define fdopen(fd, mode) NULL` block from `zutil.h` in the
@@ -162,6 +168,8 @@ exit cleanly; `kill -9`/window close keeps everything completed so far.
 python train_all_cycle.py                      # infinite; 30 min per location
 python train_all_cycle.py --location apartment --episode-seconds 10 \
     --scenarios assault_guided,assault_fire,pvo --stop-on-victory
+python train_all_cycle.py --workers 4 --population 6   # parallel CEM rollouts (headless)
+python train_all_cycle.py --workers 0          # 0 = all CPU cores, headless only
 python train_all_cycle.py --show               # + PyBullet viewer window with HUD
 python train_all_cycle.py --population 6 --elites 2 --episode-seconds 8
 python train_all_cycle.py --location underground_parking --until 10:00 \
@@ -169,6 +177,18 @@ python train_all_cycle.py --location underground_parking --until 10:00 \
 python train_all_cycle.py --fresh              # reset cycle state and start over
 # stop: Ctrl+C / SIGTERM / close the viewer window / kill -9 — state is on disk; rerun to resume
 ```
+
+**Parallel rollouts (`--workers`) / Kaggle.** In headless mode the CEM
+candidate episodes and the three validation episodes are evaluated in a
+`multiprocessing` pool (`--workers N`; `0` = `os.cpu_count()`).  Every worker
+runs its own `p.DIRECT` PyBullet client with one BLAS/OpenMP thread; the
+results are identical to `--workers 1` (same seeds and candidate order) and
+`--show` forces `--workers 1`.  On Kaggle Notebooks use
+`tools/kaggle/SWARM_Kaggle_Training.ipynb` and
+`sim/requirements-kaggle.txt` (headless Linux: `pybullet`, `numpy`,
+`opencv-python-headless`, `Pillow`).  The on-board CNNs are tiny 16×16 NumPy
+models (no PyTorch/CUDA), so GPU T4 is not used; the speed-up comes from CPU
+workers.
 
 **All scenario × location videos (`tools/record_all_training_videos.py`).**
 Records 1600×900@20 fps clips for every scenario in `SCENARIOS` (`assault_*`,

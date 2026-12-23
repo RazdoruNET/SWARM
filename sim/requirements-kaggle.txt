@@ -1,0 +1,15 @@
+# Kaggle Notebooks / headless Linux dependencies for the SWARM simulator.
+# Install from the repository root:  pip install -q -r sim/requirements-kaggle.txt
+#
+# - pybullet 3.2.7 ships a manylinux wheel for CPython 3.10/3.11 (pip falls
+#   back to building the sdist when no wheel matches; gcc/g++ are required then).
+# - opencv-python-headless has the same cv2 API for image ops/resize/video
+#   encoding but no HighGUI (cv2.imshow); the simulator never calls HighGUI
+#   unless --show / --fpv-wall is used on a desktop.
+# - Pillow is used only by train_weapon_cnn.py to read feedback images.
+# - PyTorch is NOT required: all on-board CNNs are tiny 16x16 NumPy models
+#   trained with manual backprop (no CUDA / DataLoader in this repository).
+pybullet>=3.2.5,<3.3
+numpy>=1.24,<3
+opencv-python-headless>=4.8
+Pillow>=9

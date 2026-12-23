@@ -31,7 +31,8 @@ class FpvWall:
         self.tile_h = int(tile_h)
         self.max_cols = max(1, int(max_cols))
         self.title = title
-        self.enabled = bool(enabled and cv2 is not None)
+        self.enabled = bool(enabled and cv2 is not None and
+                           hasattr(cv2, "imshow"))
         self.closed = False
         self.order: List[int] = []
         self.frames: Dict[int, np.ndarray] = {}

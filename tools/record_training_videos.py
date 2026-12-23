@@ -200,8 +200,13 @@ def record_location(scene: str, cond: dict, *, width: int, height: int,
     seed = int(cond["seed"])
     camera_mode = "top"
     t0 = time.time()
-    client = p.connect(p.GUI, options="--width=320 --height=240")
-    renderer = p.ER_BULLET_HARDWARE_OPENGL
+    client = -1
+    renderer = p.ER_TINY_RENDERER
+    try:
+        client = p.connect(p.GUI, options="--width=320 --height=240")
+        renderer = p.ER_BULLET_HARDWARE_OPENGL
+    except Exception:
+        client = -1
     if client < 0:
         client = p.connect(p.DIRECT)
         renderer = p.ER_TINY_RENDERER

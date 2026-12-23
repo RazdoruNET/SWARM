@@ -7,6 +7,8 @@
 | Инструмент | Назначение | Пример |
 |---|---|---|
 | `install_macos.sh` | Установка зависимостей симулятора на macOS (OpenCV + сборка PyBullet из sdist с обходом `fdopen`). | `PYTHON=.venv/bin/python bash tools/install_macos.sh` |
+| `kaggle/SWARM_Kaggle_Training.ipynb` | Готовый Kaggle Notebook (headless Linux): клонирование репозитория, установка `sim/requirements-kaggle.txt`, патч многопроцессных CEM-роллаутов (`train_all_cycle.py --workers`), обучение зрения/CNN и политик, int8-экспорт с `--verify` и упаковка `swarm_trained_artifacts.zip`. | Открыть в Kaggle (Internet ON; accelerator TPU VM 96 vCPU или GPU T4 x2) |
+| `kaggle/parallel_rollouts.patch` | Дифф патча `--workers` для `sim/train_all_cycle.py` (применяется ноутбуком, если склонирована старая ревизия). | `git apply tools/kaggle/parallel_rollouts.patch` |
 | `export_to_firmware.py` | Экспорт обученных CEM-политик и настроек роя из `sim/models/` в заголовки прошивки + хостовая верификация (`--verify`). | `python3 tools/export_to_firmware.py --list` |
 | `export_cnn_to_firmware.py` | Экспорт обученной CNN в int8-заголовок прошивки CAM + хост-сверка int8 C++/float numpy: `--kind flag` — white-flag CNN из `sim/models/white_flag_cnn.npz` в `firmware/cam/include/edge_cnn_data.h`; `--kind weapon` — CNN силуэта оружия из `sim/models/weapon_cnn.npz` в `firmware/cam/include/weapon_cnn_data.h`. | `python3 tools/export_cnn_to_firmware.py` / `python3 tools/export_cnn_to_firmware.py --kind weapon` |
 | `capture_screenshots.py` | Рендер галереи скриншотов всех процедурных сцен (top/third/fpv + contact sheets). | `python3 tools/capture_screenshots.py --size 1280x720` |

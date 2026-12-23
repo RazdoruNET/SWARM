@@ -1134,6 +1134,19 @@ bang-bang контроллер.
 `models/swarm_mind.npz`. Скрипт `tools/export_to_firmware.py`
 превращает эти артефакты в исходники прошивки:
 
+> **Облачное обучение (Kaggle, headless Linux).** Ноутбук
+> `tools/kaggle/SWARM_Kaggle_Training.ipynb` клонирует репозиторий, ставит
+> `sim/requirements-kaggle.txt` (`pybullet`, `numpy`,
+> `opencv-python-headless`, `Pillow`), параллелит CEM-роллауты через
+> `sim/train_all_cycle.py --workers N` (`multiprocessing.Pool`, по одному
+> `p.DIRECT` PyBullet на процесс, один BLAS-поток на воркер; результаты
+> идентичны `--workers 1`), обучает зрение/CNN, экспортирует веса и пакует
+> артефакты.  Бортовые CNN — крошечные 16×16 NumPy-модели без PyTorch/CUDA,
+> поэтому GPU T4 не используется; ускорение даёт только CPU-параллелизм
+> (на TPU VM 96 vCPU можно поднять `--population/--workers` до 24).  В
+> headless-режиме `pybullet.GUI` и `cv2.imshow` не вызываются: GUI есть только
+> у `--show`/`--fpv-wall` с fallback на `p.DIRECT`/отключение FPV-стены.
+
 ```bash
 python3 tools/export_to_firmware.py --list        # что доступно: сценарий/поколение/val_reward
 python3 tools/export_to_firmware.py               # экспорт + верификация
