@@ -1101,7 +1101,7 @@ static bool controlSeqIsNew(uint16_t seq, uint32_t timestamp_ms) {
      * replay protection; a sequence reset is allowed only with a fresh,
      * strictly newer timestamp. */
     if ((seq_delta > 0 && ts_delta > 0) ||
-        (seq_delta < -32000 && ts_delta > 0)) {
+        (seq == 0 && seq_delta < 0 && ts_delta > 0)) {
         g_last_ctrl_seq = seq;
         g_last_ctrl_timestamp_ms = timestamp_ms;
         return true;
@@ -2553,6 +2553,23 @@ void setup() {
     Serial.begin(115200);
     vTaskDelay(pdMS_TO_TICKS(200));
     Serial.println("[CAM] boot");
+
+    const bool secrets_configured =
+        strcmp(CAM_STA_SSID, "CHANGE_ME") != 0 &&
+        strcmp(CAM_STA_PASS, "CHANGE_ME") != 0 &&
+        strcmp(CAM_SERVER_IP, "CHANGE_ME") != 0 &&
+        strcmp(CAM_AUTH_KEY, "CHANGE_ME") != 0 &&
+        strlen(CAM_AUTH_KEY) >= 32;
+    if (!secrets_configured) {
+        Serial.println("[CAM] FATAL: provision real Wi-Fi, server IP and auth key");
+        pinMode(CAM_LED_GPIO, OUTPUT);
+        while (true) {
+            digitalWrite(CAM_LED_GPIO, HIGH);
+            vTaskDelay(pdMS_TO_TICKS(500));
+            digitalWrite(CAM_LED_GPIO, LOW);
+            vTaskDelay(pdMS_TO_TICKS(500));
+        }
+    }
 
     pinMode(CAM_LED_GPIO, OUTPUT);
     digitalWrite(CAM_LED_GPIO, HIGH); /* off (active-low) */
