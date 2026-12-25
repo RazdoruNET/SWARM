@@ -1164,7 +1164,7 @@ static void handleServerControl(const ControlPacket &ctrl,
         memcpy(payload + sizeof(ControlPacket), auth_tag, SWARM_AUTH_TAG_LEN);
         swarm.originateRelay(SWARM_RELAY_KIND_CONTROL, SWARM_DRONE_ID_BROADCAST,
                              ctrl.seq, payload, (uint16_t)sizeof(payload),
-                             SWARM_RELAY_DEFAULT_TTL);
+                             CAM_RELAY_TTL);
     }
 }
 
@@ -2309,17 +2309,15 @@ static void netTaskLoop(void *arg) {
         {
             static uint32_t last_csi_tx_ms = 0;
             if ((uint32_t)(now - last_csi_tx_ms) >= CAM_CSI_UPLOAD_PERIOD_MS) {
+                bool sent = false;
                 WifiCsiPacket csi_pkt;
-                WifiCsiPacket newest;
-                bool have = false;
                 while (wifi_csi.pop(csi_pkt)) {
-                    newest = csi_pkt;
-                    have = true;
+                    if (udpSendPort(SWARM_UDP_PORT_CSI, &csi_pkt, sizeof(csi_pkt))) {
+                        sent = true;
+                    }
                 }
-                if (have) {
-                    last_csi_tx_ms = now;
-                    udpSendPort(SWARM_UDP_PORT_CSI, &newest, sizeof(newest));
-                }
+                last_csi_tx_ms = now;
+                (void)sent;
             }
         }
         {

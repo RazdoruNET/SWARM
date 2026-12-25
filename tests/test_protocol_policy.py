@@ -17,16 +17,19 @@ from protocol import (  # noqa: E402
     SWARM_BATTERY_POLICY_LAST_PASS,
     SWARM_BATTERY_POLICY_RETURN_TO_CHARGE,
     SWARM_RELAY_DEFAULT_TTL,
+    RadarTrackPacket,
+    SWARM_RADAR_CLASS_UAV,
+    SWARM_RADAR_SOURCE_IWR6843,
     SwarmBeaconPacket,
     SwarmMissionPacket,
 )
 
 
 class BatteryPolicyProtocolTests(unittest.TestCase):
-    def test_relay_default_is_three_hops(self):
-        self.assertEqual(SWARM_RELAY_DEFAULT_TTL, 3)
-        self.assertEqual(SwarmBeaconPacket().ttl, 3)
-        self.assertEqual(SwarmMissionPacket().ttl, 3)
+    def test_relay_default_is_sixteen_hops(self):
+        self.assertEqual(SWARM_RELAY_DEFAULT_TTL, 16)
+        self.assertEqual(SwarmBeaconPacket().ttl, 16)
+        self.assertEqual(SwarmMissionPacket().ttl, 16)
 
     def test_control_packet_battery_policy_roundtrip(self):
         pkt = ControlPacket(drone_id=2, seq=7)
@@ -37,6 +40,26 @@ class BatteryPolicyProtocolTests(unittest.TestCase):
         self.assertTrue(parsed.valid())
         self.assertEqual(parsed.battery_policy, SWARM_BATTERY_POLICY_LAST_PASS)
         self.assertEqual(parsed.seq, 7)
+
+    def test_radar_track_physical_bounds(self):
+        pkt = RadarTrackPacket(
+            source=SWARM_RADAR_SOURCE_IWR6843,
+            target_class=SWARM_RADAR_CLASS_UAV,
+            confidence=90,
+            range_mm=20000,
+            azimuth_mdeg=45000,
+            elevation_mdeg=-5000,
+        )
+        pkt = RadarTrackPacket.unpack(pkt.pack())
+        self.assertTrue(pkt.valid())
+
+        pkt.range_mm = 100001
+        pkt = RadarTrackPacket.unpack(pkt.pack())
+        self.assertFalse(pkt.valid())
+        pkt.range_mm = 20000
+        pkt.confidence = 101
+        pkt = RadarTrackPacket.unpack(pkt.pack())
+        self.assertFalse(pkt.valid())
 
     def test_mission_target_battery_policy_roundtrip(self):
         pkt = MissionTargetPacket(

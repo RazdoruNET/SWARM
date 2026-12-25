@@ -284,6 +284,11 @@
 #ifndef CAM_SOLO_RADAR_TTL_MS
 #define CAM_SOLO_RADAR_TTL_MS           3000u
 #endif
+#ifndef CAM_RELAY_TTL
+/* A 16-hop ESP-NOW mesh keeps control packets usable through dense rosters
+ * when only a small fraction of drones can hear the mothership directly. */
+#define CAM_RELAY_TTL                   16u
+#endif
 #ifndef CAM_SOLO_AUTO_ARM
 #define CAM_SOLO_AUTO_ARM               0
 #endif

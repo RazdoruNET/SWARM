@@ -436,6 +436,7 @@ void EdgeCv::buildWeaponLevel(int level) {
 void EdgeCv::finishWeaponSweep(uint32_t now, uint16_t width,
                                uint16_t height) {
     EdgeDetection result{};
+    weapon_have_result_ = false;
     /* Same threshold rule as the server: the model's own threshold raised by
      * the mission's minimum confidence. */
     const bool charge = params_.target_type == TARGET_TYPE_DRONE_CHARGE;
@@ -489,6 +490,7 @@ void EdgeCv::finishWeaponSweep(uint32_t now, uint16_t width,
 EdgeDetection EdgeCv::detectWeaponRgb565(const uint8_t *buf, uint16_t width,
                                         uint16_t height) {
     EdgeDetection empty{};
+    weapon_have_result_ = false;
     const bool charge = params_.target_type == TARGET_TYPE_DRONE_CHARGE;
     if (weapon_gray_ == nullptr ||
         !(charge ? charge_cnn_.available() : weapon_cnn_.available()) ||

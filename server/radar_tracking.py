@@ -262,6 +262,8 @@ class RadarContact:
     first_seen: float = 0.0
     last_seen: float = 0.0
     assigned_drone_id: Optional[int] = None
+    source_seq: int = -1
+    source_timestamp_ms: int = 0
 
     @property
     def is_uav(self) -> bool:
@@ -614,6 +616,18 @@ class RadarTracker:
         tid = self._target_id(pkt)
         key: TrackKey = (int(pkt.node_id), tid)
         contact = self.tracks.get(key)
+        if contact is not None:
+            if contact.source_seq >= 0 and (
+                    int(pkt.seq) != 0 or int(pkt.timestamp_ms) != 0):
+                seq_delta = (int(pkt.seq) - contact.source_seq) & 0xFFFF
+                timestamp_changed = (
+                    int(pkt.timestamp_ms) != contact.source_timestamp_ms)
+                if seq_delta == 0 and not timestamp_changed:
+                    self.bad_packets += 1
+                    return None
+                if seq_delta > 32768:
+                    self.bad_packets += 1
+                    return None
         if contact is None:
             contact = RadarContact(node_id=int(pkt.node_id), target_id=tid,
                                    source=int(pkt.source),
@@ -641,6 +655,8 @@ class RadarTracker:
         contact.extra_y_x10 = int(pkt.extra_y_x10)
         contact.zone_mask = int(pkt.zone_mask)
         contact.last_seen = now
+        contact.source_seq = int(pkt.seq)
+        contact.source_timestamp_ms = int(pkt.timestamp_ms)
         return contact
 
     def ingest_status(self, pkt: RadarStatusPacket, now: float) -> Optional[dict]:

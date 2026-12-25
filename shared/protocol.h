@@ -155,7 +155,7 @@ extern "C" {
 #define SWARM_RELAY_KIND_TELEMETRY    1u
 #define SWARM_RELAY_KIND_CONTROL      2u
 #define SWARM_RELAY_KIND_CAM_STATUS   3u
-#define SWARM_RELAY_DEFAULT_TTL       3u
+#define SWARM_RELAY_DEFAULT_TTL       16u
 #define SWARM_RELAY_PAYLOAD_MAX       86u
 
 /* IR fallback link (IrDA transceiver on ESP32-CAM, UART-framed) */
@@ -957,7 +957,17 @@ static inline int swarm_validate_rpm_telemetry(const TelemetryRpmPacket *p) {
 
 static inline int swarm_validate_radar_track(const RadarTrackPacket *p) {
     return p->magic == SWARM_MAGIC_RADAR_TRACK && p->version == SWARM_VERSION &&
-           p->crc16 == swarm_crc16_prefix(p, offsetof(RadarTrackPacket, crc16));
+           p->crc16 == swarm_crc16_prefix(p, offsetof(RadarTrackPacket, crc16)) &&
+           p->source <= 2u &&
+           p->target_class <= 3u &&
+           p->confidence <= 100u &&
+           p->range_mm <= 100000u &&
+           p->azimuth_mdeg >= -180000 && p->azimuth_mdeg <= 180000 &&
+           p->elevation_mdeg >= -90000 && p->elevation_mdeg <= 90000 &&
+           p->velocity_mm_s >= -30000 && p->velocity_mm_s <= 30000 &&
+           p->snr_db_x10 >= -1000 && p->snr_db_x10 <= 1000 &&
+           (p->rcs_dbsm_x10 == (int16_t)0x8000 ||
+            (p->rcs_dbsm_x10 >= -1000 && p->rcs_dbsm_x10 <= 1000));
 }
 
 static inline int swarm_validate_radar_status(const RadarStatusPacket *p) {

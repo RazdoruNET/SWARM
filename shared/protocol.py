@@ -146,7 +146,7 @@ SWARM_MISSION_MODE_RECON = 4
 SWARM_RELAY_KIND_TELEMETRY = 1
 SWARM_RELAY_KIND_CONTROL = 2
 SWARM_RELAY_KIND_CAM_STATUS = 3
-SWARM_RELAY_DEFAULT_TTL = 3
+SWARM_RELAY_DEFAULT_TTL = 16
 SWARM_RELAY_PAYLOAD_MAX = 86
 
 # IR fallback link (IrDA transceiver on ESP32-CAM, UART-framed)
@@ -1141,6 +1141,24 @@ class RadarTrackPacket:
             self.magic == SWARM_MAGIC_RADAR_TRACK
             and self.version == SWARM_VERSION
             and self.crc16 == crc16_ccitt(body[:-2])
+            and self.source in (
+                SWARM_RADAR_SOURCE_LD6002_LENS,
+                SWARM_RADAR_SOURCE_MR60BHA1,
+                SWARM_RADAR_SOURCE_IWR6843,
+            )
+            and self.target_class in (
+                SWARM_RADAR_CLASS_UNKNOWN,
+                SWARM_RADAR_CLASS_HUMAN,
+                SWARM_RADAR_CLASS_UAV,
+                SWARM_RADAR_CLASS_CLUTTER,
+            )
+            and 0 <= self.confidence <= 100
+            and 0 <= self.range_mm <= 100000
+            and -180000 <= self.azimuth_mdeg <= 180000
+            and -90000 <= self.elevation_mdeg <= 90000
+            and -30000 <= self.velocity_mm_s <= 30000
+            and -1000 <= self.snr_db_x10 <= 1000
+            and (self.rcs_dbsm_x10 == -32768 or -1000 <= self.rcs_dbsm_x10 <= 1000)
         )
 
 
