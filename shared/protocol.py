@@ -42,6 +42,10 @@ SWARM_MAGIC_ASSESS = 0x53574153
 SWARM_MAGIC_DOCK_NAV = 0x5357444E
 SWARM_MAGIC_FIBER_PAIR = 0x53574650
 SWARM_MAGIC_FIBER_TRACK = 0x53574654
+SWARM_MAGIC_ACOUSTIC_STATUS = 0x53574143
+SWARM_MAGIC_ACOUSTIC_ECHO = 0x53574145
+SWARM_MAGIC_FIBER_PAIR = 0x53574650
+SWARM_MAGIC_FIBER_TRACK = 0x53574654
 
 SWARM_UDP_PORT_VIDEO = 5600
 SWARM_UDP_PORT_TELEM = 5601
@@ -262,6 +266,8 @@ ASSESS_STRUCT = struct.Struct("<IBBBBBBHIhhH4HBBH")
 DOCK_NAV_STRUCT = struct.Struct("<IBBBBHIhhhhHhHHhH")
 FIBER_PAIR_STRUCT = struct.Struct("<I5BHI8s16sHH3BH")
 FIBER_TRACK_STRUCT = struct.Struct("<IBBBBBHIBB6hHBH")
+ACOUSTIC_STATUS_STRUCT = struct.Struct("<IBBBBHIHHHIIH")
+ACOUSTIC_ECHO_STRUCT = struct.Struct("<IBBBBHIIIHBBH")
 
 assert CONTROL_STRUCT.size == 24
 assert TELEMETRY_STRUCT.size == 86
@@ -286,6 +292,8 @@ assert ASSESS_STRUCT.size == 34
 assert DOCK_NAV_STRUCT.size == 34
 assert FIBER_PAIR_STRUCT.size == 48
 assert FIBER_TRACK_STRUCT.size == 34
+assert ACOUSTIC_STATUS_STRUCT.size == 30
+assert ACOUSTIC_ECHO_STRUCT.size == 28
 
 
 def _make_crc_table() -> List[int]:
@@ -1569,6 +1577,62 @@ class FiberTrackPacket:
             and -180000 <= self.bearing_mdeg <= 180000
             and self.crc16 == crc16_ccitt(body[:-2])
         )
+
+
+@dataclass
+class AcousticStatusPacket:
+    magic: int = SWARM_MAGIC_ACOUSTIC_STATUS
+    version: int = SWARM_VERSION
+    drone_id: int = 0
+    pattern: int = 0
+    flags: int = 0
+    seq: int = 0
+    timestamp_ms: int = 0
+    duration_ms: int = 0
+    tone_hz: int = 0
+    confidence: int = 0
+    reserved0: int = 0
+    reserved1: int = 0
+    crc16: int = 0
+
+    def pack(self) -> bytes:
+        vals = (
+            self.magic, self.version, self.drone_id, self.pattern,
+            self.flags, self.seq, self.timestamp_ms, self.duration_ms,
+            self.tone_hz, self.confidence, self.reserved0,
+            self.reserved1, self.crc16,
+        )
+        body = ACOUSTIC_STATUS_STRUCT.pack(*vals[:-1], 0)
+        crc = crc16_ccitt(body[:-2])
+        return body[:-2] + struct.pack("<H", crc)
+
+
+@dataclass
+class AcousticEchoPacket:
+    magic: int = SWARM_MAGIC_ACOUSTIC_ECHO
+    version: int = SWARM_VERSION
+    drone_id: int = 0
+    receiver_id: int = 0
+    flags: int = 0
+    seq: int = 0
+    timestamp_ms: int = 0
+    ping_timestamp_ms: int = 0
+    delay_us: int = 0
+    range_mm: int = 0
+    confidence: int = 0
+    snr_db: int = 0
+    crc16: int = 0
+
+    def pack(self) -> bytes:
+        vals = (
+            self.magic, self.version, self.drone_id, self.receiver_id,
+            self.flags, self.seq, self.timestamp_ms,
+            self.ping_timestamp_ms, self.delay_us, self.range_mm,
+            self.confidence, self.snr_db,
+        )
+        body = ACOUSTIC_ECHO_STRUCT.pack(*vals, 0)
+        crc = crc16_ccitt(body[:-2])
+        return body[:-2] + struct.pack("<H", crc)
 
 
 # ---------------------------------------------------------------------------

@@ -40,6 +40,8 @@ extern "C" {
 #define SWARM_MAGIC_DOCK_NAV          0x5357444EUL  /* "SWDN" dock nav/beacon/charge status */
 #define SWARM_MAGIC_FIBER_PAIR        0x53574650UL  /* "SWFP" fiber payload pairing */
 #define SWARM_MAGIC_FIBER_TRACK       0x53574654UL  /* "SWFT" fiber payload vision/tension track */
+#define SWARM_MAGIC_ACOUSTIC_STATUS   0x53574143UL  /* "SWAC" motor acoustic status */
+#define SWARM_MAGIC_ACOUSTIC_ECHO     0x53574145UL  /* "SWAE" acoustic echo-range result */
 
 #define SWARM_UDP_PORT_VIDEO          5600u
 #define SWARM_UDP_PORT_TELEM          5601u
@@ -216,6 +218,8 @@ extern "C" {
 #define SWARM_UART_TYPE_DOCK_NAV      0x0Fu  /* CAM/dock link -> FC: DockNavPacket */
 #define SWARM_UART_TYPE_FIBER_PAIR    0x10u /* FC/payload fiber-payload pairing */
 #define SWARM_UART_TYPE_FIBER_TRACK   0x11u /* fiber-payload vision/tension track */
+#define SWARM_UART_TYPE_ACOUSTIC_STATUS 0x12u
+#define SWARM_UART_TYPE_ACOUSTIC_ECHO   0x13u
 #define SWARM_UART_MAX_PAYLOAD        128u
 #define SWARM_UART_FRAME_MAX          (5u + SWARM_UART_MAX_PAYLOAD + 2u)
 
@@ -231,7 +235,7 @@ extern "C" {
 /*  Packet structures                                                         */
 /* -------------------------------------------------------------------------- */
 
-typedef struct SWARM_PACKED {                    /* 24 bytes */
+typedef struct SWARM_PACKED {                    /* 28 bytes */
     uint32_t magic;          /* SWARM_MAGIC_CTRL */
     uint8_t  version;
     uint8_t  drone_id;       /* 0xFF = broadcast */
@@ -335,7 +339,7 @@ typedef struct SWARM_PACKED {                    /* 20 bytes */
     uint16_t crc16;          /* over bytes [0..17] */
 } CamConfigPacket;
 
-typedef struct SWARM_PACKED {                    /* 24 bytes */
+typedef struct SWARM_PACKED {                    /* 30 bytes */
     uint32_t magic;          /* SWARM_MAGIC_CAM_STATUS */
     uint8_t  version;
     uint8_t  drone_id;
@@ -705,6 +709,53 @@ typedef struct SWARM_PACKED {                    /* 34 bytes */
     uint16_t crc16;
 } FiberTrackPacket;
 
+#define SWARM_ACOUSTIC_PATTERN_ACK                 0u
+#define SWARM_ACOUSTIC_PATTERN_TARGET_FOUND        1u
+#define SWARM_ACOUSTIC_PATTERN_LINK_LOST           2u
+#define SWARM_ACOUSTIC_PATTERN_MOTHERSHIP_OFFLINE  3u
+#define SWARM_ACOUSTIC_PATTERN_LOW_BATTERY         4u
+#define SWARM_ACOUSTIC_PATTERN_ESTOP               5u
+#define SWARM_ACOUSTIC_PATTERN_ECHO_PING           6u
+
+#define SWARM_ACOUSTIC_STATUS_FLAG_VALID           0x01u
+#define SWARM_ACOUSTIC_STATUS_FLAG_ACK             0x02u
+
+typedef struct SWARM_PACKED {                    /* 24 bytes */
+    uint32_t magic;            /* SWARM_MAGIC_ACOUSTIC_STATUS */
+    uint8_t  version;
+    uint8_t  drone_id;
+    uint8_t  pattern;
+    uint8_t  flags;
+    uint16_t seq;
+    uint32_t timestamp_ms;
+    uint16_t duration_ms;
+    uint16_t tone_hz;
+    uint16_t confidence;
+    uint32_t reserved0;
+    uint32_t reserved1;
+    uint16_t crc16;
+} AcousticStatusPacket;
+
+#define SWARM_ACOUSTIC_ECHO_FLAG_VALID       0x01u
+#define SWARM_ACOUSTIC_ECHO_FLAG_RANGE_VALID 0x02u
+#define SWARM_ACOUSTIC_ECHO_FLAG_ACK         0x04u
+
+typedef struct SWARM_PACKED {                    /* 24 bytes */
+    uint32_t magic;            /* SWARM_MAGIC_ACOUSTIC_ECHO */
+    uint8_t  version;
+    uint8_t  drone_id;
+    uint8_t  receiver_id;
+    uint8_t  flags;
+    uint16_t seq;
+    uint32_t timestamp_ms;
+    uint32_t ping_timestamp_ms;
+    uint32_t delay_us;
+    uint16_t range_mm;
+    uint8_t  confidence;
+    uint8_t  snr_db;
+    uint16_t crc16;
+} AcousticEchoPacket;
+
 typedef struct SWARM_PACKED {                    /* 32 bytes */
     uint32_t magic;            /* SWARM_MAGIC_MISSION_LEASE */
     uint8_t  version;
@@ -850,6 +901,10 @@ SWARM_STATIC_ASSERT(sizeof(AssessmentPacket) == 34, "AssessmentPacket must be 34
 SWARM_STATIC_ASSERT(offsetof(AssessmentPacket, crc16) == 32, "AssessmentPacket CRC offset");
 SWARM_STATIC_ASSERT(sizeof(DockNavPacket) == 34, "DockNavPacket must be 34 bytes");
 SWARM_STATIC_ASSERT(offsetof(DockNavPacket, crc16) == 32, "DockNavPacket CRC offset");
+SWARM_STATIC_ASSERT(sizeof(AcousticStatusPacket) == 30, "AcousticStatusPacket must be 30 bytes");
+SWARM_STATIC_ASSERT(offsetof(AcousticStatusPacket, crc16) == 28, "AcousticStatusPacket CRC offset");
+SWARM_STATIC_ASSERT(sizeof(AcousticEchoPacket) == 28, "AcousticEchoPacket must be 28 bytes");
+SWARM_STATIC_ASSERT(offsetof(AcousticEchoPacket, crc16) == 26, "AcousticEchoPacket CRC offset");
 SWARM_STATIC_ASSERT(sizeof(FiberPairPacket) == 48, "FiberPairPacket must be 48 bytes");
 SWARM_STATIC_ASSERT(offsetof(FiberPairPacket, crc16) == 46, "FiberPairPacket CRC offset");
 SWARM_STATIC_ASSERT(sizeof(FiberTrackPacket) == 34, "FiberTrackPacket must be 34 bytes");
