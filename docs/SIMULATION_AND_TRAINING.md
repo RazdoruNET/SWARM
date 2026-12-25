@@ -27,7 +27,7 @@
 flowchart LR
     subgraph SIM["sim/ — цифровой двойник роя"]
         RUN["sim_runner.py<br/>цикл 100 Гц, HUD, клавиши B/T/R/C, метрики CSV"]
-        VD["virtual_drone.py<br/>VirtualDrone × N<br/>PyBullet rigid body + PID/mixer<br/>5×VL53L1X rayTestBatch<br/>OV2640 render_fpv + HSV detector"]
+        VD["virtual_drone.py<br/>VirtualDrone × N<br/>Отдельный FC ESP32-WROOM-DA + CAM ESP32-CAM<br/>Отдельный onboard магнитный ESP32 + сменный fiber payload<br/>PyBullet rigid body + PID/mixer<br/>5×VL53L1X rayTestBatch"]
         RAD["swarm_radio.py<br/>ESP-NOW 15 Гц, RSSI path-loss<br/>Mission/Beacon/Relay TTL=16"]
         MAZE["maze_builder.py<br/>labyrinth_1..3 / testing_arena<br/>комнаты, коридоры, цель"]
         BR["sim_net_bridge.py<br/>UDP-роутер 5602 → localhost:5610+i<br/>JPEG chunking 1400 Б"]

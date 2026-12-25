@@ -9,6 +9,18 @@ photodiode/APD channel and a tension sensor.
 
 ## Hardware
 
+Independent-controller rule:
+
+* FC: separate ESP32-WROOM-DA.
+* Camera: separate ESP32-CAM or K230.
+* Magnetic detector: separate ESP32-WROOM-DA / ESP32 onboard/perimeter.
+* Fiber payload: separate ESP32-CAM/S3/K230 module.
+
+The fiber payload is a fifth independent controller: it is not executed inside
+the FC, CAM or the onboard magnetic detector. In a standard four-controller
+architecture the payload is an independent ESP32-CAM/S3/K230 module connected
+to the FC with UART only during pairing and as a track-advisory transport.
+
 * ESP32-CAM or ESP32-S3-CAM compatible controller
 * OV2640 camera or a 850/940 nm NIR-compatible replacement
 * 850 nm APD/photodiode input on ADC1
