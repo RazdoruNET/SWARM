@@ -1,0 +1,68 @@
+# Fiber-follower payload
+
+## Purpose
+
+The payload follows an active or visible optical-fiber line and publishes a
+protected track to the flight controller.  It does not infer a free-space
+fiber route on a camera alone: it combines visual line geometry, an IR
+photodiode/APD channel and a tension sensor.
+
+## Hardware
+
+* ESP32-CAM or ESP32-S3-CAM compatible controller
+* OV2640 camera or a 850/940 nm NIR-compatible replacement
+* 850 nm APD/photodiode input on ADC1
+* tension/load cell on ADC1
+* 2× 50 Hz pan/tilt servos
+* gripper/line clamp servo
+* 3.3 V logic isolating LDO
+* 5 V servo rail with 470–1000 µF local bulk capacitance
+* UART 921600 to the FC onboard UART
+
+The payload is mechanically limited to 52 × 42 × 18 mm.  The guide slot is
+mechanically coupled to a tension spring and must never transfer more than
+8 N of axial force to the fiber.
+
+## Wiring
+
+| Payload | FC |
+|---|---|
+| UART TX 14 | FC UART1 RX GPIO5 |
+| UART RX 15 | FC UART1 TX GPIO14 |
+| GND | FC GND |
+| 5 V | regulated 5 V payload rail |
+| IR photodiode | ADC34 |
+| tension/load cell | ADC35 |
+| pan servo | GPIO12 |
+| tilt servo | GPIO13 |
+| clamp servo | GPIO33 |
+
+The payload UART must remain isolated from FC motor-phase PWM and ESC noise.
+Use a common ground, 100 nF at the UART transceiver and a 220 Ω series
+resistor on each UART line.
+
+## Automatic pairing
+
+1. Payload sends `FIBER_PAIR HELLO` every 500 ms.
+2. FC returns `FIBER_PAIR CHALLENGE` with an 8-byte random nonce.
+3. Payload calculates `HMAC-SHA256(shared_key, nonce || payload_id || drone_id || firmware_version)` and returns the first 16 bytes.
+4. FC verifies the response. If valid, FC sends `PAIRED` and enables shared-vision fusion.
+5. Re-pair starts if no valid pair/track frame arrives for 3 seconds.
+
+`CHANGE_ME_FIBER_PAYLOAD_KEY` is rejected at runtime; deploy a unique per-fleet
+key to both `FIBER_AUTH_KEY` and `FC_FIBER_AUTH_KEY`.
+
+## Optical limitations
+
+* OV2640 without IR-cut: useful around 850–940 nm.
+* 1300/1550 nm bare-fiber systems require an InGaAs photodiode/APD.
+* Passive fiber that emits no measurable light will not be detected; use line
+  scattering, the clamped edge, or a low-energy 850 nm inspection beam.
+* A polarization-maintaining or screened cable can block visual detection.
+
+## Safety
+
+* No clamp closes unless tension is below 8 N and line confidence is >50%.
+* The gripper servo is released on UART loss, power loss or 3-second timeout.
+* The payload never arms motors or changes flight state.
+* Shared vision is advisory; FC requires line/tension validity and ToF clearance.

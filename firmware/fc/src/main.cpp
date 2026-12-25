@@ -10,6 +10,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <mbedtls/md.h>
 
 #include "protocol.h"
 #include "i2c_bus.h"
@@ -20,6 +21,10 @@
 #include "autonomous_nav.h"
 #include "dock_nav.h"
 #include "cqb_nav.h"
+
+#ifndef FC_FIBER_AUTH_KEY
+#define FC_FIBER_AUTH_KEY "CHANGE_ME_FIBER_PAYLOAD_KEY"
+#endif
 
 /* -------------------------------------------------------------------------- */
 /*  Timing / safety constants                                                 */
@@ -137,6 +142,26 @@ struct SharedVisionState {
 };
 static portMUX_TYPE g_shared_vision_mux = portMUX_INITIALIZER_UNLOCKED;
 static SharedVisionState g_shared_vision;
+
+/* Fiber payload pairing / optical track fusion. */
+static portMUX_TYPE g_fiber_mux = portMUX_INITIALIZER_UNLOCKED;
+struct FiberPayloadState {
+    bool paired = false;
+    bool track_valid = false;
+    uint8_t payload_id = 0;
+    uint8_t flags = 0;
+    uint8_t confidence = 0;
+    uint8_t fiber_kind = SWARM_FIBER_KIND_UNKNOWN;
+    int16_t line_x_cm = 0;
+    int16_t line_y_cm = 0;
+    int16_t angle_mdeg = 0;
+    int16_t tension_milli = 0;
+    uint16_t range_mm = 0;
+    uint32_t rx_ms = 0;
+};
+static FiberPayloadState g_fiber_payload;
+static uint8_t g_fiber_challenge[8] = {};
+static bool g_fiber_challenge_pending = false;
 
 /* Radar intercept order forwarded by the CAM (coordinates relative to the
  * radar node / launch site).  TTL guards against stale targets. */
@@ -269,6 +294,37 @@ extern "C" void fcInjectServerControl(const ControlPacket *pkt) {
 /*  UART RX callbacks (run in uart*_rx tasks on Core 0)                       */
 /* -------------------------------------------------------------------------- */
 
+static bool fiberVerifyPairResponse(const uint8_t challenge[8],
+                                    uint8_t payload_id,
+                                    uint8_t drone_id,
+                                    uint16_t firmware_version,
+                                    const uint8_t response[16]) {
+    if (strcmp(FC_FIBER_AUTH_KEY, "CHANGE_ME_FIBER_PAYLOAD_KEY") == 0) {
+        return false;
+    }
+    uint8_t data[14];
+    memcpy(data, challenge, 8);
+    data[8] = payload_id;
+    data[9] = drone_id;
+    data[10] = (uint8_t)(firmware_version & 0xff);
+    data[11] = (uint8_t)(firmware_version >> 8);
+    data[12] = 0;
+    data[13] = 0;
+    uint8_t mac[32];
+    const mbedtls_md_info_t *md =
+        mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (md == nullptr ||
+        mbedtls_md_hmac(md, (const uint8_t *)FC_FIBER_AUTH_KEY,
+                        strlen(FC_FIBER_AUTH_KEY), data, sizeof(data), mac) != 0) {
+        return false;
+    }
+    uint8_t diff = 0;
+    for (uint8_t i = 0; i < 16; ++i) {
+        diff |= (uint8_t)(mac[i] ^ response[i]);
+    }
+    return diff == 0;
+}
+
 static void handleMagUnifiedFrame(uint8_t type, const uint8_t *payload,
                                   uint16_t len) {
     if (type != SWARM_UART_TYPE_MAG_UNIFIED || len != sizeof(MagUnifiedPacket)) {
@@ -314,6 +370,122 @@ static void handleMagUnifiedFrame(uint8_t type, const uint8_t *payload,
 static void onOnboardUartFrame(void *user, uint8_t type,
                                const uint8_t *payload, uint16_t len) {
     (void)user;
+    if (type == SWARM_UART_TYPE_FIBER_PAIR &&
+        len == sizeof(FiberPairPacket)) {
+        FiberPairPacket pkt;
+        memcpy(&pkt, payload, sizeof(pkt));
+        if (!swarm_validate_fiber_pair(&pkt)) {
+            return;
+        }
+        if (pkt.payload_id == 0) {
+            return;
+        }
+        if (pkt.state == SWARM_FIBER_PAIR_STATE_HELLO) {
+            esp_fill_random(g_fiber_challenge, sizeof(g_fiber_challenge));
+            g_fiber_challenge_pending = true;
+            FiberPairPacket challenge{};
+            challenge.magic = SWARM_MAGIC_FIBER_PAIR;
+            challenge.version = SWARM_VERSION;
+            challenge.payload_id = pkt.payload_id;
+            challenge.drone_id = g_drone_id;
+            challenge.state = SWARM_FIBER_PAIR_STATE_CHALLENGE;
+            challenge.flags = SWARM_FIBER_PAIR_FLAG_CAPTURE_READY;
+            challenge.seq = pkt.seq;
+            challenge.timestamp_ms = millis();
+            memcpy(challenge.challenge, g_fiber_challenge,
+                   sizeof(g_fiber_challenge));
+            challenge.firmware_version = pkt.firmware_version;
+            challenge.battery_mv = pkt.battery_mv;
+            challenge.crc16 =
+                swarm_crc16_prefix(&challenge,
+                                   offsetof(FiberPairPacket, crc16));
+            onboard_uart.sendFrame(SWARM_UART_TYPE_FIBER_PAIR,
+                                   &challenge, sizeof(challenge));
+            return;
+        }
+        if (pkt.state == SWARM_FIBER_PAIR_STATE_RESPONSE &&
+            g_fiber_challenge_pending) {
+            const bool hmac_ok = fiberVerifyPairResponse(
+                g_fiber_challenge, pkt.payload_id, pkt.drone_id,
+                pkt.firmware_version, pkt.response);
+            if (!hmac_ok) {
+                taskENTER_CRITICAL(&g_fiber_mux);
+                g_fiber_payload.paired = false;
+                g_fiber_payload.track_valid = false;
+                taskEXIT_CRITICAL(&g_fiber_mux);
+                Serial.println("[FC] fiber payload pairing rejected");
+                return;
+            }
+            g_fiber_challenge_pending = false;
+            taskENTER_CRITICAL(&g_fiber_mux);
+            g_fiber_payload.paired = true;
+            g_fiber_payload.payload_id = pkt.payload_id;
+            g_fiber_payload.flags = SWARM_FIBER_PAIR_FLAG_HMAC_PROVEN |
+                                     SWARM_FIBER_PAIR_FLAG_CAPTURE_READY;
+            g_fiber_payload.rx_ms = millis();
+            taskEXIT_CRITICAL(&g_fiber_mux);
+
+            FiberPairPacket paired{};
+            paired.magic = SWARM_MAGIC_FIBER_PAIR;
+            paired.version = SWARM_VERSION;
+            paired.payload_id = pkt.payload_id;
+            paired.drone_id = g_drone_id;
+            paired.state = SWARM_FIBER_PAIR_STATE_PAIRED;
+            paired.flags = SWARM_FIBER_PAIR_FLAG_HMAC_PROVEN |
+                           SWARM_FIBER_PAIR_FLAG_CAPTURE_READY |
+                           SWARM_FIBER_PAIR_FLAG_SHARED_VISION;
+            paired.seq = pkt.seq;
+            paired.timestamp_ms = millis();
+            paired.firmware_version = pkt.firmware_version;
+            paired.battery_mv = pkt.battery_mv;
+            paired.crc16 =
+                swarm_crc16_prefix(&paired, offsetof(FiberPairPacket, crc16));
+            onboard_uart.sendFrame(SWARM_UART_TYPE_FIBER_PAIR,
+                                   &paired, sizeof(paired));
+            Serial.printf("[FC] fiber payload paired id=%u drone=%u\n",
+                          (unsigned)pkt.payload_id,
+                          (unsigned)g_drone_id);
+            return;
+        }
+        return;
+    }
+    if (type == SWARM_UART_TYPE_FIBER_TRACK &&
+        len == sizeof(FiberTrackPacket)) {
+        FiberTrackPacket pkt;
+        memcpy(&pkt, payload, sizeof(pkt));
+        if (!swarm_validate_fiber_track(&pkt)) {
+            return;
+        }
+        taskENTER_CRITICAL(&g_fiber_mux);
+        if (g_fiber_payload.paired &&
+            g_fiber_payload.payload_id == pkt.payload_id) {
+            g_fiber_payload.track_valid =
+                (pkt.flags & SWARM_FIBER_TRACK_FLAG_VALID) != 0 &&
+                pkt.state == SWARM_FIBER_TRACK_STATE_LOCKED;
+            g_fiber_payload.flags = pkt.flags;
+            g_fiber_payload.confidence = pkt.confidence;
+            g_fiber_payload.fiber_kind = pkt.fiber_kind;
+            g_fiber_payload.line_x_cm = pkt.line_x_cm;
+            g_fiber_payload.line_y_cm = pkt.line_y_cm;
+            g_fiber_payload.angle_mdeg = pkt.angle_mdeg;
+            g_fiber_payload.tension_milli = pkt.tension_milli;
+            g_fiber_payload.range_mm = pkt.range_mm;
+            g_fiber_payload.rx_ms = millis();
+        }
+        taskEXIT_CRITICAL(&g_fiber_mux);
+        if (g_fiber_payload.track_valid) {
+            taskENTER_CRITICAL(&g_shared_vision_mux);
+            g_shared_vision.valid = true;
+            g_shared_vision.rel_cm[0] = pkt.line_x_cm;
+            g_shared_vision.rel_cm[1] = pkt.line_y_cm;
+            g_shared_vision.rel_cm[2] = 0;
+            g_shared_vision.dist_mm = pkt.range_mm;
+            g_shared_vision.confidence = pkt.confidence;
+            g_shared_vision.rx_ms = millis();
+            taskEXIT_CRITICAL(&g_shared_vision_mux);
+        }
+        return;
+    }
     handleMagUnifiedFrame(type, payload, len);
 }
 

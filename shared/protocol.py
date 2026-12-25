@@ -40,6 +40,8 @@ SWARM_MAGIC_RADAR_INTERCEPT = 0x53575249
 SWARM_MAGIC_MISSION_LEASE = 0x53574D4C
 SWARM_MAGIC_ASSESS = 0x53574153
 SWARM_MAGIC_DOCK_NAV = 0x5357444E
+SWARM_MAGIC_FIBER_PAIR = 0x53574650
+SWARM_MAGIC_FIBER_TRACK = 0x53574654
 
 SWARM_UDP_PORT_VIDEO = 5600
 SWARM_UDP_PORT_TELEM = 5601
@@ -228,6 +230,8 @@ SWARM_UART_TYPE_RADAR_STATUS = 0x0C
 SWARM_UART_TYPE_RADAR_INTERCEPT = 0x0D
 SWARM_UART_TYPE_MISSION_LEASE = 0x0E
 SWARM_UART_TYPE_DOCK_NAV = 0x0F
+SWARM_UART_TYPE_FIBER_PAIR = 0x10
+SWARM_UART_TYPE_FIBER_TRACK = 0x11
 SWARM_UART_MAX_PAYLOAD = 128
 
 # ---------------------------------------------------------------------------
@@ -256,6 +260,8 @@ RADAR_INTERCEPT_STRUCT = struct.Struct("<I6BHIhhhhhHBBH")
 MISSION_LEASE_STRUCT = struct.Struct("<I6B5HIIBBH")
 ASSESS_STRUCT = struct.Struct("<IBBBBBBHIhhH4HBBH")
 DOCK_NAV_STRUCT = struct.Struct("<IBBBBHIhhhhHhHHhH")
+FIBER_PAIR_STRUCT = struct.Struct("<I5BHI8s16sHH3BH")
+FIBER_TRACK_STRUCT = struct.Struct("<IBBBBBHIBB6hHBH")
 
 assert CONTROL_STRUCT.size == 24
 assert TELEMETRY_STRUCT.size == 86
@@ -278,6 +284,8 @@ assert RADAR_INTERCEPT_STRUCT.size == 32
 assert MISSION_LEASE_STRUCT.size == 32
 assert ASSESS_STRUCT.size == 34
 assert DOCK_NAV_STRUCT.size == 34
+assert FIBER_PAIR_STRUCT.size == 48
+assert FIBER_TRACK_STRUCT.size == 34
 
 
 def _make_crc_table() -> List[int]:
@@ -1343,6 +1351,32 @@ SWARM_DOCK_NAV_FLAG_CHARGING = 0x10
 SWARM_DOCK_NAV_FLAG_FULL = 0x20
 SWARM_DOCK_RANGE_UNKNOWN = 0xFFFF
 
+SWARM_FIBER_PAIR_STATE_HELLO = 1
+SWARM_FIBER_PAIR_STATE_CHALLENGE = 2
+SWARM_FIBER_PAIR_STATE_RESPONSE = 3
+SWARM_FIBER_PAIR_STATE_PAIRED = 4
+SWARM_FIBER_PAIR_STATE_LOST = 5
+
+SWARM_FIBER_PAIR_FLAG_HMAC_PROVEN = 0x01
+SWARM_FIBER_PAIR_FLAG_CAPTURE_READY = 0x02
+SWARM_FIBER_PAIR_FLAG_SHARED_VISION = 0x04
+SWARM_FIBER_PAIR_FLAG_OVERCURRENT = 0x80
+
+SWARM_FIBER_TRACK_STATE_SEARCH = 1
+SWARM_FIBER_TRACK_STATE_LOCKED = 2
+SWARM_FIBER_TRACK_STATE_LOST = 3
+
+SWARM_FIBER_TRACK_FLAG_VALID = 0x01
+SWARM_FIBER_TRACK_FLAG_LINE_VALID = 0x02
+SWARM_FIBER_TRACK_FLAG_IR_VALID = 0x04
+SWARM_FIBER_TRACK_FLAG_TENSION_OK = 0x08
+SWARM_FIBER_TRACK_FLAG_ALERT = 0x80
+
+SWARM_FIBER_KIND_UNKNOWN = 0
+SWARM_FIBER_KIND_GLASS = 1
+SWARM_FIBER_KIND_PLASTIC = 2
+SWARM_FIBER_KIND_COATED = 3
+
 
 @dataclass
 class DockNavPacket:
@@ -1412,6 +1446,129 @@ class DockNavPacket:
     @property
     def battery_full(self) -> bool:
         return bool(self.flags & SWARM_DOCK_NAV_FLAG_FULL)
+
+
+@dataclass
+class FiberPairPacket:
+    magic: int = SWARM_MAGIC_FIBER_PAIR
+    version: int = SWARM_VERSION
+    payload_id: int = 0
+    drone_id: int = 0
+    state: int = SWARM_FIBER_PAIR_STATE_HELLO
+    flags: int = 0
+    seq: int = 0
+    timestamp_ms: int = 0
+    challenge: bytes = bytes(8)
+    response: bytes = bytes(16)
+    firmware_version: int = 0
+    battery_mv: int = 0
+    reserved0: int = 0
+    reserved1: int = 0
+    pad: int = 0
+    crc16: int = 0
+
+    def _values(self) -> tuple:
+        return (
+            self.magic, self.version, self.payload_id, self.drone_id,
+            self.state, self.flags, self.seq, self.timestamp_ms,
+            bytes(self.challenge[:8]).ljust(8, b"\0"),
+            bytes(self.response[:16]).ljust(16, b"\0"),
+            self.firmware_version, self.battery_mv,
+            self.reserved0, self.reserved1, self.pad, self.crc16,
+        )
+
+    def pack(self) -> bytes:
+        body = FIBER_PAIR_STRUCT.pack(*self._values()[:-1], 0)
+        crc = crc16_ccitt(body[:-2])
+        return body[:-2] + struct.pack("<H", crc)
+
+    @classmethod
+    def unpack(cls, data: bytes) -> "FiberPairPacket":
+        if len(data) != FIBER_PAIR_STRUCT.size:
+            raise ValueError("FiberPairPacket size != 48")
+        v = FIBER_PAIR_STRUCT.unpack(data)
+        return cls(
+            magic=v[0], version=v[1], payload_id=v[2], drone_id=v[3],
+            state=v[4], flags=v[5], seq=v[6], timestamp_ms=v[7],
+            challenge=v[8], response=v[9], firmware_version=v[10],
+            battery_mv=v[11], reserved0=v[12], reserved1=v[13],
+            pad=v[14], crc16=v[15],
+        )
+
+    def valid(self) -> bool:
+        body = FIBER_PAIR_STRUCT.pack(*self._values())
+        return (
+            self.magic == SWARM_MAGIC_FIBER_PAIR
+            and self.version == SWARM_VERSION
+            and SWARM_FIBER_PAIR_STATE_HELLO <= self.state <= SWARM_FIBER_PAIR_STATE_LOST
+            and self.payload_id != 0
+            and self.crc16 == crc16_ccitt(body[:-2])
+        )
+
+
+@dataclass
+class FiberTrackPacket:
+    magic: int = SWARM_MAGIC_FIBER_TRACK
+    version: int = SWARM_VERSION
+    payload_id: int = 0
+    drone_id: int = 0
+    state: int = SWARM_FIBER_TRACK_STATE_SEARCH
+    flags: int = 0
+    seq: int = 0
+    timestamp_ms: int = 0
+    confidence: int = 0
+    fiber_kind: int = SWARM_FIBER_KIND_UNKNOWN
+    line_x_cm: int = 0
+    line_y_cm: int = 0
+    angle_mdeg: int = 0
+    tension_milli: int = 0
+    ir_power_db_x10: int = -1000
+    range_mm: int = 0
+    bearing_mdeg: int = 0
+    reserved: int = 0
+    crc16: int = 0
+
+    def _values(self) -> tuple:
+        return (
+            self.magic, self.version, self.payload_id, self.drone_id,
+            self.state, self.flags, self.seq, self.timestamp_ms,
+            self.confidence, self.fiber_kind,
+            self.line_x_cm, self.line_y_cm, self.angle_mdeg,
+            self.tension_milli, self.ir_power_db_x10,
+            self.range_mm, self.bearing_mdeg, self.reserved, self.crc16,
+        )
+
+    def pack(self) -> bytes:
+        body = FIBER_TRACK_STRUCT.pack(*self._values()[:-1], 0)
+        crc = crc16_ccitt(body[:-2])
+        return body[:-2] + struct.pack("<H", crc)
+
+    @classmethod
+    def unpack(cls, data: bytes) -> "FiberTrackPacket":
+        if len(data) != FIBER_TRACK_STRUCT.size:
+            raise ValueError("FiberTrackPacket size != 34")
+        v = FIBER_TRACK_STRUCT.unpack(data)
+        return cls(
+            magic=v[0], version=v[1], payload_id=v[2], drone_id=v[3],
+            state=v[4], flags=v[5], seq=v[6], timestamp_ms=v[7],
+            confidence=v[8], fiber_kind=v[9], line_x_cm=v[10],
+            line_y_cm=v[11], angle_mdeg=v[12], tension_milli=v[13],
+            ir_power_db_x10=v[14], range_mm=v[15],
+            bearing_mdeg=v[16], reserved=v[17], crc16=v[18],
+        )
+
+    def valid(self) -> bool:
+        body = FIBER_TRACK_STRUCT.pack(*self._values())
+        return (
+            self.magic == SWARM_MAGIC_FIBER_TRACK
+            and self.version == SWARM_VERSION
+            and SWARM_FIBER_TRACK_STATE_SEARCH <= self.state <= SWARM_FIBER_TRACK_STATE_LOST
+            and 0 <= self.confidence <= 100
+            and self.fiber_kind <= SWARM_FIBER_KIND_COATED
+            and self.range_mm <= 10000
+            and -180000 <= self.bearing_mdeg <= 180000
+            and self.crc16 == crc16_ccitt(body[:-2])
+        )
 
 
 # ---------------------------------------------------------------------------

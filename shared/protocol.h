@@ -38,6 +38,8 @@ extern "C" {
 #define SWARM_MAGIC_MISSION_LEASE     0x53574D4CUL  /* "SWML" server -> drone mission lease */
 #define SWARM_MAGIC_ASSESS            0x53574153UL  /* "SWAS" CAM -> server target assessment */
 #define SWARM_MAGIC_DOCK_NAV          0x5357444EUL  /* "SWDN" dock nav/beacon/charge status */
+#define SWARM_MAGIC_FIBER_PAIR        0x53574650UL  /* "SWFP" fiber payload pairing */
+#define SWARM_MAGIC_FIBER_TRACK       0x53574654UL  /* "SWFT" fiber payload vision/tension track */
 
 #define SWARM_UDP_PORT_VIDEO          5600u
 #define SWARM_UDP_PORT_TELEM          5601u
@@ -212,6 +214,8 @@ extern "C" {
 #define SWARM_UART_TYPE_RADAR_INTERCEPT 0x0Du /* CAM -> FC: RadarInterceptPacket */
 #define SWARM_UART_TYPE_MISSION_LEASE 0x0Eu  /* CAM -> FC: MissionLeasePacket */
 #define SWARM_UART_TYPE_DOCK_NAV      0x0Fu  /* CAM/dock link -> FC: DockNavPacket */
+#define SWARM_UART_TYPE_FIBER_PAIR    0x10u /* FC/payload fiber-payload pairing */
+#define SWARM_UART_TYPE_FIBER_TRACK   0x11u /* fiber-payload vision/tension track */
 #define SWARM_UART_MAX_PAYLOAD        128u
 #define SWARM_UART_FRAME_MAX          (5u + SWARM_UART_MAX_PAYLOAD + 2u)
 
@@ -630,6 +634,77 @@ typedef struct SWARM_PACKED {                    /* 34 bytes */
     uint16_t crc16;                /* over bytes [0..31] */
 } DockNavPacket;
 
+/* Fiber-payload pairing and tracking channel.
+ * Payload -> FC: HELLO/RESPONSE/TRACK; FC -> payload: CHALLENGE/PAIR_CONFIRM.
+ * The PAIR response is a 16-byte truncated HMAC-SHA256 over the 8-byte
+ * challenge plus payload_id/drone_id/firmware identity. */
+#define SWARM_FIBER_PAIR_STATE_HELLO       1u
+#define SWARM_FIBER_PAIR_STATE_CHALLENGE   2u
+#define SWARM_FIBER_PAIR_STATE_RESPONSE    3u
+#define SWARM_FIBER_PAIR_STATE_PAIRED      4u
+#define SWARM_FIBER_PAIR_STATE_LOST        5u
+
+#define SWARM_FIBER_PAIR_FLAG_HMAC_PROVEN  0x01u
+#define SWARM_FIBER_PAIR_FLAG_CAPTURE_READY 0x02u
+#define SWARM_FIBER_PAIR_FLAG_SHARED_VISION 0x04u
+#define SWARM_FIBER_PAIR_FLAG_OVERCURRENT  0x80u
+
+typedef struct SWARM_PACKED {                    /* 48 bytes */
+    uint32_t magic;            /* SWARM_MAGIC_FIBER_PAIR */
+    uint8_t  version;
+    uint8_t  payload_id;
+    uint8_t  drone_id;
+    uint8_t  state;            /* SWARM_FIBER_PAIR_STATE_* */
+    uint8_t  flags;
+    uint16_t seq;
+    uint32_t timestamp_ms;
+    uint8_t  challenge[8];
+    uint8_t  response[16];     /* truncated HMAC-SHA256 */
+    uint16_t firmware_version;
+    uint16_t battery_mv;
+    uint8_t  reserved0;
+    uint8_t  reserved1;
+    uint8_t  pad;
+    uint16_t crc16;
+} FiberPairPacket;
+
+#define SWARM_FIBER_TRACK_STATE_SEARCH  1u
+#define SWARM_FIBER_TRACK_STATE_LOCKED  2u
+#define SWARM_FIBER_TRACK_STATE_LOST    3u
+
+#define SWARM_FIBER_TRACK_FLAG_VALID       0x01u
+#define SWARM_FIBER_TRACK_FLAG_LINE_VALID  0x02u
+#define SWARM_FIBER_TRACK_FLAG_IR_VALID    0x04u
+#define SWARM_FIBER_TRACK_FLAG_TENSION_OK  0x08u
+#define SWARM_FIBER_TRACK_FLAG_ALERT       0x80u
+
+#define SWARM_FIBER_KIND_UNKNOWN 0u
+#define SWARM_FIBER_KIND_GLASS   1u
+#define SWARM_FIBER_KIND_PLASTIC 2u
+#define SWARM_FIBER_KIND_COATED  3u
+
+typedef struct SWARM_PACKED {                    /* 34 bytes */
+    uint32_t magic;            /* SWARM_MAGIC_FIBER_TRACK */
+    uint8_t  version;
+    uint8_t  payload_id;
+    uint8_t  drone_id;
+    uint8_t  state;
+    uint8_t  flags;
+    uint16_t seq;
+    uint32_t timestamp_ms;
+    uint8_t  confidence;       /* 0..100 */
+    uint8_t  fiber_kind;
+    int16_t  line_x_cm;
+    int16_t  line_y_cm;
+    int16_t  angle_mdeg;
+    int16_t  tension_milli;
+    int16_t  ir_power_db_x10;
+    uint16_t range_mm;
+    int16_t  bearing_mdeg;
+    uint8_t  reserved;
+    uint16_t crc16;
+} FiberTrackPacket;
+
 typedef struct SWARM_PACKED {                    /* 32 bytes */
     uint32_t magic;            /* SWARM_MAGIC_MISSION_LEASE */
     uint8_t  version;
@@ -775,6 +850,10 @@ SWARM_STATIC_ASSERT(sizeof(AssessmentPacket) == 34, "AssessmentPacket must be 34
 SWARM_STATIC_ASSERT(offsetof(AssessmentPacket, crc16) == 32, "AssessmentPacket CRC offset");
 SWARM_STATIC_ASSERT(sizeof(DockNavPacket) == 34, "DockNavPacket must be 34 bytes");
 SWARM_STATIC_ASSERT(offsetof(DockNavPacket, crc16) == 32, "DockNavPacket CRC offset");
+SWARM_STATIC_ASSERT(sizeof(FiberPairPacket) == 48, "FiberPairPacket must be 48 bytes");
+SWARM_STATIC_ASSERT(offsetof(FiberPairPacket, crc16) == 46, "FiberPairPacket CRC offset");
+SWARM_STATIC_ASSERT(sizeof(FiberTrackPacket) == 34, "FiberTrackPacket must be 34 bytes");
+SWARM_STATIC_ASSERT(offsetof(FiberTrackPacket, crc16) == 32, "FiberTrackPacket CRC offset");
 
 /* -------------------------------------------------------------------------- */
 /*  CRC16-CCITT (poly 0x1021, init 0xFFFF, no final xor)                      */
@@ -993,6 +1072,26 @@ static inline int swarm_validate_assess(const AssessmentPacket *p) {
 static inline int swarm_validate_dock_nav(const DockNavPacket *p) {
     return p->magic == SWARM_MAGIC_DOCK_NAV && p->version == SWARM_VERSION &&
            p->crc16 == swarm_crc16_prefix(p, offsetof(DockNavPacket, crc16));
+}
+
+static inline int swarm_validate_fiber_pair(const FiberPairPacket *p) {
+    return p->magic == SWARM_MAGIC_FIBER_PAIR && p->version == SWARM_VERSION &&
+           p->state >= SWARM_FIBER_PAIR_STATE_HELLO &&
+           p->state <= SWARM_FIBER_PAIR_STATE_LOST &&
+           p->payload_id != 0 &&
+           p->crc16 == swarm_crc16_prefix(p, offsetof(FiberPairPacket, crc16));
+}
+
+static inline int swarm_validate_fiber_track(const FiberTrackPacket *p) {
+    return p->magic == SWARM_MAGIC_FIBER_TRACK && p->version == SWARM_VERSION &&
+           p->state >= SWARM_FIBER_TRACK_STATE_SEARCH &&
+           p->state <= SWARM_FIBER_TRACK_STATE_LOST &&
+           p->confidence <= 100u &&
+           p->fiber_kind <= SWARM_FIBER_KIND_COATED &&
+           p->range_mm <= 10000u &&
+           p->bearing_mdeg >= -180000 && p->bearing_mdeg <= 180000 &&
+           p->tension_milli >= -1000 && p->tension_milli <= 10000 &&
+           p->crc16 == swarm_crc16_prefix(p, offsetof(FiberTrackPacket, crc16));
 }
 
 static inline int swarm_assess_is_non_threat(uint8_t state) {
