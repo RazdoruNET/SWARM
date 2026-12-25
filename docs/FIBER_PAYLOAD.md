@@ -60,6 +60,33 @@ key to both `FIBER_AUTH_KEY` and `FC_FIBER_AUTH_KEY`.
   scattering, the clamped edge, or a low-energy 850 nm inspection beam.
 * A polarization-maintaining or screened cable can block visual detection.
 
+## Hardware profiles
+
+### Budget / ESP32-S3-CAM
+
+* Controller: ESP32-S3-CAM N16R8 or ESP32-S3 N16R8 dev board.
+* Camera: OV9281 mono global shutter, or OV2640 only for low-cost tests.
+* IR: 850 nm LED/VCSEL + Si photodiode/TIA.
+* Processing: local ESP32 vision, HMAC pairing, 10 Hz track packet.
+* Estimated mass: 90 g payload core.
+* Estimated BOM: 5,000–12,000 RUB.
+* Time scale: 120 FPS at low resolution.
+
+PlatformIO environment: `esp32s3-fiber-budget`.
+
+### High-end / CanMV K230
+
+* Controller: CanMV K230 + ESP32-S3 UART/servo adapter.
+* Camera: OV9281 mono global shutter.
+* IR: InGaAs photodiode/APD for 1300/1550 nm.
+* Processing: K230 line segmentation/NN/localisation; ESP32-S3 handles
+  servo safety and pairing.
+* Estimated mass: 220 g core before mechanical clamp.
+* Estimated BOM: 25,000–60,000 RUB.
+* Time scale: 60 FPS at 640×480.
+
+Host implementation: `firmware/payload_fiber/k230/fiber_payload.py`.
+
 ## Safety
 
 * No clamp closes unless tension is below 8 N and line confidence is >50%.
