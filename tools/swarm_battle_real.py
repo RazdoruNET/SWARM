@@ -221,6 +221,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--entry-delay", type=float, default=3.0)
     ap.add_argument("--mannequin-speed", type=float, default=0.8)
     ap.add_argument("--max-seconds", type=float, default=45.0)
+    ap.add_argument("--drones", type=int, default=6,
+                    help="coordinated swarm drones (supported 6..10)")
+    ap.add_argument("--intruders", type=int, default=6,
+                    help="assault team count, including the saboteur")
+    ap.add_argument("--robot-dogs", type=int, default=2,
+                    help="robot-dog opponents")
+    ap.add_argument("--facility", default="CENTRAL RETAIL COMPLEX",
+                    help="facility label in video metadata")
     ap.add_argument("--hold-after", type=float, default=0.9,
                     help="extra seconds recorded after the last intruder is down")
     ap.add_argument("--no-render", action="store_true",
@@ -261,16 +269,23 @@ def main(argv: Optional[List[str]] = None) -> int:
             - maze.cell_center(*rc)[1])
 
         saboteur_post = _saboteur_post(maze, mothership_cell)
+        drone_count = max(6, min(10, int(args.drones)))
+        intruder_count = max(6, min(10, int(args.intruders)))
+        dog_count = max(0, int(args.robot_dogs))
         scenario = RaidScenario(
             client, maze, rng=random.Random(args.seed * 31 + 7),
-            assault_count=3, mannequin_speed=args.mannequin_speed,
+            assault_count=intruder_count, mannequin_speed=args.mannequin_speed,
             entry_delay_s=args.entry_delay, owner_cell=owner_cell,
             mothership_cell=mothership_cell,
-            saboteur_post_cell=saboteur_post, shooters=2)
+            saboteur_post_cell=saboteur_post, shooters=intruder_count,
+            robot_dogs=dog_count)
 
-        staging = _parse_staging(args.staging, maze, scenario)
+        roles = ("ram", "ram", "pyro", "shock") + tuple(
+            ("ram", "scout", "pyro", "shock")[i % 4]
+            for i in range(max(0, drone_count - 4)))
+        staging = _staging_cells(maze, scenario, drone_count)
         drones: Dict[int, VirtualDrone] = {}
-        for i, (cell, role) in enumerate(zip(staging, ROLES)):
+        for i, (cell, role) in enumerate(zip(staging, roles)):
             did = i + 1
             x, y = maze.cell_center(*cell)
             drone = VirtualDrone(
@@ -293,9 +308,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"[raid] owner room cell={owner_cell} "
               f"mothership cell={mothership_cell} "
               f"entries={scenario.entry_cells[:3]} "
-              f"staging={staging}")
+              f"staging={staging} facility={args.facility}")
         print(f"[raid] saboteur post={scenario.saboteur_post_cell} "
-              f"roles={ROLES}")
+              f"roles={roles} intruders={intruder_count} "
+              f"robot_dogs={dog_count}")
 
         mothership_online = True
 
@@ -375,7 +391,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 status_color = ((120, 255, 120) if scenario.mothership_alive
                                 else (90, 190, 255))
                 for idx, panel in enumerate(panels):
-                    _label(panel, f"REAL SIM  T+{t:05.2f}s  1.0x", (10, 18),
+                    _label(panel,
+                           f"{args.facility}  REAL SIM  T+{t:05.2f}s  1.0x",
+                           (10, 18),
                            color=(245, 245, 245), scale=0.42)
                     _label(panel, status, (10, 36), color=status_color,
                            scale=0.44)

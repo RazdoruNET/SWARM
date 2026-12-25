@@ -181,13 +181,14 @@ class RaidScenario(TrainingScenario):
                  saboteur_post_cell: Optional[Tuple[int, int]] = None,
                  saboteur_fire_at: float = 4.6, shooters: int = 2,
                  saboteur_retreat: bool = True,
-                 saboteur_rendezvous: Optional[Tuple[int, int]] = None) -> None:
+                 saboteur_rendezvous: Optional[Tuple[int, int]] = None,
+                 robot_dogs: int = 0) -> None:
         super().__init__(
             client, maze, rng=rng or random.Random(4242),
             count=int(assault_count) + 1, armed_ratio=1.0,
             mannequin_speed=mannequin_speed, surrender_distance=0.0,
             assault=True, assault_headstart=0.0, ram_sprint=True,
-            shooters=shooters, evade=False)
+            shooters=shooters, evade=False, robot_dogs=robot_dogs)
         self.entry_delay_s = float(entry_delay_s)
         self.owner: Optional[Owner] = None
         self.neutralized: Dict[int, float] = {}
