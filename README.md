@@ -32,7 +32,7 @@
 **Ключевые каталоги:**
 
 - **ПАК «Периметр»:** [server](./server) · [firmware/perimeter](./firmware/perimeter) · [firmware/radar_v1_lens](./firmware/radar_v1_lens) · [firmware/radar_v2_ti](./firmware/radar_v2_ti) · [tools/fresnel_lens](./tools/fresnel_lens)
-- **ПАК «Рой»:** [firmware/fc](./firmware/fc) · [firmware/cam](./firmware/cam) · [firmware/onboard](./firmware/onboard) · [sim](./sim)
+- **ПАК «Рой»:** [firmware/fc](./firmware/fc) · [firmware/cam](./firmware/cam) · [firmware/onboard](./firmware/onboard) · [fiber payload](./firmware/payload_fiber) · [sim](./sim)
 
 <a id="screenshots"></a>
 ### Скриншоты веб-консоли
@@ -412,7 +412,7 @@ M4 (RL, CW)  = T + roll - pitch - yaw
 ---
 
 <a id="damaged-flight"></a>
-## Поврежденный полёт и аварийное сохранение курса
+## Повреждённый полёт и аварийное сохранение курса
 
 SITL и прошивка поддерживают двухуровневую деградацию борта:
 
