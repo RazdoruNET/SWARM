@@ -84,6 +84,7 @@ void PidMixer::reset() {
     rate_roll_.reset();
     rate_pitch_.reset();
     rate_yaw_.reset();
+    for (int i = 0; i < MOTOR_COUNT; ++i) failed_motor_[i] = false;
 }
 
 void PidMixer::update(float dt,
@@ -140,6 +141,13 @@ void PidMixer::mix(uint16_t throttle, float roll, float pitch, float yaw,
     }
 
     float t = (float)throttle;
+    int failed_count = 0;
+    for (int i = 0; i < MOTOR_COUNT; ++i) {
+        if (failed_motor_[i]) ++failed_count;
+    }
+    if (failed_count > 0) {
+        t = clampf(t, (float)MOTOR_IDLE, 720.0f);
+    }
     if (t < (float)MOTOR_IDLE) {
         t = (float)MOTOR_IDLE;
     }
@@ -163,9 +171,27 @@ void PidMixer::mix(uint16_t throttle, float roll, float pitch, float yaw,
     }
 }
 
+void PidMixer::setFailedMotors(const uint8_t failed[MOTOR_COUNT]) {
+    int failed_count = 0;
+    for (int i = 0; i < MOTOR_COUNT; ++i) {
+        failed_motor_[i] = failed[i] != 0;
+        if (failed_motor_[i]) ++failed_count;
+    }
+    if (failed_count >= MOTOR_COUNT - 1) {
+        for (int i = 0; i < MOTOR_COUNT; ++i) failed_motor_[i] = true;
+    }
+}
+
+void PidMixer::getFailedMotors(uint8_t out[MOTOR_COUNT]) const {
+    for (int i = 0; i < MOTOR_COUNT; ++i) {
+        out[i] = failed_motor_[i] ? 1u : 0u;
+    }
+}
+
 void PidMixer::writeMotors(const uint16_t motor_out[MOTOR_COUNT]) {
     for (int i = 0; i < MOTOR_COUNT; ++i) {
         uint32_t v = motor_out[i];
+        if (failed_motor_[i]) v = 0;
         if (v > MOTOR_MAX) {
             v = MOTOR_MAX;
         }

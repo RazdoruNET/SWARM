@@ -71,6 +71,12 @@ public:
     void writeMotors(const uint16_t motor_out[MOTOR_COUNT]);
     void stopAll();
 
+    /* Damage-accommodation mixer: failed motors are zeroed and the remaining
+     * motors are capped at 720. The FC must still obey ToF/attitude limits.
+     * 0..MOTOR_COUNT-1 are motor indices. */
+    void setFailedMotors(const uint8_t failed[MOTOR_COUNT]);
+    void getFailedMotors(uint8_t out[MOTOR_COUNT]) const;
+
 private:
     PidController angle_roll_;
     PidController angle_pitch_;
@@ -78,4 +84,5 @@ private:
     PidController rate_pitch_;
     PidController rate_yaw_;
     bool initialized_ = false;
+    bool failed_motor_[MOTOR_COUNT] = {false, false, false, false};
 };

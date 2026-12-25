@@ -841,6 +841,14 @@ class VirtualDrone:
         self.hull_hp = DRONE_HULL_HP
         self.damage_events = 0
         self.last_damage_time = -1e9
+        self.failed_motors = set()
+        self.com_offset_x_m = 0.0
+        self.com_offset_y_m = 0.0
+        self.damaged_flight = False
+        self.failed_motors = set()
+        self.com_offset_x_m = 0.0
+        self.com_offset_y_m = 0.0
+        self.damaged_flight = False
         self.optics_blind_until = -1e9
         self.smoke_until = -1e9
         self.sensor_failures = 0
@@ -1086,6 +1094,51 @@ class VirtualDrone:
         if not already:
             self.sensor_failures += 1
         return not already
+
+    def apply_motor_damage(self, motor_index: int, now: float,
+                           com_shift_m: Tuple[float, float] = (0.0, 0.0)
+                           ) -> bool:
+        """Damage up to two motors; a third failed motor grounds the drone."""
+        idx = max(0, min(3, int(motor_index)))
+        if idx not in self.failed_motors:
+            self.failed_motors.add(idx)
+        self.com_offset_x_m = float(com_shift_m[0])
+        self.com_offset_y_m = float(com_shift_m[1])
+        self.damage_events += 1
+        self.last_damage_time = float(now)
+        self.damaged_flight = len(self.failed_motors) > 0
+        if len(self.failed_motors) >= 3:
+            self.shot_down = True
+            self.state = SWARM_STATE_FS_DISARM
+            self.await_arm_release = True
+            self.damaged_flight = False
+            return True
+        return False
+
+    def damaged_flight_guidance(self, target: Tuple[float, float, float]
+                                ) -> Tuple[float, float, float, float]:
+        """Yaw-safe navigation after one/two motor failures or COM shift."""
+        tx, ty, tz = target
+        dx = tx - self.position[0]
+        dy = ty - self.position[1]
+        dz = tz - self.position[2]
+        dist = math.hypot(dx, dy)
+        yaw_des = math.degrees(math.atan2(-dy, dx))
+        yaw_err = _wrap_deg(yaw_des - self.yaw_cw_deg)
+        # One or two failures are compensated with a slow, low-angle hold.
+        roll_sp = _clamp(
+            self.com_offset_x_m * 5.0 + (len(self.failed_motors) * 2.5),
+            -8.0, 8.0)
+        pitch_sp = _clamp(
+            self.com_offset_y_m * 5.0 - dz * 0.8,
+            -8.0, 8.0)
+        yaw_sp = _clamp(yaw_err * 0.8, -45.0, 45.0)
+        # Never exceed the normal hover+payload thrust; damaged flight uses
+        # only a conservative 72 % throttle ceiling.
+        throttle = _clamp(
+            650.0 - min(250.0, dist * 40.0),
+            450.0, 720.0)
+        return roll_sp, pitch_sp, yaw_sp, throttle
 
     def apply_damage(self, amount: float, now: float) -> bool:
         """Apply enemy fire damage; returns True if the drone is shot down."""
@@ -2336,6 +2389,8 @@ class VirtualDrone:
     def _training_guidance(self, dt: float, target: Tuple[float, float, float]
                            ) -> Tuple[float, float, float, float]:
         """Velocity/waypoint autopilot used by the mannequin training scenario."""
+        if getattr(self, "damaged_flight", False):
+            return self.damaged_flight_guidance(target)
         if self.policy_guidance_fn is not None:
             return self.policy_guidance_fn(self, dt, target)
         self._counter_rate_mode = False
