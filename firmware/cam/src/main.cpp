@@ -133,6 +133,7 @@ static volatile uint16_t g_altitude_layer_mm = 350;
 /* Replay protection for authenticated ControlPackets. */
 static bool g_have_ctrl_seq = false;
 static uint16_t g_last_ctrl_seq = 0;
+static uint32_t g_last_ctrl_timestamp_ms = 0;
 
 /* UDP socket to server; bound to 5602 so server replies (Control/CamConfig/
  * MissionTarget) arrive on the same socket. */
@@ -1085,18 +1086,24 @@ static void videoTxTaskLoop(void *arg) {
 /*  Network / swarm task (Core 0)                                             */
 /* -------------------------------------------------------------------------- */
 
-static bool controlSeqIsNew(uint16_t seq) {
-    /* Accept a fresh sequence after server restart/silence: the new server
-     * starts seq at 0, which could otherwise look older than the previous
-     * session for a long time. */
-    if (!g_have_ctrl_seq ||
-        (uint32_t)(millis() - g_last_server_control_ms) > 1000u) {
+static bool controlSeqIsNew(uint16_t seq, uint32_t timestamp_ms) {
+    if (!g_have_ctrl_seq) {
         g_have_ctrl_seq = true;
         g_last_ctrl_seq = seq;
+        g_last_ctrl_timestamp_ms = timestamp_ms;
         return true;
     }
-    if ((int16_t)(uint16_t)(seq - g_last_ctrl_seq) > 0) {
+    const int16_t seq_delta = (int16_t)(uint16_t)(seq - g_last_ctrl_seq);
+    const int32_t ts_delta =
+        (int32_t)(timestamp_ms - g_last_ctrl_timestamp_ms);
+
+    /* Require sequence/timestamp forward progress.  Silence must not reset
+     * replay protection; a sequence reset is allowed only with a fresh,
+     * strictly newer timestamp. */
+    if ((seq_delta > 0 && ts_delta > 0) ||
+        (seq_delta < -32000 && ts_delta > 0)) {
         g_last_ctrl_seq = seq;
+        g_last_ctrl_timestamp_ms = timestamp_ms;
         return true;
     }
     return false;
@@ -1105,7 +1112,7 @@ static bool controlSeqIsNew(uint16_t seq) {
 static void handleServerControl(const ControlPacket &ctrl,
                                 const uint8_t *auth_tag, uint32_t rx_ms,
                                 bool via_relay) {
-    if (!controlSeqIsNew(ctrl.seq)) {
+    if (!controlSeqIsNew(ctrl.seq, ctrl.timestamp_ms)) {
         return; /* duplicate or replayed control packet */
     }
     g_last_server_control_ms = rx_ms;
@@ -2441,18 +2448,14 @@ static bool otaSafeToUpdate() {
     ms = g_telemetry_ms;
     taskEXIT_CRITICAL(&g_state_mux);
     if (!have || (uint32_t)(millis() - ms) > 1000u) {
-        return true;
+        return false;
     }
     switch (telem.state) {
-    case SWARM_STATE_ARMED:
-    case SWARM_STATE_AUTONOMOUS_SWARM:
-    case SWARM_STATE_RETURN_TO_CHARGE:
-    case SWARM_STATE_FS_DESCEND:
-    case SWARM_STATE_FS_DISARM:
-    case SWARM_STATE_EMERGENCY_LAND:
-        return false;
-    default:
+    case SWARM_STATE_DISARMED:
+    case SWARM_STATE_CHARGING:
         return true;
+    default:
+        return false;
     }
 }
 
@@ -2461,9 +2464,20 @@ static void otaTaskLoop(void *arg) {
     char hostname[24];
     snprintf(hostname, sizeof(hostname), "swarm-cam-%u", (unsigned)g_drone_id);
 
+    const char *ota_password = CAM_OTA_PASSWORD;
+    const bool ota_password_configured =
+        ota_password != nullptr && ota_password[0] != '\0' &&
+        strcmp(ota_password, "CHANGE_ME") != 0 &&
+        strcmp(ota_password, CAM_AUTH_KEY) != 0;
+    if (!ota_password_configured) {
+        Serial.println("[OTA] disabled: configure a unique OTA password");
+        vTaskDelete(nullptr);
+        return;
+    }
+
     ArduinoOTA.setPort((uint16_t)CAM_OTA_PORT);
     ArduinoOTA.setHostname(hostname);
-    ArduinoOTA.setPassword(CAM_OTA_PASSWORD);
+    ArduinoOTA.setPassword(ota_password);
     ArduinoOTA.setTimeout((int)CAM_OTA_TIMEOUT_MS);
     ArduinoOTA.setRebootOnSuccess(true);
     ArduinoOTA.onStart([]() {
@@ -2475,6 +2489,13 @@ static void otaTaskLoop(void *arg) {
         Serial.println("[OTA] update started (camera suspended)");
     });
     ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+        if (!otaSafeToUpdate()) {
+            Serial.println("[OTA] unsafe state, aborting update");
+            ArduinoOTA.end();
+            g_ota_active = false;
+            cam.resumeAfterOta();
+            return;
+        }
         static int last_bucket = -1;
         const int bucket = total
             ? (int)(((uint64_t)progress * 100u) / (uint64_t)total) / 10
@@ -2505,8 +2526,13 @@ static void otaTaskLoop(void *arg) {
                 Serial.printf("[OTA] ready hostname=%s ip=%s port=%u\n",
                               hostname, WiFi.localIP().toString().c_str(),
                               (unsigned)CAM_OTA_PORT);
-            } else if (g_ota_active || otaSafeToUpdate()) {
+            } else if (otaSafeToUpdate()) {
                 ArduinoOTA.handle();
+            } else if (g_ota_active) {
+                ArduinoOTA.end();
+                g_ota_active = false;
+                cam.resumeAfterOta();
+                Serial.println("[OTA] update aborted: unsafe telemetry state");
             }
         } else if (started) {
             ArduinoOTA.end();

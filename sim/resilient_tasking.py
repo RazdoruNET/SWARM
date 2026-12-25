@@ -147,6 +147,7 @@ class ResilientTasking:
         self.battery_policy = int(battery_policy)
         self.lease_auth_key = lease_auth_key
         self.leases: Dict[int, MissionLease] = {}
+        self._last_now = 0.0
         self.drones: Dict[int, DroneResilience] = {
             int(d): DroneResilience(battery_policy=self.battery_policy)
             for d in self.drone_ids}
@@ -157,17 +158,28 @@ class ResilientTasking:
         """Accept a lease only if signed (when configured) and epoch is newer."""
         if lease.epoch < 0:
             return False
+        now = float(now)
+        if lease.lease_ttl_s > 0.0 and not lease.is_active(now):
+            return False
         if self.lease_auth_key is not None and not verify_lease_signature(
                 lease, self.lease_auth_key):
             return False
         cur = self.leases.get(int(lease.drone_id))
         if cur is not None and lease.epoch <= cur.epoch:
             return False
+        self._last_now = now
         self.leases[int(lease.drone_id)] = MissionLease(**lease.to_dict())
         return True
 
     def lease_for(self, drone_id: int) -> Optional[MissionLease]:
-        return self.leases.get(int(drone_id))
+        lease = self.leases.get(int(drone_id))
+        if lease is None:
+            return None
+        now = getattr(self, "_last_now", lease.issued_at)
+        if not lease.is_active(float(now)):
+            self.leases.pop(int(drone_id), None)
+            return None
+        return lease
 
     def lease_epoch(self, drone_id: int) -> int:
         lease = self.leases.get(int(drone_id))

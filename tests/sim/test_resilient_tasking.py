@@ -153,6 +153,16 @@ class ResilienceUnitTests(unittest.TestCase):
             MissionLease("m1", 2, "assault", 1, 0, 1), 0.2))
         self.assertEqual(rt.lease_epoch(1), 2)
 
+    def test_expired_lease_is_rejected_and_removed(self):
+        rt = ResilientTasking([1])
+        lease = MissionLease("m1", 2, "assault", 1, 0, 1,
+                             lease_ttl_s=0.5, issued_at=10.0)
+        self.assertTrue(rt.issue_lease(lease, 10.0))
+        self.assertIsNotNone(rt.lease_for(1))
+        rt._last_now = 10.6
+        self.assertIsNone(rt.lease_for(1))
+        self.assertEqual(rt.lease_epoch(1), -1)
+
     def test_lease_signature_is_verified_when_key_is_configured(self):
         key = b"unit-test-lease-key"
         rt = ResilientTasking([1], lease_auth_key=key)

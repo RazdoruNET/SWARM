@@ -1242,6 +1242,7 @@ class SwarmMind:
     def update(self, now: float, dt: float, drones: Dict[int, object], radio) -> None:
         """One control tick of the autonomous swarm (mothership offline)."""
         self._last_now = now
+        self.resilience._last_now = float(now)
         self._update_link_watchdog(drones, now)
         self._local_detect(drones, now)
         self._update_visibility(drones, now)

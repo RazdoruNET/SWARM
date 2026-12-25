@@ -813,6 +813,9 @@ class VirtualDrone:
         self._counter_rate_cmds: Tuple[float, float, float] = (0.0, 0.0, 0.0)
         self._counter_release_pending: bool = False
         self._now = 0.0
+        self._smoke_frame = 0
+        self._smoke_rng = np.random.RandomState(
+            (int(drone_id) * 1009) % (2 ** 31 - 1))
         self.policy_weights = None       # learned linear defense policy (3 x 10)
         self.white_flag = WhiteFlagDetection()
         self.dead_hand = False
@@ -1406,7 +1409,9 @@ class VirtualDrone:
         if self._now < self.optics_blind_until:
             return np.full((height, width, 3), 250, dtype=np.uint8)
         if self._now < self.smoke_until:
-            noise = self.rng.randint(0, 12, (height, width, 3), dtype=np.uint8)
+            self._smoke_frame += 1
+            noise = self._smoke_rng.randint(0, 12, (height, width, 3),
+                                              dtype=np.uint8)
             return np.clip(90 + noise, 0, 255).astype(np.uint8)
         cam_pos, view, proj = self.fpv_view_proj(width, height)
         try:

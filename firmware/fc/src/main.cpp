@@ -1079,7 +1079,8 @@ static void fcTaskLoop(void *arg) {
                 mixer.update(FC_LOOP_DT, false, false, 0, 0.0f, 0.0f, 0.0f,
                              att, motors);
                 used_mixer_update = true;
-                if (imu_ok && tof_all_fresh_now && arm_count >= ARM_PACKETS_REQUIRED &&
+                if (imu_ok && tof_all_fresh_now && battery_valid &&
+                    arm_count >= ARM_PACKETS_REQUIRED &&
                     have_server && server_fresh && !estop_cmd && !battery_return) {
                     state = SWARM_STATE_SERVER_GUIDED;
                     mixer.reset();

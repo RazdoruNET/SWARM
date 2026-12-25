@@ -158,14 +158,14 @@ bool Iwr6843Parser::parseFrame(const uint8_t *p, size_t total, size_t header_siz
     }
 
     for (uint32_t i = 0; i < frame_.num_tlvs; ++i) {
-        if ((size_t)offset + 8u > total) {
+        if (offset > total || total - offset < 8u) {
             parse_errors_++;
             break;
         }
         const uint32_t type = rdU32(p + offset);
         const uint32_t length = rdU32(p + offset + 4);
         offset += 8;
-        if ((size_t)offset + length > total) {
+        if (offset > total || (size_t)length > total - offset) {
             parse_errors_++;
             break;
         }

@@ -151,7 +151,7 @@
 #define CAM_OTA_PORT                3232
 #endif
 #ifndef CAM_OTA_PASSWORD
-#define CAM_OTA_PASSWORD            CAM_AUTH_KEY
+#define CAM_OTA_PASSWORD            "CHANGE_ME"
 #endif
 #ifndef CAM_OTA_TIMEOUT_MS
 #define CAM_OTA_TIMEOUT_MS          10000
