@@ -17,6 +17,7 @@
 | `swarm_battle_video.py` | Большое здание с комнатами: вход врагов на 3-й с, убегающий хозяин, стрелок + фланкер + бегун, дроны (тараны/пиро/электрошок), матка роя в дальней комнате уничтожается выстрелом; 7 видео + контакт-лист, 1:1 скорость. | `python3 tools/swarm_battle_video.py --fps 15 --panel 480x270` |
 | `flash_cam_ota.sh` | Сборка и обновление прошивки ESP32-CAM по Wi-Fi через ArduinoOTA (`espota`, порт 3232, пароль из `CAM_OTA_PASSWORD`/`CAM_AUTH_KEY`). На время загрузки кратковременно останавливает локальный сервер, чтобы CAM прекратил видео; делает до 3 попыток. Нужна после первой прошивки CAM по UART с OTA-сборкой (`min_spiffs.csv`). | `bash tools/flash_cam_ota.sh 192.168.0.188` |
 | `bench_latency.py` | Воспроизводимый harness стендовых измерений TD-7: `video` (`/api/state` `video_latency_ms`, p95 ≤ 60 мс), `control` (UDP loopback/dry-run RTT+jitter), `espnow_hop` (лог/синтетика 3 хопа, <3 мс/хоп), `rs485` (dry-run/эхо, field-приёмка 300 м); JSON/CSV отчёты, ненулевой код при нарушении порога. Протокол — `docs/BENCHMARK_PROTOCOL.md`. | `.venv/bin/python tools/bench_latency.py control --mode loopback --json out.json` |
+| `payload_fiber/` | Два варианта сменной fiber-payload нагрузки: budget ESP32-CAM/S3 и high-end CanMV K230/OV9281/InGaAs. HMAC pairing, track/HALT protocol, 1.2 мс UART, host-модель. | `pio run -d firmware/payload_fiber -e esp32s3-fiber-budget` |
 
 По умолчанию `capture_screenshots.py` пишет в `sim/screenshots`, а
 `export_to_firmware.py` читает `sim/models` и обновляет

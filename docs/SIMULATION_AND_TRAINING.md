@@ -733,8 +733,8 @@ altitude_layer_mm = 350 + (drone_id % 3) * 150
 **Ретрансляция (SwarmRelayPacket):**
 
 - `SwarmRadio` строит граф достижимости по `_link_ok` (порог `range_m = 8.0 м`, RSSI > −92 дБм, модель `RSSI = −42 − 10·n·log10(d)`, `n = 2.2`, шум σ=1.5 дБм).
-- BFS с `TTL = SWARM_RELAY_DEFAULT_TTL = 3`; выбирается наиболее далёкий достижимый шлюз; пакет `pack_relay(kind, origin, msg_id, payload, relay_id=gateway, ttl=max_ttl−hops, hops)`. Телеметрия/статус камеры уходят в 5601 как relay; в консоли видно `relay orig/fwd/max_hops`.
-- Сценарий «тупик»: поместите дрон за пределы прямого радиуса, но с цепочкой соседей (например, `--espnow-range 4.0`, 3–5 дронов в лабиринте) — трафик должен доходить до 3 хопов (проверяется `tests/sim/test_relay_hops.py`).
+- BFS с `TTL = SWARM_RELAY_DEFAULT_TTL = 16`; выбирается наиболее далёкий достижимый шлюз; пакет `pack_relay(kind, origin, msg_id, payload, relay_id=gateway, ttl=max_ttl−hops, hops)`. Телеметрия/статус камеры уходят в 5601 как relay; в консоли видно `relay orig/fwd/max_hops`.
+- Сценарий «тупик»: поместите дрон за пределы прямого радиуса, но с цепочкой соседей (например, `--espnow-range 4.0`, 3–5 дронов в лабиринте) — трафик должен доходить до 16 хопов (проверяется `tests/sim/test_relay_hops.py`).
 
 **Процедура теста:**
 

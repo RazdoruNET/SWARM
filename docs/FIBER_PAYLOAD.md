@@ -31,8 +31,8 @@ mechanically coupled to a tension spring and must never transfer more than
 | UART RX 15 | FC UART1 TX GPIO14 |
 | GND | FC GND |
 | 5 V | regulated 5 V payload rail |
-| IR photodiode | ADC34 |
-| tension/load cell | ADC35 |
+| IR photodiode | ADC34 GPIO |
+| tension/load cell | ADC35 GPIO |
 | pan servo | GPIO12 |
 | tilt servo | GPIO13 |
 | clamp servo | GPIO33 |
@@ -93,3 +93,21 @@ Host implementation: `firmware/payload_fiber/k230/fiber_payload.py`.
 * The gripper servo is released on UART loss, power loss or 3-second timeout.
 * The payload never arms motors or changes flight state.
 * Shared vision is advisory; FC requires line/tension validity and ToF clearance.
+
+## Acoustic status interface
+
+The payload and drone may optionally exchange status by motor/propeller
+patterns or a low-power piezo/acoustic channel:
+
+* `ACK`
+* `TARGET_FOUND`
+* `LINK_LOST`
+* `MOTHERSHIP_OFFLINE`
+* `LOW_BATTERY`
+* `ESTOP`
+* `ECHO_PING`
+
+Motor echo/status pulses are capped by a ±40 throttle-unit budget and never
+change ControlPacket or PidMixer decision logic. Echo is advisory: only
+high-SNR samples update the estimate. A lost echo signal never closes the
+mechanical clamp or changes altitude.
