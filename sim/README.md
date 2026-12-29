@@ -217,25 +217,45 @@ python tools/record_all_training_videos.py --scenarios dog_assault,race_maze \
 
 **Live visualization (`--show`).** Opens two windows:
 
-* **PyBullet 3D window** — top-down camera (ceiling hidden) with the standard
-  PyBullet panels/tabs kept visible; it plays every training episode: each CEM
-  candidate, then the validation run of the new policy vs the current policy,
-  and finally a replay of the **generation result** (the selected/kept policy);
+* **PyBullet 3D window** — top-down full-map camera (ceiling hidden) with the
+  standard PyBullet panels/tabs kept visible and native free camera movement
+  (left-drag rotate, right-drag pan, wheel zoom). The camera is preserved
+  across episodes in the same location and re-fitted only when the scene
+  changes. With `--workers > 1` the CEM candidates/validation rollouts run
+  headless in worker processes and the window replays the **generation
+  result** (the selected/kept policy) of every generation;
+* **shared vision overlay** — in the 3D scene every drone's forward camera
+  cone is drawn with its colour, and the fused `SharedVisibility` coverage map
+  of all FOV+LOS views is drawn on the floor (blue = seen by one drone,
+  green = seen by at least two). A live `SHARED VISION | cov X/Y (%) | D1:n
+  D2:n ...` line and the current episode `SCORE` are shown both as a 3D
+  caption on the map and in the FPV wall HUD;
 * **`SWARM TRAIN VIEWER` (OpenCV FPV wall)** — live first-person OV2640 view
   of *every* drone in a tile grid (each tile labelled `D<n> FPV`, speed,
-  altitude, `FIGHT!` when the drone is counter-attacking under fire) plus a 4-line HUD
-  text panel: scenario/location/generation/stage (CANDIDATE k/N, VALIDATE
-  NEW/CURRENT, FINAL RESULT ACCEPTED/KEPT), live sim time, reward and episode
-  counters (hits, breaches, flags, walls, gun hits, pyro hits, or PVO
-  intercepts/impacts for the pvo stage), train best, step/scenario/location
-  indexes and the countdown to the next 30-minute location rotation.
+  altitude, `FIGHT!` when the drone is counter-attacking under fire) plus a
+  HUD text panel: scenario/location/generation/stage (CANDIDATE k/N, VALIDATE
+  NEW/CURRENT, FINAL RESULT ACCEPTED/KEPT), real-time episode `SCORE` and sim
+  time with episode counters (hits, breaches, flags, walls, gun hits, pyro
+  hits, or PVO intercepts/impacts for the pvo stage), shared-vision coverage,
+  train best, step/scenario/location indexes, camera hints and the countdown
+  to the next 30-minute location rotation.
 
 Closing either window stops the cycle safely and saves state; without
 `--show` the cycle runs headless.  Scene construction on the GUI client is
 done with rendering disabled (~5× faster body creation), so an 8 s training
 episode plays in roughly real time; FPV tiles are rendered round-robin with
-the TinyRenderer (~33 ms per tile) and the wall refreshes ~4-5 times per
-second.
+the TinyRenderer and the wall refreshes ~3 times per second.
+
+**FPS / speed tips.** PyBullet user-debug lines/texts flush the macOS renderer
+(~25-80 ms each), so the shared-vision overlay is drawn as one batched point
+cloud at 2 Hz and a single score/vision caption at 1 Hz. For maximum viewer FPS
+run `train_all_cycle.py --show --no-fpv-wall`: the OpenCV FPV tile wall (its
+TinyRenderer + `cv2.imshow` are the heaviest part) is disabled while the 3D
+map, vision cones/coverage points and the score/vision caption remain. For
+fast training while still watching the map, combine it with parallel rollouts:
+`train_all_cycle.py --show --no-fpv-wall --workers 0` — CEM candidate/validation
+episodes are evaluated headless on all CPU cores and the GUI viewer replays the
+accepted policy of each generation (plus the selected PVO tuning).
 
 Artifacts: `models/cycle/cycle_history.csv`, `cycle_state.json` (includes PID
 and current scenario/location), `checkpoint_*.npz`, `policy_*.npz`; the console

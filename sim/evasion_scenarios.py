@@ -364,10 +364,7 @@ def run_evasion_drone_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                 run_start=0.0))
         if hud is not None:
             try:
-                dist = max(maze.width, maze.height) * 0.82 + 2.0
-                p.resetDebugVisualizerCamera(dist, 0.0, -89.0, (0.0, 0.0, 0.4),
-                                             physicsClientId=client)
-                maze.set_ceiling_visible(False)
+                hud.begin(maze)
             except Exception:
                 pass
         t = 0.0
@@ -523,9 +520,18 @@ def run_evasion_drone_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                 src = set()
                 for tr in live_tracks:
                     src |= tr.sources
+                live_avg = dist_sum / max(1, dist_steps)
+                live_score = (
+                    4.0 * dodges - 15.0 * hits
+                    - 1.5 * float(friendly.wall_touches)
+                    + 30.0 * strikes
+                    + 0.7 * max(0.0, 8.0 - live_avg)
+                    + 0.4 * float(duration)
+                    + 0.06 * float(suite.fusion.total_observations))
                 hud.update([friendly], [
                     (hud_ctx or {}).get("title", "TRAIN CYCLE | evade_drone"),
-                    (f"t={t:4.1f}/{duration:.1f}s | strikes {strikes} "
+                    (f"SCORE {live_score:+6.1f} | "
+                     f"t={t:4.1f}/{duration:.1f}s | strikes {strikes} "
                      f"dodges {dodges} hits {hits} "
                      f"runs {runs_resolved} tracks {len(live_tracks)} "
                      f"senses {','.join(sorted(src)) or '-'} "
@@ -533,7 +539,7 @@ def run_evasion_drone_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                      f"walls {friendly.wall_touches}"),
                     (hud_ctx or {}).get("line3", ""),
                     (hud_ctx or {}).get("line4", ""),
-                ])
+                ], score=live_score)
             if stop_on_outcome and (hits + strikes) >= attacker_count:
                 break
         walls = float(friendly.wall_touches)
@@ -679,10 +685,7 @@ def run_evasion_melee_episode(spec, weights, cond: dict, swarm_cfg=None, *,
         stones: List[StoneProjectile] = []
         if hud is not None:
             try:
-                dist = max(maze.width, maze.height) * 0.82 + 2.0
-                p.resetDebugVisualizerCamera(dist, 0.0, -89.0, (0.0, 0.0, 0.4),
-                                             physicsClientId=client)
-                maze.set_ceiling_visible(False)
+                hud.begin(maze)
             except Exception:
                 pass
         t = 0.0
@@ -909,16 +912,25 @@ def run_evasion_melee_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                 src = set()
                 for tr in live_tracks:
                     src |= tr.sources
+                live_avg = dist_sum / max(1, dist_steps)
+                live_score = (
+                    4.0 * dodges - 16.0 * hits
+                    - 1.4 * float(friendly.wall_touches)
+                    + 28.0 * strikes
+                    + 0.8 * max(0.0, 3.0 - live_avg)
+                    + 0.25 * float(duration)
+                    + 0.05 * float(suite.fusion.total_observations))
                 hud.update([friendly], [
                     (hud_ctx or {}).get("title", "TRAIN CYCLE | evade_melee"),
-                    (f"t={t:4.1f}/{duration:.1f}s | strikes {strikes} "
+                    (f"SCORE {live_score:+6.1f} | "
+                     f"t={t:4.1f}/{duration:.1f}s | strikes {strikes} "
                      f"dodges {dodges} hits {hits} "
                      f"attacks {attacks} stones {sum(1 for s in stones if not s.resolved)} "
                      f"senses {','.join(sorted(src)) or '-'} "
                      f"walls {friendly.wall_touches}"),
                     (hud_ctx or {}).get("line3", ""),
                     (hud_ctx or {}).get("line4", ""),
-                ])
+                ], score=live_score)
             if stop_on_outcome and (hits + strikes) >= attacker_count:
                 break
         walls = float(friendly.wall_touches)

@@ -253,10 +253,7 @@ def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
         next_spawn_at = 0.0
         if hud is not None:
             try:
-                dist = max(maze.width, maze.height) * 0.82 + 2.0
-                p.resetDebugVisualizerCamera(dist, 0.0, -89.0, (0.0, 0.0, 0.4),
-                                             physicsClientId=client)
-                maze.set_ceiling_visible(False)
+                hud.begin(maze)
             except Exception:
                 pass
         t = 0.0
@@ -472,16 +469,26 @@ def run_solo_pvo_episode(spec, weights, cond: dict, swarm_cfg=None, *,
                 live_tracks = [tr for tr in suite.fusion.tracks
                                if t - tr.last_seen < 0.8]
                 alive = sum(1 for e in enemies if e.alive)
+                live_score = (
+                    30.0 * intercepts - 35.0 * breaches
+                    - 1.0 * float(friendly.wall_touches)
+                    + 0.03 * float(suite.fusion.magnetic_observations)
+                    + 0.05 * float(suite.fusion.visual_observations)
+                    + 0.04 * float(suite.fusion.acoustic_observations)
+                    + 0.12 * float(perimeter_fixes_total)
+                    + 0.3 * float(duration))
                 hud.update([friendly], [
                     (hud_ctx or {}).get("title", "TRAIN CYCLE | solo_pvo"),
-                    (f"t={t:4.1f}/{duration:.1f}s | int {intercepts} breach {breaches} "
-                     f"enemies {alive} tracks {len(live_tracks)} "
+                    (f"SCORE {live_score:+6.1f} | "
+                     f"t={t:4.1f}/{duration:.1f}s | int {intercepts} "
+                     f"breach {breaches} enemies {alive} "
+                     f"tracks {len(live_tracks)} "
                      f"mag_alert={suite.magnetic.alerts} "
                      f"perim_fixes={perimeter_fixes_total} "
                      f"walls {friendly.wall_touches}"),
                     (hud_ctx or {}).get("line3", ""),
                     (hud_ctx or {}).get("line4", ""),
-                ])
+                ], score=live_score)
             if stop_on_outcome:
                 if breaches > 0:
                     break

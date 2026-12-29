@@ -43,9 +43,9 @@ class FpvWall:
         self._last_prop_time = 0.0
         self._dirty = True
         self._window_created = False
-        self._tile_period_s = 0.10
-        self._show_period_s = 0.22
-        self._prop_period_s = 0.5
+        self._tile_period_s = 0.22
+        self._show_period_s = 0.33
+        self._prop_period_s = 1.0
 
     # ------------------------------------------------------------- helpers
     def set_enabled(self, enabled: bool) -> None:
@@ -65,7 +65,7 @@ class FpvWall:
         return list(drones)
 
     def _render_tile(self, drone) -> None:
-        if drone is None:
+        if drone is None or getattr(drone, "shot_down", False):
             return
         try:
             frame = drone.render_fpv(

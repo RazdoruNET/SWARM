@@ -245,10 +245,7 @@ def run_race_episode(weights, cond: dict, *, duration: float = 12.0,
         drone.force_autonomous(0.0)
         if hud is not None:
             try:
-                dist = max(maze.width, maze.height) * 0.82 + 2.0
-                p.resetDebugVisualizerCamera(dist, 0.0, -89.0, (0.0, 0.0, 0.4),
-                                             physicsClientId=client)
-                maze.set_ceiling_visible(False)
+                hud.begin(maze)
             except Exception:
                 pass
         course._lap_start = 0.0
@@ -331,9 +328,14 @@ def run_race_episode(weights, cond: dict, *, duration: float = 12.0,
                 crash_hold = 0.0
             if hud is not None and time.time() - getattr(hud, "last_update", 0.0) >= 0.05:
                 hud.last_update = time.time()
+                live_score = (
+                    8.0 * course.gates_passed + 1.2 * course.progress_m
+                    + 60.0 * course.laps + 1.0 * course.top_speed
+                    - 2.0 * float(drone.wall_touches) - 8.0 * crashes)
                 hud.update([drone], [
                     (hud_ctx or {}).get("title", "TRAIN CYCLE | race"),
-                    (f"t={t:4.1f}/{duration:.1f}s | gates {course.gates_passed} "
+                    (f"SCORE {live_score:+6.1f} | "
+                     f"t={t:4.1f}/{duration:.1f}s | gates {course.gates_passed} "
                      f"laps {course.laps} prog {course.progress_m:.1f}m "
                      f"v={math.hypot(drone.velocity[0], drone.velocity[1]):.1f} "
                      f"max={course.top_speed:.1f}m/s mass={mass:.2f}kg "
@@ -341,7 +343,7 @@ def run_race_episode(weights, cond: dict, *, duration: float = 12.0,
                      f"weather={weather.name}"),
                     (hud_ctx or {}).get("line3", ""),
                     (hud_ctx or {}).get("line4", ""),
-                ])
+                ], score=live_score)
         walls = float(drone.wall_touches)
         reward = (8.0 * course.gates_passed + 1.2 * course.progress_m
                   + 60.0 * course.laps + 1.0 * course.top_speed

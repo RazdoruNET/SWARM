@@ -329,5 +329,35 @@ class ReconTests(unittest.TestCase):
         self.assertEqual(mind.mode[2], "RECON")
 
 
+class TrainingViewerVisionTests(unittest.TestCase):
+    def _hud(self, maze):
+        import train_all_cycle
+        hud = train_all_cycle.ShowHud(-1)
+        hud.maze = maze
+        return hud
+
+    def test_viewer_fuses_fov_of_opposite_drones(self):
+        maze = FakeMaze()
+        hud = self._hud(maze)
+        cx, cy = maze.cell_center(0, 1)
+        front = FakeDrone(1, cx, cy, yaw_cw_deg=0.0)
+        back = FakeDrone(2, cx, cy, yaw_cw_deg=180.0)
+        hud._update_vision([front, back], 1.0)
+        self.assertEqual(hud._vision_observed, {1: 2, 2: 1})
+        self.assertIn("cov 3/9", hud._vision_line)
+
+    def test_viewer_shared_vision_respects_wall_occlusion(self):
+        open_east = [[c + 1 < 3 for c in range(3)] for _ in range(3)]
+        open_east[0][1] = False
+        maze = FakeMaze(open_east=open_east)
+        hud = self._hud(maze)
+        cx, cy = maze.cell_center(0, 1)
+        front = FakeDrone(1, cx, cy, yaw_cw_deg=0.0)
+        back = FakeDrone(2, cx, cy, yaw_cw_deg=180.0)
+        hud._update_vision([front, back], 1.0)
+        self.assertEqual(hud._vision_observed, {1: 1, 2: 1})
+        self.assertIn("cov 2/9", hud._vision_line)
+
+
 if __name__ == "__main__":
     unittest.main()

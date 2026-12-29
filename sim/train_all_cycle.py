@@ -73,6 +73,13 @@ from viewer_wall import FpvWall
 from maze_builder import MazeBuilder
 from swarm_intellect import SwarmConfig, SwarmMind
 from swarm_radio import SwarmRadio
+from swarm_vision import (
+    DEFAULT_HALF_FOV_DEG,
+    DEFAULT_RANGE_M,
+    SharedVisibility,
+    grid_line_of_sight,
+    in_camera_cone,
+)
 from train_policy import default_policy_weights
 from training_scenario import TrainingScenario
 from virtual_drone import (VirtualDrone, assign_mixed_roles,
@@ -383,37 +390,226 @@ def _vnorm(a):
     return (a[0] / n, a[1] / n, a[2] / n)
 
 
+def combat_episode_reward(sc, walls: float, flags: float, hits: float,
+                          breaches: float) -> float:
+    return (12.0 * hits - 50.0 * breaches - 30.0 * float(sc.drone_losses)
+            - 0.3 * walls + 15.0 * flags
+            - 1.0 * float(sc.gun_hits) + 5.0 * float(sc.pyro_hits)
+            + 2.0 * float(sc.shock_zaps)
+            + 4.0 * float(sc.emag_hits)
+            + 15.0 * float(sc.enemies_dead)
+            + 8.0 * float(sc.enemies_fled))
+
+
+CAMERA_HINTS = ("CAM: LMB drag rotate | RMB drag pan | wheel zoom")
+
+
 class ShowHud:
     """Training viewer: 3D scene in PyBullet + FPV wall/HUD in OpenCV."""
 
-    def __init__(self, client: int) -> None:
+    def __init__(self, client: int, fpv_wall: bool = True) -> None:
         self.client = client
-        self.wall = FpvWall(title="SWARM TRAIN VIEWER")
+        self.wall = FpvWall(title="SWARM TRAIN VIEWER", enabled=fpv_wall)
         self.last_update = 0.0
-        self.lines = ["", "", "", ""]
+        self.lines: List[str] = ["", "", "", ""]
+        self.maze = None
+        self.visibility = SharedVisibility(ttl_s=1.0)
+        self._vision_line = ""
+        self._vision_observed: Dict[int, int] = {}
+        self._vision_wall_t = 0.0
+        self._vision_text_t = 0.0
+        self._last_score: Optional[float] = None
+        self._cam_scene: Optional[Tuple[str, float, float]] = None
 
     @property
     def closed(self) -> bool:
         return bool(self.wall.closed)
 
+    def _apply_default_camera(self, maze) -> None:
+        dist = max(maze.width, maze.height) * 0.82 + 2.0
+        p.resetDebugVisualizerCamera(dist, 0.0, -89.0, (0.0, 0.0, 0.4),
+                                     physicsClientId=self.client)
+
     def begin(self, maze) -> None:
         # Keep the standard PyBullet panels/tabs visible; only the ceiling is
-        # hidden for the top-down observer camera.
+        # hidden for the top-down observer camera.  The camera is reset only
+        # when the scene changes so the operator's free camera survives every
+        # training episode in the same location.
+        self.maze = maze
+        self.visibility.reset()
+        self._vision_line = ""
+        self._vision_observed = {}
+        self._vision_wall_t = 0.0
+        self._vision_text_t = 0.0
         try:
-            dist = max(maze.width, maze.height) * 0.82 + 2.0
-            p.resetDebugVisualizerCamera(dist, 0.0, -89.0, (0.0, 0.0, 0.4),
-                                         physicsClientId=self.client)
             p.configureDebugVisualizer(p.COV_ENABLE_GUI, 1,
                                        physicsClientId=self.client)
             p.configureDebugVisualizer(p.COV_ENABLE_KEYBOARD_SHORTCUTS, 1,
                                        physicsClientId=self.client)
+            try:
+                p.configureDebugVisualizer(p.COV_ENABLE_MOUSE_PICKING, 0,
+                                           physicsClientId=self.client)
+            except Exception:
+                pass
             maze.set_ceiling_visible(False)
+            try:
+                p.removeAllUserDebugItems(physicsClientId=self.client)
+            except Exception:
+                pass
+            sig = (str(getattr(maze, "name", "")),
+                   round(float(maze.width), 2),
+                   round(float(maze.height), 2))
+            if sig != self._cam_scene:
+                self._cam_scene = sig
+                self._apply_default_camera(maze)
         except Exception:
             pass
 
-    def update(self, drones, lines: List[str], force: bool = False) -> None:
-        self.lines = list(lines)
-        self.wall.update(drones, self.lines, force_tile=force)
+    # ------------------------------------------------------ shared vision
+    def _update_vision(self, drones, now: float) -> None:
+        maze = self.maze
+        if maze is None:
+            return
+        cells = list(getattr(maze, "room_cells", ()) or ())
+        if not cells:
+            cells = [(r, c) for r in range(maze.rows)
+                     for c in range(maze.cols)]
+        observed_by: Dict[int, int] = {}
+        for d in drones:
+            did = int(getattr(d, "drone_id", 0) or 0)
+            if getattr(d, "shot_down", False):
+                self.visibility.update(did, [], now)
+                observed_by[did] = 0
+                continue
+            optics = getattr(d, "optics_available", None)
+            if callable(optics):
+                try:
+                    if not optics(float(getattr(d, "_now", now))):
+                        self.visibility.update(did, [], now)
+                        observed_by[did] = 0
+                        continue
+                except Exception:
+                    pass
+            pos = getattr(d, "position", (0.0, 0.0, 0.0))
+            px, py = float(pos[0]), float(pos[1])
+            yaw = float(getattr(d, "yaw_cw_deg", 0.0))
+            observed = []
+            for cell in cells:
+                cx, cy = maze.cell_center(*cell)
+                if not in_camera_cone(yaw, (px, py), (cx, cy),
+                                      DEFAULT_HALF_FOV_DEG, DEFAULT_RANGE_M):
+                    continue
+                if grid_line_of_sight(maze, (px, py), (cx, cy)):
+                    observed.append(cell)
+            self.visibility.update(did, observed, now)
+            observed_by[did] = len(observed)
+        self.visibility.prune(now)
+        covered = self.visibility.covered_cells(now)
+        self._vision_observed = observed_by
+        total = max(1, len(cells))
+        pct = 100.0 * len(covered) / total
+        per_drone = " ".join(
+            f"D{did}:{n}" for did, n in sorted(observed_by.items()))
+        self._vision_line = (
+            f"SHARED VISION | cov {len(covered)}/{len(cells)} "
+            f"({pct:.0f}%) | {per_drone} | union of FOV+LOS")
+        self._draw_vision(drones, covered, now)
+
+    def _draw_vision(self, drones, covered, now: float) -> None:
+        # PyBullet user-debug add/remove calls cost ~25-80 ms each on macOS
+        # (each flushes the GUI renderer), so the whole overlay is one batched
+        # point cloud with a lifetime instead of many lines/labels.
+        pts: List[List[float]] = []
+        cols: List[List[float]] = []
+        try:
+            for cell in sorted(covered)[:800]:
+                cx, cy = self.maze.cell_center(*cell)
+                pts.append([cx, cy, 0.06])
+                n = len(self.visibility.observers(cell, now))
+                cols.append([0.15, 0.55, 1.0] if n <= 1
+                            else [0.2, 1.0, 0.35])
+        except Exception:
+            pass
+        palette = ((0.2, 0.9, 1.0), (1.0, 0.85, 0.2),
+                   (1.0, 0.45, 0.7), (0.6, 1.0, 0.4),
+                   (0.9, 0.6, 1.0))
+        for d in drones:
+            try:
+                if getattr(d, "shot_down", False):
+                    continue
+                pos = d.position
+                px, py = float(pos[0]), float(pos[1])
+                yaw = float(getattr(d, "yaw_cw_deg", 0.0))
+                color = palette[(int(d.drone_id) - 1) % len(palette)]
+                theta = math.radians(-yaw)
+                for sign in (-1.0, 1.0):
+                    ang = theta + math.radians(DEFAULT_HALF_FOV_DEG * sign)
+                    ca, sa = math.cos(ang), math.sin(ang)
+                    for dist in (0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.6):
+                        pts.append([px + ca * dist, py + sa * dist, 0.07])
+                        cols.append(color)
+                hx, hy = math.cos(theta), math.sin(theta)
+                for dist in (0.35, 0.7, 1.05):
+                    pts.append([px + hx * dist, py + hy * dist, 0.09])
+                    cols.append(color)
+                pts.append([px, py, 0.45])
+                cols.append(color)
+            except Exception:
+                pass
+        try:
+            if pts:
+                p.addUserDebugPoints(
+                    pts, cols, pointSize=4.0, lifeTime=1.1,
+                    physicsClientId=self.client)
+        except Exception:
+            pass
+        # One concise map caption per second: SCORE + shared-vision coverage.
+        wall_t = time.time()
+        if self.maze is not None and wall_t - self._vision_text_t >= 1.0:
+            self._vision_text_t = wall_t
+            try:
+                size = max(0.6, min(2.2, float(self.maze.width) / 35.0))
+                ax = float(self.maze.x0) + 0.8
+                ay = float(self.maze.y1) - 0.8
+                score = (f"SCORE {self._last_score:+6.1f} | "
+                         if self._last_score is not None else "")
+                total = max(1, len(getattr(self.maze, "room_cells", ()) or ()))
+                pct = 100.0 * len(covered) / total
+                p.addUserDebugText(
+                    f"{score}SHARED VISION {len(covered)}/{total} "
+                    f"({pct:.0f}%)",
+                    [ax, ay, 3.0], textColorRGB=[1.0, 0.95, 0.3],
+                    textSize=size, lifeTime=1.6,
+                    physicsClientId=self.client)
+            except Exception:
+                pass
+
+    # --------------------------------------------------------------- update
+    def update(self, drones, lines: List[str], force: bool = False,
+               score: Optional[float] = None) -> None:
+        if score is not None:
+            self._last_score = float(score)
+        drones = list(drones or [])
+        now = 0.0
+        for d in drones:
+            try:
+                now = max(now, float(getattr(d, "_now", 0.0) or 0.0))
+            except Exception:
+                pass
+        wall_t = time.time()
+        if (self.maze is not None and drones and
+                wall_t - self._vision_wall_t >= 0.50):
+            self._vision_wall_t = wall_t
+            self._update_vision(drones, now)
+        display = list(lines)
+        if self._vision_line and drones and len(display) >= 2:
+            display.insert(2, self._vision_line)
+        elif self._vision_line and drones:
+            display.append(self._vision_line)
+        if drones:
+            display.append(CAMERA_HINTS)
+        self.lines = display
+        self.wall.update(drones, display, force_tile=force)
 
 
 def _prepare_client(client: int) -> None:
@@ -713,19 +909,25 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
                             next_fpv = t + 0.2
             if hud is not None and time.time() - hud.last_update >= 0.05:
                 hud.last_update = time.time()
-                live_walls = sum(d.wall_touches for d in drone_list)
-                live_hits = sc.intercepted if spec.assault else sc.armed_hits
+                live_walls = float(sum(d.wall_touches for d in drone_list))
+                live_hits = float(sc.intercepted if spec.assault
+                                  else sc.armed_hits)
+                live_breaches = float(sc.breaches if spec.assault else 0.0)
+                live_score = combat_episode_reward(
+                    sc, live_walls, float(sc.white_flag_recognitions),
+                    live_hits, live_breaches)
                 hud.update(drone_list, [
                     (hud_ctx or {}).get("title", f"TRAIN CYCLE | {spec.key}"),
-                    (f"t={t:4.1f}/{duration:.1f}s | hits {live_hits} "
+                    (f"SCORE {live_score:+6.1f} | "
+                     f"t={t:4.1f}/{duration:.1f}s | hits {live_hits:.0f} "
                      f"staggered {sc.stagger_events} mothership "
                      f"{'OFFLINE' if sc.mothership_destroyed else 'ON'} "
-                     f"losses {sc.drone_losses} walls {live_walls} | "
+                     f"losses {sc.drone_losses} walls {live_walls:.0f} | "
                      f"fire {sc.gun_hits} flash {sc.flashbangs} "
                      f"smoke {sc.smokes} shock {sc.shock_zaps}"),
                     (hud_ctx or {}).get("line3", ""),
                     (hud_ctx or {}).get("line4", ""),
-                ])
+                ], score=live_score)
             if all(getattr(d, "shot_down", False) for d in drone_list):
                 break
 
@@ -737,13 +939,7 @@ def run_episode(spec: ScenarioSpec, weights: Optional[np.ndarray], cond: dict,
         swarm_alive = sum(1 for d in drone_list
                           if not getattr(d, "shot_down", False))
         victory = 1.0 if (threats_left == 0 and swarm_alive > 0) else 0.0
-        reward = (12.0 * hits - 50.0 * breaches - 30.0 * float(sc.drone_losses)
-                  - 0.3 * walls + 15.0 * flags
-                  - 1.0 * float(sc.gun_hits) + 5.0 * float(sc.pyro_hits)
-                  + 2.0 * float(sc.shock_zaps)
-                  + 4.0 * float(sc.emag_hits)
-                  + 15.0 * float(sc.enemies_dead)
-                  + 8.0 * float(sc.enemies_fled))
+        reward = combat_episode_reward(sc, walls, flags, hits, breaches)
         return {
             "reward": float(reward),
             "victory": victory,
@@ -828,15 +1024,17 @@ def run_pvo_episode(cond: dict, enemies: int, duration: float = 25.0,
                 hud.last_update = time.time()
                 alive = sum(1 for e in pvo.enemies if e.alive)
                 ready = sum(1 for d in pvo.drones if not d.shot_down)
-                hud.update([], [
+                live_score = 15.0 * pvo.intercepts - 80.0 * pvo.impacts
+                hud.update(pvo.drones, [
                     (hud_ctx or {}).get("title", "TRAIN CYCLE | pvo"),
-                    (f"t={t:4.1f}/{duration:.1f}s | PVO kamikaze intercepts "
+                    (f"SCORE {live_score:+6.1f} | "
+                     f"t={t:4.1f}/{duration:.1f}s | PVO kamikaze intercepts "
                      f"{pvo.intercepts} impacts {pvo.impacts} | wave {pvo.wave} "
                      f"enemies {alive} drones {ready}/"
                      f"{pvo.interceptor_count} spent {pvo.spent_total}"),
                     (hud_ctx or {}).get("line3", ""),
                     (hud_ctx or {}).get("line4", ""),
-                ])
+                ], score=live_score)
             if stop_on_outcome:
                 wave_goal = max(1, int(enemies))
                 if pvo.impacts > 0:
@@ -1095,7 +1293,10 @@ def train_generation(spec: ScenarioSpec, cond: dict, ckpt: dict, args,
 
     t0 = time.time()
     workers = int(getattr(args, "workers", 1) or 1)
-    parallel = workers > 1 and hud is None and client is None
+    # Candidate/validation rollouts always run in headless worker processes
+    # when --workers > 1; the GUI viewer is kept for the final generation
+    # replay so watching the map does not throttle training.
+    parallel = workers > 1
     results: List[Dict[str, float]] = []
     if parallel:
         tasks = [{
@@ -1392,7 +1593,7 @@ def run_pvo_stage(spec: ScenarioSpec, cond: dict, args,
         candidates.append(_pvo_clip(mean + sigma * rng.randn(mean.size)))
 
     workers = int(getattr(args, "workers", 1) or 1)
-    parallel = workers > 1 and hud is None and client is None
+    parallel = workers > 1
     results = []
     if parallel:
         pvo_tasks = [{
@@ -1628,8 +1829,9 @@ def parse_args(argv=None):
     ap.add_argument("--drones", type=int, default=4)
     ap.add_argument("--workers", type=int, default=1,
                     help="parallel rollout worker processes for CEM "
-                         "candidate/validation episodes (0 = all CPU cores; "
-                         "requires headless mode, incompatible with --show)")
+                         "candidate/validation episodes (0 = all CPU cores); "
+                         "combines with --show: rollouts stay headless and the "
+                         "3D viewer replays the generation result")
     ap.add_argument("--scenarios", default="all",
                     help="comma list of scenario keys or 'all'")
     ap.add_argument("--stop-on-victory", action="store_true",
@@ -1651,6 +1853,9 @@ def parse_args(argv=None):
                     help="open a PyBullet viewer window with a top-down HUD that "
                          "visualises every training episode and the final result "
                          "of each generation (closing the window stops safely)")
+    ap.add_argument("--no-fpv-wall", action="store_true",
+                    help="disable the OpenCV FPV tile wall (highest viewer FPS: "
+                         "3D map + score/shared-vision overlay only)")
     ap.add_argument("--vision-model",
                     default=str(_HERE / "models" / "white_flag_mlp.npz"))
     ap.add_argument("--swarm-model",
@@ -1663,10 +1868,6 @@ def main(argv=None) -> int:
     args = parse_args(argv)
     if int(getattr(args, "workers", 1) or 0) <= 0:
         args.workers = max(1, os.cpu_count() or 1)
-    if args.workers > 1 and args.show:
-        print("[cycle] --workers > 1 requires headless mode; "
-              "forcing --workers 1 with --show", flush=True)
-        args.workers = 1
     if args.vision_model:
         os.environ["SWARM_VISION_MODEL"] = str(args.vision_model)
     models_dir = Path(args.models_dir)
@@ -1695,7 +1896,10 @@ def main(argv=None) -> int:
     hud: Optional[ShowHud] = None
     if args.show:
         try:
-            show_client = p.connect(p.GUI, options="--width=960 --height=540")
+            show_client = p.connect(
+                p.GUI,
+                options="--width=960 --height=540 "
+                        "--disable-default-mouse-picking")
         except Exception:
             try:
                 show_client = p.connect(p.GUI)
@@ -1707,11 +1911,16 @@ def main(argv=None) -> int:
             show_client = None
         else:
             _VIEW_CLIENT = show_client
-            hud = ShowHud(show_client)
+            hud = ShowHud(show_client, fpv_wall=not args.no_fpv_wall)
             _VIEW_HUD = hud
-            print(f"[cycle] training viewer windows opened (pid {os.getpid()}): "
-                  f"3D scene + SWARM TRAIN VIEWER FPV wall; close either "
-                  f"window to stop safely", flush=True)
+            if args.no_fpv_wall:
+                print(f"[cycle] training viewer window opened (pid "
+                      f"{os.getpid()}): 3D scene (FPV wall disabled); close "
+                      f"the window to stop safely", flush=True)
+            else:
+                print(f"[cycle] training viewer windows opened (pid "
+                      f"{os.getpid()}): 3D scene + SWARM TRAIN VIEWER FPV "
+                      f"wall; close either window to stop safely", flush=True)
 
     if args.fresh:
         for pth in [state_path, history_path, *ckpt_paths.values()]:
@@ -1940,6 +2149,29 @@ def main(argv=None) -> int:
                     duration=args.episode_seconds, drones=args.drones,
                     seed_offset=0, client=show_client, hud=hud, hud_ctx=ctx,
                     stop_check=stop_requested)
+                time.sleep(0.8)
+            elif (show_client is not None and spec.regime == "pvo" and
+                  result.get("policy_weights") is not None):
+                accepted = bool(result["row"]["accepted"])
+                gen = int(result["row"]["generation"])
+                dur = float(result["row"].get("episode_seconds") or 12.0)
+                ctx = {
+                    "title": (f"FINAL RESULT | pvo | {cond['name']} | "
+                              f"gen {gen} | "
+                              f"{'ACCEPTED (new tuning)' if accepted else 'KEPT previous tuning'}"),
+                    "line3": (f"train best {result['row']['train_best']:+.1f} | "
+                              f"mean {result['row']['train_mean']:+.1f} | "
+                              f"val new {result['row']['val_candidate']:+.1f} "
+                              f"vs cur {result['row']['val_current']:+.1f} | "
+                              f"int {result['row']['pvo_intercepts']} "
+                              f"impact {result['row']['pvo_impacts']}"),
+                    "line4": hud_footer(),
+                }
+                run_pvo_episode(
+                    cond, args.pvo_enemies, duration=dur, seed_offset=0,
+                    tuning=result["policy_weights"], stop_check=stop_requested,
+                    client=show_client, hud=hud, hud_ctx=ctx,
+                    drones=args.drones)
                 time.sleep(0.8)
             total_steps += 1
             scenario_idx = (scenario_idx + 1) % len(scenarios)
