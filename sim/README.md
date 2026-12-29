@@ -217,9 +217,9 @@ python tools/record_all_training_videos.py --scenarios dog_assault,race_maze \
 
 **Live visualization (`--show`).** Opens two windows:
 
-* **PyBullet 3D window** — top-down full-map camera (ceiling hidden) with the
-  standard PyBullet panels/tabs kept visible and native free camera movement
-  (left-drag rotate, right-drag pan, wheel zoom). The camera is preserved
+* **PyBullet 3D window** — top-down full-map camera (ceiling hidden, PyBullet
+  debug panels hidden for a clean full-window map) with native free camera
+  movement (left-drag rotate, right-drag pan, wheel zoom). The camera is preserved
   across episodes in the same location and re-fitted only when the scene
   changes. With `--workers > 1` the CEM candidates/validation rollouts run
   headless in worker processes and the window replays the **generation

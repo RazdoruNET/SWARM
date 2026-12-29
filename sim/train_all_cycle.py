@@ -416,6 +416,8 @@ class ShowHud:
         self.visibility = SharedVisibility(ttl_s=1.0)
         self._vision_line = ""
         self._vision_observed: Dict[int, int] = {}
+        self._vision_total = 0
+        self._vision_covered = 0
         self._vision_wall_t = 0.0
         self._vision_text_t = 0.0
         self._last_score: Optional[float] = None
@@ -442,7 +444,7 @@ class ShowHud:
         self._vision_wall_t = 0.0
         self._vision_text_t = 0.0
         try:
-            p.configureDebugVisualizer(p.COV_ENABLE_GUI, 1,
+            p.configureDebugVisualizer(p.COV_ENABLE_GUI, 0,
                                        physicsClientId=self.client)
             p.configureDebugVisualizer(p.COV_ENABLE_KEYBOARD_SHORTCUTS, 1,
                                        physicsClientId=self.client)
@@ -507,6 +509,8 @@ class ShowHud:
         covered = self.visibility.covered_cells(now)
         self._vision_observed = observed_by
         total = max(1, len(cells))
+        self._vision_total = total
+        self._vision_covered = len(covered)
         pct = 100.0 * len(covered) / total
         per_drone = " ".join(
             f"D{did}:{n}" for did, n in sorted(observed_by.items()))
@@ -573,7 +577,7 @@ class ShowHud:
                 ay = float(self.maze.y1) - 0.8
                 score = (f"SCORE {self._last_score:+6.1f} | "
                          if self._last_score is not None else "")
-                total = max(1, len(getattr(self.maze, "room_cells", ()) or ()))
+                total = max(1, int(self._vision_total or len(covered) or 1))
                 pct = 100.0 * len(covered) / total
                 p.addUserDebugText(
                     f"{score}SHARED VISION {len(covered)}/{total} "
